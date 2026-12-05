@@ -340,7 +340,7 @@ recognisable path forward.
 
 ### Fixed
 
-- **zm-api builds against FFmpeg 8.1.** Arch and openSUSE Tumbleweed now
+- **zm-api builds against FFmpeg 9.1.** Arch and openSUSE Tumbleweed now
   ship an FFmpeg whose `libavutil/hwcontext_cuda.h` uses two CUDA types
   (`CUarray`, `CUDA_ARRAY3D_DESCRIPTOR`) that `ffmpeg-sys-next` 9.0 could not
   generate bindings for, so the build stopped before any zm-api code
