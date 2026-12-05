@@ -68,11 +68,6 @@ Requires(post): systemd
 Requires(preun): systemd
 Requires(postun): systemd
 
-%description
-zm-api is a Rust REST API for managing a ZoneMinder installation. It can run
-passively alongside stock ZoneMinder (REST API only) or, after disabling
-zoneminder.service, take over supervision of the ZoneMinder daemons.
-
 # Fedora and Enterprise Linux build Rust with one codegen unit and full debug
 # info (%%build_rustflags). zm-api's main crate compiled as a single unit needs
 # more memory than a 16 GB builder has, and rustc is killed. Sixteen units is
@@ -80,6 +75,11 @@ zoneminder.service, take over supervision of the ZoneMinder daemons.
 # with. A later -C flag overrides an earlier one, and the line is a no-op
 # where the macro isn't defined (openSUSE).
 %{?build_rustflags:%global build_rustflags %{build_rustflags} -Ccodegen-units=16}
+
+%description
+zm-api is a Rust REST API for managing a ZoneMinder installation. It can run
+passively alongside stock ZoneMinder (REST API only) or, after disabling
+zoneminder.service, take over supervision of the ZoneMinder daemons.
 
 %prep
 %autosetup -n %{appname}-%{version}
