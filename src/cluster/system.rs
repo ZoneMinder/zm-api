@@ -84,7 +84,7 @@ pub fn with_server_id(path_and_query: &str, id: u32) -> String {
 fn unknown_server(id: u32) -> AppError {
     AppError::NotFoundError(Resource {
         details: vec![("server_id".to_string(), id.to_string())],
-        resource_type: ResourceType::Config,
+        resource_type: ResourceType::Server,
     })
 }
 

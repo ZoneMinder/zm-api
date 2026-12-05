@@ -143,7 +143,8 @@ async fn an_unknown_server_is_404_and_a_bad_value_is_400() {
     let token = superuser_token();
 
     let r = app.get(&format!("{STATUS}?server_id=7999"), &token).await;
-    assert_status(&r, StatusCode::NOT_FOUND);
+    assert_error(&r, StatusCode::NOT_FOUND, "SERVER_NOT_FOUND_ERROR");
+    assert!(r.text().contains("7999"), "the answer names the server");
 
     for bad in ["two", "", "-1"] {
         let r = app.get(&format!("{STATUS}?server_id={bad}"), &token).await;

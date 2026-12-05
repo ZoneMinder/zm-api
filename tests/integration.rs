@@ -52,6 +52,7 @@ mod it_frame_images;
 mod it_group_acl;
 mod it_group_scope;
 mod it_groups_monitors;
+mod it_identity;
 mod it_live;
 mod it_live_streaming;
 mod it_live_ws;

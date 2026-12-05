@@ -41,6 +41,18 @@ pub struct VersionResponse {
     pub db_version: String,
 }
 
+/// What tells this install from any other.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct IdentityResponse {
+    /// A UUID that stays the same for the life of the install: across
+    /// restarts, upgrades, a change of address or port, and a move to a new
+    /// host with the same database. Every server of a multi-server install
+    /// reports the same one. Use it, not the address, to recognise a server
+    /// you have already set up.
+    #[schema(example = "c3267bbb-2c95-5f29-8056-223ef670bd94")]
+    pub install_id: String,
+}
+
 /// Server locale: the effective timezone + ZoneMinder's date/time format
 /// patterns, so clients can render server-local time consistently with the
 /// legacy web UI (GH #33). Pairs with event timestamps now being true UTC.

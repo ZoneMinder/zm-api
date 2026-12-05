@@ -367,6 +367,7 @@ use crate::util::claim::UserClaims;
         // server
         crate::handlers::server::change_state,
         crate::handlers::server::get_locale,
+        crate::handlers::server::get_identity,
         crate::handlers::server::get_version,
         crate::handlers::server::health_check,
 
@@ -730,6 +731,7 @@ use crate::util::claim::UserClaims;
             ServiceStatusResponse,
             VersionResponse,
             crate::dto::response::LocaleResponse,
+            crate::dto::response::IdentityResponse,
 
             // server stats
             crate::dto::request::server_stats::CreateServerStatRequest,

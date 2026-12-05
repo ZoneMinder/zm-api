@@ -2,7 +2,7 @@ use axum::extract::{Path, State};
 use axum::Json;
 use tracing::{info, warn};
 
-use crate::dto::response::{LocaleResponse, MessageResponse, VersionResponse};
+use crate::dto::response::{IdentityResponse, LocaleResponse, MessageResponse, VersionResponse};
 use crate::error::AppResult;
 use crate::server::state::AppState;
 use crate::service;
@@ -35,6 +35,29 @@ pub async fn health_check() -> AppResult<Json<MessageResponse>> {
 )]
 pub async fn get_locale(State(state): State<AppState>) -> AppResult<Json<LocaleResponse>> {
     Ok(Json(service::server::get_locale(&state).await?))
+}
+
+/// This install's stable id (GH #226).
+///
+/// For a client that must recognise a ZoneMinder it has already set up
+/// whatever address it is reached by, such as Home Assistant's unique id.
+/// Any signed-in user may read it.
+#[utoipa::path(
+    get,
+    path = "/api/v3/system/identity",
+    responses(
+        (status = 200, description = "This install's id", body = IdentityResponse),
+        (status = 401, description = "Unauthorized", body = crate::error::AppResponseError),
+        (status = 503, description = "The install has no id yet and one could not be saved", body = crate::error::AppResponseError)
+    ),
+    tag = "Server",
+    security(("jwt" = []))
+)]
+pub async fn get_identity(State(state): State<AppState>) -> AppResult<Json<IdentityResponse>> {
+    let install_id = service::install_id::install_id(state.db()).await?;
+    Ok(Json(IdentityResponse {
+        install_id: install_id.to_string(),
+    }))
 }
 
 #[utoipa::path(

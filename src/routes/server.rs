@@ -41,12 +41,16 @@ pub fn add_server_routes(router: Router<AppState>, state: AppState) -> Router<Ap
         state.clone(),
     );
 
-    // Read-only server locale (timezone + date/time formats): any authenticated
-    // user, no feature gate.
+    // Read-only server locale (timezone + date/time formats) and the
+    // install's id: any authenticated user, no feature gate.
     let locale_routes = Router::new()
         .route(
             &format!("{}/system/locale", api_prefix),
             get(server::get_locale),
+        )
+        .route(
+            &format!("{}/system/identity", api_prefix),
+            get(server::get_identity),
         )
         .layer(axum::middleware::from_fn_with_state(
             state,

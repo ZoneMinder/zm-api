@@ -61,7 +61,7 @@ Background jobs leave another server's storage alone. The retention reaper, the 
 
 Several events in one request are not split across servers:
 
-- `POST /api/v3/events/export` packs the files of the events on storage this server can read. For an event on another server's storage it adds the details (`event.json`, `frames.json`) and a `files-unavailable.txt` naming the server. Ask that server for the files.
+- `POST /api/v3/events/export` packs the files of the events on storage this server can read. For an event on another server's storage it adds `event.json`, plus `frames.json` when the request's `include` lists `frames`, and a `files-unavailable.txt` naming the server. Ask that server for the files.
 
 An event with no storage id is treated as shared.
 

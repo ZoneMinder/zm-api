@@ -10,6 +10,15 @@ recognisable path forward.
 
 ### Added
 
+- **A stable id for the install.** `GET /api/v3/system/identity` returns
+  `install_id`, a UUID that stays the same across restarts, upgrades, a change
+  of address or port, and a move to a new host with the same database. Every
+  server of a multi-server install reports the same one, and any signed-in
+  user can read it. It is for clients that must recognise a server they have
+  already set up, such as Home Assistant's unique id (#226). zm-api stores
+  nothing new for it: the id is derived, one way, from ZoneMinder's
+  `ZM_TELEMETRY_UUID`, which zm-api creates if the install has none.
+
 - **ONVIF event notes and tags, as zmc 1.39.57 writes them.** zm-api's ONVIF
   listener now notes what the camera says it detected rather than the raw
   topic (`TPSmartEventDetector/TPSmartEvent IsPeople (MyTPSmartEventDetectorRule)`
@@ -346,6 +355,19 @@ recognisable path forward.
   generate bindings for, so the build stopped before any zm-api code
   compiled. `ffmpeg-next` is now 9.1, which knows them. zm-api does not use
   CUDA; the header is only read while the bindings are generated.
+
+- **Deleting an event removes the directories it leaves empty.** zm-api
+  removed the event's own directory and left the date directory above it
+  (`{monitor}/2026-12-05`, or the hour, day, month and year levels of the Deep
+  scheme) behind, so a storage area collected empty directories as events
+  aged out. It now removes each level the delete emptied, up to but not
+  including the monitor's directory, as ZoneMinder's own delete does. This
+  covers `DELETE /api/v3/events/{id}`, bulk deletes and the retention reaper.
+
+- **An unknown `server_id` says which server it could not find.**
+  `?server_id=99` on a daemon or system route answered `CONFIG_NOT_FOUND_ERROR`,
+  "CONFIG not found". It now answers `SERVER_NOT_FOUND_ERROR` with the id in
+  the details. The status is still 404.
 
 - **The ONVIF listener can record events on strict-mode MySQL.** Its event
   insert left out `Events.StateId`, which is NOT NULL with no default, so on

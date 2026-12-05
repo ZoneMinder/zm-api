@@ -58,6 +58,11 @@ const AUTHENTICATED_UNGATED: &[(&str, &str)] = &[
          System:None operator",
     ),
     (
+        "/api/v3/system/identity",
+        "the install's id: a client reads it during setup with whatever \
+         account it was given",
+    ),
+    (
         "/api/v3/system/locale",
         "timezone and date formats: every client needs these to render \
          timestamps, including a System:None operator",

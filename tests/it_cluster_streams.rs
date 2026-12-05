@@ -250,7 +250,7 @@ async fn a_caller_who_cannot_see_the_monitor_never_reaches_the_owner() {
     let hidden = monitor_on(&app.db, "StreamsWsHidden", THERE).await;
     let _h = RowGuard::monitor(hidden.id);
 
-    const UID: u32 = 990_231;
+    const UID: u32 = 990_234;
     insert_user_with_id(&app.db, UID, "StreamsWsAcl")
         .await
         .expect("user");
@@ -456,7 +456,7 @@ async fn a_client_does_not_get_alarm_states_for_monitors_it_cannot_see() {
     let _a = server_row(&app.db, here, "streams-a").await;
     let _b = server_row(&app.db, there, "streams-b").await;
 
-    const UID: u32 = 990_232;
+    const UID: u32 = 990_235;
     insert_user_with_id(&app.db, UID, "StreamsSseAcl")
         .await
         .expect("user");

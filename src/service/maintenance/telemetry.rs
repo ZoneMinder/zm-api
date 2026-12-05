@@ -309,19 +309,12 @@ impl TelemetryService {
 
     /// This install's stable anonymous identifier, minted on first use.
     async fn uuid(&self) -> String {
-        if let Some(existing) = read_zm_config_str(self.db.as_ref(), "ZM_TELEMETRY_UUID").await {
-            // zmtelemetry.pl validates the stored value the same way (#103).
-            if let Ok(parsed) = uuid::Uuid::parse_str(existing.trim()) {
-                if !parsed.is_nil() {
-                    return existing.trim().to_string();
-                }
-            }
+        match telemetry_uuid(self.db.as_ref()).await {
+            Some(id) => id.to_string(),
+            // Not stored, so the next pass mints another; the upload still
+            // goes, as it did before.
+            None => uuid::Uuid::new_v4().to_string(),
         }
-        let fresh = uuid::Uuid::new_v4().to_string();
-        if let Err(e) = self.write_config("ZM_TELEMETRY_UUID", &fresh).await {
-            warn!("could not persist telemetry uuid: {e}");
-        }
-        fresh
     }
 
     async fn record_upload(&self, at: i64) -> Result<(), DbErr> {
@@ -354,6 +347,57 @@ impl TelemetryService {
         }
         Ok(())
     }
+}
+
+const UUID_OPTION: &str = "ZM_TELEMETRY_UUID";
+
+/// A stored telemetry id that is usable. zmtelemetry.pl validates the stored
+/// value the same way (#103).
+fn usable_uuid(stored: &str) -> Option<uuid::Uuid> {
+    uuid::Uuid::parse_str(stored.trim())
+        .ok()
+        .filter(|id| !id.is_nil())
+}
+
+/// The install's telemetry id, created and stored if it has none. `None`
+/// when one had to be created and could not be stored.
+///
+/// Several servers of one install may get here at once, each with its own
+/// new id. The write only lands on the value this caller read, and the answer
+/// is whatever the database holds afterwards, so they all return the same id.
+/// The install id handed to API clients is derived from this
+/// ([`crate::service::install_id`]), which is why it must not differ between
+/// servers.
+pub(crate) async fn telemetry_uuid(db: &DatabaseConnection) -> Option<uuid::Uuid> {
+    let stored = read_zm_config_str(db, UUID_OPTION).await;
+    if let Some(id) = stored.as_deref().and_then(usable_uuid) {
+        return Some(id);
+    }
+
+    let fresh = uuid::Uuid::new_v4().to_string();
+    let backend = db.get_database_backend();
+    let write = match &stored {
+        Some(unusable) => Statement::from_sql_and_values(
+            backend,
+            "UPDATE Config SET Value = ? WHERE Name = ? AND Value = ?",
+            [fresh.into(), UUID_OPTION.into(), unusable.as_str().into()],
+        ),
+        // A database provisioned without ZoneMinder's Config seed has no row
+        // to update (#103). `Name` is the primary key, so of two servers
+        // inserting at once one fails and reads the other's.
+        None => Statement::from_sql_and_values(
+            backend,
+            "INSERT INTO Config (Name, Value, Type, Category) VALUES (?, ?, 'string', 'system')",
+            [UUID_OPTION.into(), fresh.into()],
+        ),
+    };
+    if let Err(e) = db.execute_raw(write).await {
+        warn!("could not store a telemetry uuid: {e}");
+    }
+    read_zm_config_str(db, UUID_OPTION)
+        .await
+        .as_deref()
+        .and_then(usable_uuid)
 }
 
 async fn read_zm_config_str(db: &DatabaseConnection, name: &str) -> Option<String> {

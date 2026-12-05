@@ -20399,6 +20399,63 @@
         ]
       }
     },
+    "/api/v3/system/identity": {
+      "get": {
+        "tags": [
+          "Server"
+        ],
+        "summary": "This install's stable id (GH #226).",
+        "description": "For a client that must recognise a ZoneMinder it has already set up\nwhatever address it is reached by, such as Home Assistant's unique id.\nAny signed-in user may read it.",
+        "operationId": "get_identity",
+        "responses": {
+          "200": {
+            "description": "This install's id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IdentityResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The install has no id yet and one could not be saved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "jwt": []
+          }
+        ]
+      }
+    },
     "/api/v3/system/locale": {
       "get": {
         "tags": [
@@ -30463,6 +30520,20 @@
             ],
             "format": "int32",
             "minimum": 0
+          }
+        }
+      },
+      "IdentityResponse": {
+        "type": "object",
+        "description": "What tells this install from any other.",
+        "required": [
+          "install_id"
+        ],
+        "properties": {
+          "install_id": {
+            "type": "string",
+            "description": "A UUID that stays the same for the life of the install: across\nrestarts, upgrades, a change of address or port, and a move to a new\nhost with the same database. Every server of a multi-server install\nreports the same one. Use it, not the address, to recognise a server\nyou have already set up.",
+            "example": "c3267bbb-2c95-5f29-8056-223ef670bd94"
           }
         }
       },

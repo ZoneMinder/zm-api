@@ -280,7 +280,30 @@ pub(crate) async fn remove_event_dir(storage_path: &str, event: &EventModel) -> 
         }
     }
 
+    if removed {
+        remove_empty_parents(&dir, &monitor_root).await;
+    }
+
     removed
+}
+
+/// Remove the directories above `dir` that its removal left empty, stopping
+/// at the first one that still holds something and never reaching
+/// `monitor_root`. ZoneMinder's own delete does the same, so a storage area
+/// doesn't fill with empty date directories.
+///
+/// `remove_dir` only removes an empty directory, so a recording that starts
+/// in one of these while this runs keeps it.
+async fn remove_empty_parents(dir: &Path, monitor_root: &Path) {
+    for parent in dir.ancestors().skip(1) {
+        if parent == monitor_root || !parent.starts_with(monitor_root) {
+            break;
+        }
+        if tokio::fs::remove_dir(parent).await.is_err() {
+            break;
+        }
+        debug!("Removed empty directory {parent:?}");
+    }
 }
 
 #[cfg(test)]
@@ -489,6 +512,63 @@ mod tests {
             sibling_dir.exists(),
             "a sibling event's directory must not be touched"
         );
+    }
+
+    fn medium_event(id: u64, monitor_id: u32, start: &str) -> EventModel {
+        let mut e = mk_event(id, monitor_id, Some(1), Scheme::Medium);
+        e.start_date_time = Some(column(start));
+        e
+    }
+
+    /// ZoneMinder removes the directories a delete leaves empty, up to but
+    /// not including the monitor's own. So does this.
+    #[tokio::test]
+    async fn delete_removes_the_date_directory_it_leaves_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_string_lossy().into_owned();
+        let date = tmp.path().join("3/2026-01-15");
+        std::fs::create_dir_all(date.join("42")).unwrap();
+        std::fs::write(date.join("42/42-video.mp4"), b"").unwrap();
+
+        assert!(remove_event_dir(&root, &medium_event(42, 3, "2026-01-15 10:15:00")).await);
+
+        assert!(!date.exists(), "the empty date directory is removed");
+        assert!(tmp.path().join("3").exists(), "the monitor directory stays");
+    }
+
+    #[tokio::test]
+    async fn delete_keeps_a_date_directory_another_event_is_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_string_lossy().into_owned();
+        let date = tmp.path().join("3/2026-01-15");
+        std::fs::create_dir_all(date.join("42")).unwrap();
+        std::fs::create_dir_all(date.join("43")).unwrap();
+
+        assert!(remove_event_dir(&root, &medium_event(42, 3, "2026-01-15 10:15:00")).await);
+
+        assert!(!date.join("42").exists());
+        assert!(date.join("43").exists(), "the other event is untouched");
+    }
+
+    /// Deep scheme: every level from the second down to the year goes when
+    /// the event was the only one in it, and the marker with it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn deep_delete_removes_each_level_it_leaves_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_string_lossy().into_owned();
+        let day = tmp.path().join("3/26/01/15");
+        let real = day.join("10/15/00");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("500-video.mp4"), b"").unwrap();
+        std::os::unix::fs::symlink("10/15/00", day.join(".500")).unwrap();
+        // Another month of the same year keeps the year directory.
+        std::fs::create_dir_all(tmp.path().join("3/26/02/01/09/00/00")).unwrap();
+
+        assert!(remove_event_dir(&root, &deep_event(500, 3, "2026-01-15 10:15:00")).await);
+
+        assert!(!tmp.path().join("3/26/01").exists(), "the empty month goes");
+        assert!(tmp.path().join("3/26/02/01/09/00/00").exists());
     }
 
     /// An already-absent media directory is not an error (idempotent cleanup).

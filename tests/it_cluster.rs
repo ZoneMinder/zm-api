@@ -683,7 +683,7 @@ async fn a_caller_who_cannot_see_the_events_monitor_is_not_relayed() {
     let (storage, _s) = storage_on(&app.db, "StorageHidden", Some(THERE)).await;
     let (event, _e) = event_on(&app.db, hidden.id, storage.id).await;
 
-    const UID: u32 = 990_231;
+    const UID: u32 = 990_233;
     insert_user_with_id(&app.db, UID, "StorageAcl")
         .await
         .expect("user");
