@@ -340,6 +340,13 @@ recognisable path forward.
 
 ### Fixed
 
+- **zm-api builds against FFmpeg 8.1.** Arch and openSUSE Tumbleweed now
+  ship an FFmpeg whose `libavutil/hwcontext_cuda.h` uses two CUDA types
+  (`CUarray`, `CUDA_ARRAY3D_DESCRIPTOR`) that `ffmpeg-sys-next` 9.0 could not
+  generate bindings for, so the build stopped before any zm-api code
+  compiled. `ffmpeg-next` is now 9.1, which knows them. zm-api does not use
+  CUDA; the header is only read while the bindings are generated.
+
 - **The ONVIF listener can record events on strict-mode MySQL.** Its event
   insert left out `Events.StateId`, which is NOT NULL with no default, so on
   ZoneMinder's default SQL mode every ONVIF alarm event failed to save. It now

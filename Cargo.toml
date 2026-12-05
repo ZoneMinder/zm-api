@@ -153,7 +153,10 @@ dashmap = "6"
 
 # FFmpeg bindings for H.264 → JPEG snapshot decoding, and the in-process
 # libavcodec/libavformat encode+mux path for the motion-synopsis mp4 renderer.
-ffmpeg-next = "9"
+# 9.1 is the floor: FFmpeg 8.1's hwcontext_cuda.h uses types the bindings of
+# ffmpeg-sys-next 9.0 can't generate, so the build fails on any distro that
+# ships it.
+ffmpeg-next = "9.1"
 
 # Image compositing for the motion-synopsis renderer: decode the pre-rendered
 # cutout/plate JPEGs, alpha-composite them over the plate, encode the still.
