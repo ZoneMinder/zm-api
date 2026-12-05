@@ -1172,6 +1172,7 @@ recognisable path forward.
 
 ### Changed
 
+- Releases carry a `.deb` for each of Ubuntu 26.04, Ubuntu 24.04 and Debian 13, on amd64 and arm64. The release is in the file name, for example `zm-api_3.0.0_debian-13_arm64.deb`. Until now the only `.deb` was built on Ubuntu 24.04 and its FFmpeg dependencies did not resolve anywhere else.
 - **CI builds and tests on the current distribution and database releases.**
   The install test adds Ubuntu 26.04 (amd64 and arm64), Debian 13 on arm64 and
   Rocky 10, and moves Fedora from 44 to 45. The Fedora release package is now

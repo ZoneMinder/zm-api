@@ -8,7 +8,8 @@ meant to end up, whenever you choose to switch.
 ## Packages
 
 ```bash
-sudo dpkg -i zm-api_*.deb        # Debian / Ubuntu / Raspberry Pi OS
+# One .deb per release: ubuntu-26.04, ubuntu-24.04, debian-13 (Raspberry Pi OS uses debian-13)
+sudo apt install ./zm-api_*_debian-13_arm64.deb
 sudo dnf install zm-api-*.rpm    # Fedora / RHEL / Rocky / Alma
 sudo zypper install zm-api-*.rpm # openSUSE
 ```

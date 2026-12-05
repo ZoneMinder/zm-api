@@ -28,66 +28,70 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: ./scripts/check-version-consistency.sh
 
-  # Debian/Ubuntu/Raspberry Pi OS — the flagship, built natively per arch.
+  # Debian, Ubuntu and Raspberry Pi OS: one package per release and
+  # architecture. cargo-deb's $auto writes the FFmpeg and OpenSSL library
+  # versions of the build host into the package's dependencies, so a package
+  # built on one release does not install on another. Each is built inside a
+  # container of its own release by packaging/e2e/build.sh, the same script
+  # the install test on every pull request uses.
   deb:
-    name: deb (${{ matrix.arch }})
+    name: deb (${{ matrix.distro }} ${{ matrix.arch }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { arch: amd64, runner: ubuntu-24.04 }
-          - { arch: arm64, runner: ubuntu-24.04-arm }
+          - { distro: ubuntu-26.04, arch: amd64, runner: ubuntu-24.04 }
+          - { distro: ubuntu-26.04, arch: arm64, runner: ubuntu-24.04-arm }
+          - { distro: ubuntu-24.04, arch: amd64, runner: ubuntu-24.04 }
+          - { distro: ubuntu-24.04, arch: arm64, runner: ubuntu-24.04-arm }
+          - { distro: debian-13, arch: amd64, runner: ubuntu-24.04 }
+          - { distro: debian-13, arch: arm64, runner: ubuntu-24.04-arm }
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install FFmpeg/OpenSSL dev libraries
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config libssl-dev \
-            libavutil-dev libavformat-dev libavfilter-dev \
-            libavdevice-dev libavcodec-dev libswscale-dev libswresample-dev
-
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-
-      # Build caches hold objects compiled against this runner's FFmpeg. When
-      # GitHub moves ubuntu-latest to a new release, an old cache links against
-      # the new libraries and fails on removed functions, so key on the version.
-      - name: Key the build cache to this FFmpeg
-        run: echo "FFMPEG_KEY=$(. /etc/os-release; echo "$ID-$VERSION_ID")-avcodec-$(pkg-config --modversion libavcodec)" >> "$GITHUB_ENV"
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The cache the nightly packaging run saves for this release and
+      # architecture. Read only: a release build never writes it.
+      - name: Restore build cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: ${{ env.FFMPEG_KEY }}
+          path: ${{ runner.temp }}/e2e-cache
+          key: packaging-${{ matrix.distro }}-${{ matrix.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            packaging-${{ matrix.distro }}-${{ matrix.arch }}-
 
-      - name: Install cargo-deb
-        run: cargo install cargo-deb --locked
+      - name: Build .deb inside ${{ matrix.distro }}
+        env:
+          E2E_CACHE_DIR: ${{ runner.temp }}/e2e-cache
+        run: packaging/e2e/build.sh ${{ matrix.distro }}
 
-      - name: Build .deb
-        # Build every bin target first: the asset list ships `migrator` as
-        # zm-api-db alongside the server, and cargo-deb only copies paths.
+      # Every release's package would otherwise be zm-api_<version>_<arch>.deb
+      # and overwrite the others on the release page. The name inside the
+      # package is unchanged; dpkg does not read the file name.
+      - name: Name the package for its release
         run: |
-          # --locked: build the dependency versions in Cargo.lock, the ones
-          # reviewed and audited, as the rpm and Arch builds do. Without it a
-          # stale lockfile is quietly re-resolved to whatever is newest.
-          cargo build --release --bins --locked
-          cargo deb --no-build
+          mkdir -p out
+          for deb in target/e2e/${{ matrix.distro }}/pkg/*.deb; do
+            base="$(basename "$deb" .deb)"
+            cp "$deb" "out/${base%_*}_${{ matrix.distro }}_${base##*_}.deb"
+          done
+          ls -l out
 
       - name: Sanity-check package (no private keys, lists files)
         run: |
-          deb=$(ls target/debian/*.deb | head -1)
+          deb=$(ls out/*.deb | head -1)
           if dpkg-deb -c "$deb" | grep -qE '\.pem($|[^a-z])'; then
             echo "ERROR: package contains .pem key material" >&2
             dpkg-deb -c "$deb" | grep '\.pem' >&2
             exit 1
           fi
           dpkg-deb -c "$deb"
+          dpkg-deb -f "$deb" Package Version Architecture Depends
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: deb-${{ matrix.arch }}
-          path: target/debian/*.deb
+          name: deb-${{ matrix.distro }}-${{ matrix.arch }}
+          path: out/*.deb
           if-no-files-found: error
 
   # Fedora/RHEL/Rocky/Alma and openSUSE, built from packaging/rpm/zm-api.spec.
@@ -246,8 +250,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { distro: ubuntu-24.04, arch: amd64, runner: ubuntu-24.04, artifact: deb-amd64 }
-          - { distro: ubuntu-24.04, arch: arm64, runner: ubuntu-24.04-arm, artifact: deb-arm64 }
+          - { distro: ubuntu-26.04, arch: amd64, runner: ubuntu-24.04, artifact: deb-ubuntu-26.04-amd64 }
+          - { distro: ubuntu-26.04, arch: arm64, runner: ubuntu-24.04-arm, artifact: deb-ubuntu-26.04-arm64 }
+          - { distro: ubuntu-24.04, arch: amd64, runner: ubuntu-24.04, artifact: deb-ubuntu-24.04-amd64 }
+          - { distro: ubuntu-24.04, arch: arm64, runner: ubuntu-24.04-arm, artifact: deb-ubuntu-24.04-arm64 }
+          - { distro: debian-13, arch: amd64, runner: ubuntu-24.04, artifact: deb-debian-13-amd64 }
+          - { distro: debian-13, arch: arm64, runner: ubuntu-24.04-arm, artifact: deb-debian-13-arm64 }
           - { distro: fedora-45, arch: amd64, runner: ubuntu-24.04, artifact: rpm-fedora }
           - { distro: opensuse-tumbleweed, arch: amd64, runner: ubuntu-24.04, artifact: rpm-opensuse }
           - { distro: arch, arch: amd64, runner: ubuntu-24.04, artifact: arch-pkg }
