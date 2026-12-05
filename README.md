@@ -26,7 +26,7 @@ to drop onto a live ZoneMinder box without changing how anything records:
 
 ```bash
 sudo dpkg -i zm-api_*.deb        # Ubuntu 24.04 family (amd64, arm64)
-sudo dnf install zm-api-*.rpm    # Fedora 41  (zypper on openSUSE Tumbleweed)
+sudo dnf install zm-api-*.rpm    # Fedora 44  (zypper on openSUSE Tumbleweed)
 ```
 
 Those are the targets built and tested by CI. The packages may work on nearby
@@ -284,7 +284,7 @@ existing box. That's the on-ramp, not the end state.
 
 ```bash
 sudo dpkg -i zm-api_*.deb        # Ubuntu 24.04 family (amd64, arm64)
-sudo dnf install zm-api-*.rpm    # Fedora 41  (zypper on openSUSE Tumbleweed)
+sudo dnf install zm-api-*.rpm    # Fedora 44  (zypper on openSUSE Tumbleweed)
 ```
 
 When you're ready, hand daemon supervision to zm-api — one native supervisor replacing
