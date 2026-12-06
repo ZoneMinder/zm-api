@@ -163,12 +163,8 @@ ffmpeg-next = "9.1"
 # Decode/encode of stills only — all video work stays in ffmpeg-next.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 
-# Unix signal handling and filesystem utilities
-nix = { version = "0.31", features = ["signal", "fs", "hostname", "user", "net"] }
 ipnet = "2.12"
 
-# Low-level libc bindings for PR_SET_PDEATHSIG
-libc = "0.2"
 async_zip = { version = "0.0.17", features = ["tokio", "deflate"] }
 
 [dependencies.sea-orm]
@@ -199,6 +195,30 @@ tower = "0.5"
 tempfile = "3"
 # Validates integration-test responses against the OpenAPI document (#237)
 jsonschema = { version = "0.60", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+# Unix signal handling and filesystem utilities
+nix = { version = "0.31", features = ["signal", "fs", "hostname", "user", "net"] }
+# Low-level libc bindings for PR_SET_PDEATHSIG
+libc = "0.2"
+
+# Windows: AF_UNIX sockets (zm-core's worker socket, zmdc.sock and the like)
+# through async-io's reactor, since tokio has no AF_UNIX there; ACLs, disk
+# space, host name and interface addresses through windows-sys.
+[target.'cfg(windows)'.dependencies]
+uds_windows = "1.1"
+async-io = "2.6"
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_NetworkManagement_Ndis",
+  "Win32_Networking_WinSock",
+] }
 
 # jemalloc as the process-wide allocator. The server is a long-running,
 # allocation-bursty media workload; glibc malloc retains freed buffers in its

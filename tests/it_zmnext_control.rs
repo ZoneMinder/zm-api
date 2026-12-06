@@ -38,7 +38,7 @@ fn spawn_phase1_worker(
     sock: PathBuf,
     calls: Arc<std::sync::atomic::AtomicU32>,
 ) -> tokio::task::JoinHandle<()> {
-    let listener = tokio::net::UnixListener::bind(&sock).expect("bind fake worker");
+    let listener = zm_api::util::uds::UnixListener::bind(&sock).expect("bind fake worker");
     tokio::spawn(async move {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
@@ -284,7 +284,8 @@ async fn monitor_events_stream_status_changes() {
 
     // A worker that sends its hello, waits, then reports an auth failure.
     let listener =
-        tokio::net::UnixListener::bind(dir.join(format!("stream_{}.sock", monitor.id))).unwrap();
+        zm_api::util::uds::UnixListener::bind(dir.join(format!("stream_{}.sock", monitor.id)))
+            .unwrap();
     let worker = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         let hello = json!({"protocol": {"canonical": 1, "control": 1}, "state": "running",

@@ -13,6 +13,7 @@ pub struct SecretConfig {
 }
 
 /// Whether a file of this mode can be read by users other than its owner.
+#[cfg(unix)]
 fn others_can_read(mode: u32) -> bool {
     mode & 0o044 != 0
 }
@@ -21,15 +22,31 @@ fn others_can_read(mode: u32) -> bool {
 /// it too: whoever holds it can mint a token for any user. It is a warning
 /// and not a refusal, so an install that has run this way still starts.
 fn read_private(path: PathBuf) -> Result<String, std::io::Error> {
-    use std::os::unix::fs::PermissionsExt;
     let key = fs::read_to_string(&path)?;
-    if fs::metadata(&path).is_ok_and(|m| others_can_read(m.permissions().mode())) {
+    if readable_by_others(&path) {
         tracing::warn!(
-            "the signing key {} is readable by other users; run `chmod 600` on it",
-            path.display()
+            "the signing key {} is readable by other users; {}",
+            path.display(),
+            RESTRICT_HINT
         );
     }
     Ok(key)
+}
+
+#[cfg(unix)]
+const RESTRICT_HINT: &str = "run `chmod 600` on it";
+#[cfg(windows)]
+const RESTRICT_HINT: &str = "run `icacls <file> /inheritance:r /grant:r <zm-api account>:F` on it";
+
+#[cfg(unix)]
+fn readable_by_others(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).is_ok_and(|m| others_can_read(m.permissions().mode()))
+}
+
+#[cfg(windows)]
+fn readable_by_others(path: &std::path::Path) -> bool {
+    crate::util::win_acl::others_can_read(path).unwrap_or(false)
 }
 
 impl SecretConfig {
@@ -54,6 +71,7 @@ impl SecretConfig {
 mod tests {
     use crate::constant::CONFIG;
 
+    #[cfg(unix)]
     #[test]
     fn a_key_only_its_owner_can_read_is_the_only_safe_one() {
         use super::others_can_read;

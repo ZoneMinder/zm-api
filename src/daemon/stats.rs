@@ -230,7 +230,7 @@ pub fn filesystem_usage(path: &std::path::Path) -> io::Result<FilesystemUsage> {
     })
 }
 
-/// Uses nix::sys::statvfs to get filesystem statistics for `path`.
+/// Filesystem statistics for `path`: statvfs on Unix, GetDiskFreeSpaceExW on Windows.
 fn disk_info_at(path: &std::path::Path) -> io::Result<DiskInfo> {
     #[cfg(unix)]
     {
@@ -269,9 +269,26 @@ fn disk_info_at(path: &std::path::Path) -> io::Result<DiskInfo> {
         })
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        // Non-Unix systems: return zeros
+        let (total, free, available) = crate::util::win_sys::disk_space(path)?;
+        let used = total.saturating_sub(free);
+        let usable_total = used + available;
+        let usage_percent = if usable_total > 0 {
+            (used as f64 / usable_total as f64) * 100.0
+        } else {
+            0.0
+        };
+        Ok(DiskInfo {
+            total,
+            used,
+            free: available,
+            usage_percent,
+        })
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
         let _ = path;
         Ok(DiskInfo::default())
     }

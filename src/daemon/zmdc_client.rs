@@ -9,8 +9,8 @@
 use std::path::Path;
 use std::time::Duration;
 
+use crate::util::uds::UnixStream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixStream;
 
 use crate::daemon::ipc::ProcessStatus;
 use crate::daemon::ProcessState;
@@ -154,7 +154,7 @@ mod tests {
     async fn talks_to_a_socket_the_way_zmdc_pl_does() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("zmdc.sock");
-        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let listener = crate::util::uds::UnixListener::bind(&path).unwrap();
         let server = tokio::spawn(async move {
             let (mut s, _) = listener.accept().await.unwrap();
             let mut got = String::new();

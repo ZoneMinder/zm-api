@@ -589,6 +589,7 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_symlink_out_of_the_tree_is_not_contained() {
         let base = std::env::temp_dir().join(format!("zm-fsaudit-link-{}", std::process::id()));

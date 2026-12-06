@@ -163,9 +163,12 @@ pub async fn resolve_this_server(db: &DatabaseConnection) -> ThisServer {
             zoneminder_id,
         };
     }
+    #[cfg(unix)]
     let machine = nix::unistd::gethostname()
         .ok()
         .and_then(|h| h.into_string().ok());
+    #[cfg(windows)]
+    let machine = crate::util::win_sys::hostname().ok();
 
     let picked = pick_server_id(
         conf.get("ZM_SERVER_ID"),

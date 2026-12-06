@@ -13,6 +13,14 @@ pub const METADATA: [IpAddr; 2] = [
 
 /// This host's interface addresses. A service bound to all interfaces
 /// answers on them as it does on loopback.
+#[cfg(windows)]
+pub fn own_addresses() -> Vec<IpAddr> {
+    crate::util::win_sys::interface_addresses().unwrap_or_default()
+}
+
+/// This host's interface addresses. A service bound to all interfaces
+/// answers on them as it does on loopback.
+#[cfg(unix)]
 pub fn own_addresses() -> Vec<IpAddr> {
     let Ok(addrs) = nix::ifaddrs::getifaddrs() else {
         return Vec::new();

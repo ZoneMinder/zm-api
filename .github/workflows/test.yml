@@ -273,6 +273,65 @@ jobs:
       - name: Run clippy
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
+  # zm-api on Windows: build, clippy and the tests that need no database.
+  # rustfmt is left to the Linux jobs (autocrlf checkouts confuse --check).
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    env:
+      APP_PROFILE: test-db
+      FFMPEG_DIR: ${{ github.workspace }}/ffmpeg
+      OPENSSL_DIR: C:\Program Files\OpenSSL
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # ffmpeg-sys-next needs FFmpeg's headers and import libraries; BtbN's
+      # LGPL shared build has both, and its DLLs on PATH for the tests.
+      - name: Install FFmpeg
+        shell: pwsh
+        run: |
+          $zip = 'ffmpeg-n8.1-latest-win64-lgpl-shared-8.1'
+          Invoke-WebRequest "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/$zip.zip" -OutFile ffmpeg.zip
+          Expand-Archive ffmpeg.zip -DestinationPath .
+          Rename-Item $zip ffmpeg
+          "$env:GITHUB_WORKSPACE/ffmpeg/bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+
+      # The runner's OpenSSL keeps its import libraries in a subfolder of lib
+      # (lib\VC\x64\MD in current images), which openssl-sys doesn't search.
+      - name: Locate OpenSSL
+        shell: pwsh
+        run: |
+          $lib = Get-ChildItem "$env:OPENSSL_DIR\lib" -Recurse -Filter libssl.lib |
+            Where-Object { $_.DirectoryName -notmatch '\\MT|static' } |
+            Select-Object -First 1
+          if (-not $lib) { throw "libssl.lib not found under $env:OPENSSL_DIR\lib" }
+          Write-Host "OpenSSL import libraries: $($lib.DirectoryName)"
+          "OPENSSL_LIB_DIR=$($lib.DirectoryName)" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "OPENSSL_INCLUDE_DIR=$env:OPENSSL_DIR\include" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "$env:OPENSSL_DIR\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          components: clippy
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: windows
+
+      - name: Generate JWT keys
+        shell: bash
+        run: bash scripts/generate-jwt-keys.sh
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked --all-features
+
   coverage:
     name: Coverage
     runs-on: ubuntu-latest

@@ -15,6 +15,17 @@ pub fn contains_traversal<P: AsRef<Path>>(path: P) -> bool {
         .any(|c| matches!(c, Component::ParentDir))
 }
 
+/// Whether `path` is anchored anywhere: a root (`/x`, `\x`) or a Windows
+/// drive or UNC prefix (`C:x`, `\\server\share`). On Windows `/etc/passwd`
+/// is not `is_absolute()`, yet `base.join` of it lands at the root of `base`'s
+/// drive, outside `base`; check this, not `is_absolute`, before joining a
+/// caller-supplied segment.
+pub fn is_anchored<P: AsRef<Path>>(path: P) -> bool {
+    path.as_ref()
+        .components()
+        .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+}
+
 /// Normalize a path by collapsing `..` and `.` components AND stripping
 /// any leading `/` so the result is always relative.
 ///
