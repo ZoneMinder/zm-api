@@ -377,8 +377,15 @@ recognisable path forward.
   wrong place whenever the detector decoded a frame of another size: a sub
   stream, or a camera whose resolution no longer matched the monitor's
   settings. `decode_detect` scales percent to the frame it decodes. A pixel
-  zone is converted using the monitor's size. Privacy regions stay in pixels,
-  which is all `privacy_mask` reads (#321).
+  zone is converted using the monitor's size (#321).
+- **zm-next: privacy zones go to `privacy_mask` in percent.** They went as
+  pixels of the monitor's size. On a frame of another size the mask landed in
+  the wrong place, and zm-next now blacks such a frame out whole. zm-api sends
+  percent with `units: "percent"`, which the plugin scales to the frame it is
+  fed. A pixel zone is converted using the monitor's size, and stays pixels
+  only when the monitor has none. This needs a zm-next that includes its
+  privacy_mask percent change (SteveGilvarry/zm-next#20); an older one reads
+  the numbers as pixels (#321).
 - **An event window includes the event still recording.** `GET /events` with
   both `start_time` and `end_time` returned only events that began and ended
   inside the window. It now returns every event that overlaps it, so a
