@@ -18,6 +18,11 @@ pub mod retry;
 pub mod revocation;
 pub mod task;
 pub mod time;
+pub mod uds;
+#[cfg(windows)]
+pub mod win_acl;
+#[cfg(windows)]
+pub mod win_sys;
 pub mod ws;
 
 use jiff::civil::DateTime as Civil;

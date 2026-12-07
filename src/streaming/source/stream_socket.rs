@@ -31,9 +31,9 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::util::uds::UnixStream;
+use crate::util::uds::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::io::AsyncReadExt;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::UnixStream;
 use tracing::{debug, info, warn};
 
 use super::media::{
@@ -594,9 +594,9 @@ pub(crate) mod test_support {
     //! connection the same canned byte stream, then keeps the connection
     //! open until the script says to close it.
 
+    use crate::util::uds::UnixListener;
     use std::path::PathBuf;
     use tokio::io::AsyncWriteExt;
-    use tokio::net::UnixListener;
 
     /// Spawn a fake zmc serving `script` to every connection. When
     /// `close_after` is true the server closes the connection after writing;

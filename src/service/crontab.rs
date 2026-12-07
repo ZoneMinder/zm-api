@@ -303,18 +303,26 @@ fn runs_as_web_user() -> Result<(), String> {
     let Some(web_user) = conf.get("ZM_WEB_USER").filter(|u| !u.is_empty()) else {
         return Err("no ZM_WEB_USER in zm.conf, so the web user's crontab is unknown".into());
     };
-    let me = nix::unistd::User::from_uid(nix::unistd::Uid::effective())
-        .ok()
-        .flatten()
-        .map(|u| u.name)
-        .unwrap_or_default();
-    if me == web_user {
-        Ok(())
-    } else {
-        Err(format!(
-            "zm-api runs as {me:?}, not ZoneMinder's web user {web_user:?}; writing this \
+    #[cfg(not(unix))]
+    {
+        let _ = web_user;
+        Err("scheduled items use cron, which Windows doesn't have".to_string())
+    }
+    #[cfg(unix)]
+    {
+        let me = nix::unistd::User::from_uid(nix::unistd::Uid::effective())
+            .ok()
+            .flatten()
+            .map(|u| u.name)
+            .unwrap_or_default();
+        if me == web_user {
+            Ok(())
+        } else {
+            Err(format!(
+                "zm-api runs as {me:?}, not ZoneMinder's web user {web_user:?}; writing this \
              account's crontab would run every scheduled item a second time"
-        ))
+            ))
+        }
     }
 }
 

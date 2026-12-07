@@ -558,6 +558,7 @@ pub struct StorageStats {
 /// their own directory or as a symlink, and have segments written wherever
 /// they chose. So: mode 0700, and refuse a base that is a symlink or belongs
 /// to someone else.
+#[cfg(unix)]
 fn secure_base_dir(base: &Path) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind};
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -593,6 +594,33 @@ fn secure_base_dir(base: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The Windows form of the above. `/tmp/hls` there is `C:\tmp\hls`, and any
+/// local user may create folders at a drive's root, so the same threats
+/// apply: refuse a symlink or junction and a folder another account owns,
+/// and replace the folder's ACL with one that lets only this account in.
+#[cfg(windows)]
+fn secure_base_dir(base: &Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+    std::fs::create_dir_all(base)?;
+    let meta = std::fs::symlink_metadata(base)?;
+    if !meta.file_type().is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            "the HLS storage path is a symlink, a junction or not a directory;              set streaming.hls.storage.path to a real directory",
+        ));
+    }
+    if !crate::util::win_acl::owned_by_current_user(base)? {
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            "the HLS storage path belongs to another user;              remove it or set streaming.hls.storage.path elsewhere",
+        ));
+    }
+    crate::util::win_acl::restrict_to_owner(base)
+}
+
 /// Storage errors
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
@@ -626,6 +654,7 @@ mod tests {
         (HlsStorage::new(config), temp_dir)
     }
 
+    #[cfg(unix)]
     fn mode_of(path: &Path) -> u32 {
         use std::os::unix::fs::PermissionsExt;
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
@@ -639,6 +668,7 @@ mod tests {
     }
 
     /// Live video must not be readable by other local users.
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_base_directory_is_created_private() {
         let temp = TempDir::new().unwrap();
@@ -647,6 +677,7 @@ mod tests {
         assert_eq!(mode_of(&base), 0o700);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn an_existing_open_base_directory_is_closed() {
         use std::os::unix::fs::PermissionsExt;
@@ -659,6 +690,7 @@ mod tests {
     }
 
     /// A symlink planted at the path would send segments wherever it points.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_symlinked_base_directory_is_refused() {
         let temp = TempDir::new().unwrap();
@@ -673,6 +705,44 @@ mod tests {
         assert!(
             std::fs::read_dir(&elsewhere).unwrap().next().is_none(),
             "nothing may be written through the symlink"
+        );
+    }
+
+    /// Windows: live video must not be readable by other local accounts.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn the_base_directory_is_created_private_on_windows() {
+        let temp = TempDir::new().unwrap();
+        let base = temp.path().join("hls");
+        storage_at(base.clone()).init_monitor(1).await.unwrap();
+        assert!(!crate::util::win_acl::others_can_read(&base).unwrap());
+        assert!(crate::util::win_acl::owned_by_current_user(&base).unwrap());
+    }
+
+    /// Windows: a junction planted at the path would redirect the segments.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_junction_base_directory_is_refused() {
+        let temp = TempDir::new().unwrap();
+        let elsewhere = temp.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let base = temp.path().join("hls");
+        let made = std::process::Command::new("cmd")
+            .arg("/c")
+            .arg("mklink")
+            .arg("/J")
+            .arg(&base)
+            .arg(&elsewhere)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "mklink /J failed: {made:?}");
+
+        let storage = storage_at(base);
+        assert!(storage.init_monitor(1).await.is_err());
+        assert!(storage.store_init_segment(1, b"x").await.is_err());
+        assert!(
+            std::fs::read_dir(&elsewhere).unwrap().next().is_none(),
+            "nothing may be written through the junction"
         );
     }
 

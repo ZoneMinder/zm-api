@@ -194,15 +194,31 @@ async fn retina_plays_h265() {
 }
 
 /// Send one request and read the status code and headers of the reply.
+/// Status 0 means the server had closed the connection.
 async fn exchange(sock: &mut TcpStream, req: &str) -> (u16, String) {
-    sock.write_all(req.as_bytes()).await.unwrap();
+    // Writing to, or reading from, a connection the server closed is EOF on
+    // Linux but can be a reset or abort on Windows (a close with data still
+    // unread sends RST there). All of them mean closed.
+    let closed = |e: &std::io::Error| {
+        matches!(
+            e.kind(),
+            std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+        )
+    };
+    match sock.write_all(req.as_bytes()).await {
+        Err(e) if closed(&e) => return (0, String::new()),
+        other => other.unwrap(),
+    }
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
-        let n = tokio::time::timeout(Duration::from_secs(5), sock.read(&mut byte))
+        let n = match tokio::time::timeout(Duration::from_secs(5), sock.read(&mut byte))
             .await
             .expect("reply within 5 s")
-            .unwrap();
+        {
+            Err(e) if closed(&e) => 0,
+            other => other.unwrap(),
+        };
         if n == 0 {
             return (0, String::new());
         }

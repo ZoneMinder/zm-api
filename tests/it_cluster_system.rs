@@ -521,7 +521,7 @@ async fn daemons_only_restarts_this_servers_monitors_through_zmdc() {
     let (here, there) = ids(14);
     let _turn = STATES.lock().await;
     let tmp = tempfile::tempdir().unwrap();
-    let listener = tokio::net::UnixListener::bind(tmp.path().join("zmdc.sock")).unwrap();
+    let listener = zm_api::util::uds::UnixListener::bind(tmp.path().join("zmdc.sock")).unwrap();
     let got = Arc::new(Mutex::new(Vec::<String>::new()));
     let log = Arc::clone(&got);
     tokio::spawn(async move {

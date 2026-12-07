@@ -6,13 +6,13 @@
 //! 1. **Primary**: Unix socket connection to the zmcontrol daemon (faster, no process spawn)
 //! 2. **Fallback**: Direct execution of zmcontrol.pl if socket connection fails
 
+use crate::util::uds::UnixStream;
 use async_trait::async_trait;
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixStream;
 use tokio::process::Command;
 use tracing::{debug, error, info, instrument, warn};
 

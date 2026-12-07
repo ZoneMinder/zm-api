@@ -33,6 +33,8 @@ mod it_control_presets;
 mod it_controls;
 mod it_cron_jobs;
 mod it_crud_round_trips;
+// Runs shell scripts as stand-in daemons.
+#[cfg(unix)]
 mod it_daemon_control;
 mod it_devices;
 mod it_discovery_onboard;

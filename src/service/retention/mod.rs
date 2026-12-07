@@ -448,10 +448,17 @@ const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const MIB: f64 = 1024.0 * 1024.0;
 
 /// `(total_bytes, available_bytes)` for the filesystem holding `path`.
+#[cfg(unix)]
 fn fs_total_avail(path: &str) -> Option<(u64, u64)> {
     let s = nix::sys::statvfs::statvfs(Path::new(path)).ok()?;
     let frag = s.fragment_size() as u64;
     Some((s.blocks() as u64 * frag, s.blocks_available() as u64 * frag))
+}
+
+#[cfg(windows)]
+fn fs_total_avail(path: &str) -> Option<(u64, u64)> {
+    let (total, _free, available) = crate::util::win_sys::disk_space(Path::new(path)).ok()?;
+    Some((total, available))
 }
 
 /// Sum of file sizes under `dir`, following no symlinks. Missing → 0.

@@ -157,11 +157,18 @@ pub fn resolve_socket(
         .map(|p| p.to_string())
 }
 
+#[cfg(unix)]
 fn socket_exists(path: &str) -> bool {
     use std::os::unix::fs::FileTypeExt;
     std::fs::metadata(path)
         .map(|m| m.file_type().is_socket())
         .unwrap_or(false)
+}
+
+/// MariaDB on Windows listens on TCP or a named pipe, never a socket file.
+#[cfg(not(unix))]
+fn socket_exists(_path: &str) -> bool {
+    false
 }
 
 /// Placeholder values that trigger zm.conf fallback

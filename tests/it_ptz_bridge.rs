@@ -21,8 +21,8 @@ use common::harness::{superuser_token, TestApp};
 use sea_orm::{ActiveModelTrait, Set};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixListener;
 use zm_api::ptz::PtzManager;
+use zm_api::util::uds::UnixListener;
 
 /// Listen on `zmcontrol-{monitor}.sock` and keep every command received.
 fn fake_zmcontrol(dir: &Path, monitor_id: u32) -> Arc<Mutex<Vec<Value>>> {

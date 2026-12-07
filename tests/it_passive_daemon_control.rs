@@ -17,7 +17,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Listen on `dir/zmdc.sock`; record each message and reply with `reply`.
 fn fake_zmdc(dir: &std::path::Path, reply: &'static str) -> Arc<Mutex<Vec<String>>> {
-    let listener = tokio::net::UnixListener::bind(dir.join("zmdc.sock")).unwrap();
+    let listener = zm_api::util::uds::UnixListener::bind(dir.join("zmdc.sock")).unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&seen);
     tokio::spawn(async move {

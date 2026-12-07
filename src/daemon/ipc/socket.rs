@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::path::Path;
 use std::time::Duration;
 
+use crate::util::uds::{UnixListener, UnixStream};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
 use tracing::{debug, error, info, warn};
 
@@ -141,6 +141,12 @@ impl DaemonSocketServer {
             let perms = std::fs::Permissions::from_mode(0o660);
             std::fs::set_permissions(&self.socket_path, perms)?;
         }
+        // On Windows the socket file's ACL decides who may connect, and a new
+        // file inherits its folder's, which can let every local user in.
+        // ZoneMinder's Perl clients don't run there, so only zm-api's own
+        // account may use it.
+        #[cfg(windows)]
+        crate::util::win_acl::restrict_to_owner(&self.socket_path)?;
 
         loop {
             tokio::select! {

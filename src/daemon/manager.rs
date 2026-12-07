@@ -524,13 +524,16 @@ impl DaemonManager {
             let mut pid_map = self.pid_map.write().await;
             pid_map.remove(&pid);
 
-            return Ok(DaemonResponse::ok(format!("Stopped {}", id)));
+            Ok(DaemonResponse::ok(format!("Stopped {}", id)))
         }
 
-        Ok(DaemonResponse::ok(format!(
-            "Sent stop signal to {} (PID {}), waiting for graceful shutdown",
-            id, pid
-        )))
+        #[cfg(unix)]
+        {
+            Ok(DaemonResponse::ok(format!(
+                "Sent stop signal to {} (PID {}), waiting for graceful shutdown",
+                id, pid
+            )))
+        }
     }
 
     /// Force kill a daemon process immediately with SIGKILL.
@@ -799,6 +802,7 @@ impl DaemonManager {
 
         #[cfg(not(unix))]
         {
+            let _ = pid;
             Ok(DaemonResponse::error(
                 "SIGHUP not supported on this platform",
             ))
@@ -2158,8 +2162,11 @@ impl DaemonManager {
         // flag. An older one exits 1 on an unknown flag, so ask first.
         let binary = self.zmcore_binary(&rt);
         if zmcore_supports_control_uid(&binary).await {
-            extra.push("--control-uid".to_string());
-            extra.push(nix::unistd::geteuid().as_raw().to_string());
+            let (flag, me) = control_peer_arg();
+            if let Some(me) = me {
+                extra.push(flag.to_string());
+                extra.push(me);
+            }
         }
         self.start_daemon_with_stdin(&id, &extra, Some(payload))
             .await
@@ -2685,6 +2692,7 @@ impl DaemonManager {
         }
         #[cfg(not(unix))]
         {
+            let _ = pid;
             Ok(DaemonResponse::error("log rotation signals are unix-only"))
         }
     }
@@ -3150,16 +3158,40 @@ async fn zmcore_supports_control_uid(binary: &std::path::Path) -> bool {
 }
 
 fn help_mentions_control_uid(text: &[u8]) -> bool {
-    String::from_utf8_lossy(text).contains("--control-uid")
+    String::from_utf8_lossy(text).contains(control_peer_arg().0)
+}
+
+/// The zm-core flag naming zm-api as its control peer, and this process's
+/// identity for it: `--control-uid <euid>` on Unix, `--control-sid <SID>` on
+/// Windows, which has no uids.
+#[cfg(unix)]
+fn control_peer_arg() -> (&'static str, Option<String>) {
+    (
+        "--control-uid",
+        Some(nix::unistd::geteuid().as_raw().to_string()),
+    )
+}
+
+#[cfg(windows)]
+fn control_peer_arg() -> (&'static str, Option<String>) {
+    (
+        "--control-sid",
+        crate::util::win_acl::current_user_sid_string().ok(),
+    )
+}
+
+/// A path a daemon argument may name: absolute and with no `..` in it.
+fn safe_daemon_path(p: &str) -> bool {
+    std::path::Path::new(p).is_absolute() && !p.contains("..")
 }
 
 /// Validate the `zm-core` worker arg list (order-independent). Requires exactly
 /// `--monitor-id`, `--pipeline` and `--socket`, each with a valid value, and
-/// allows one `--control-uid <uid>`. The
+/// allows one `--control-uid <uid>` (`--control-sid <SID>` on Windows). The
 /// pipeline value is either an absolute path or `-` (read the config from stdin,
 /// which is how zm-api delivers it in-memory so credentials never touch disk).
 fn validate_zmnext_args(args: &[String]) -> Result<(), String> {
-    let safe_path = |p: &str| p.starts_with('/') && !p.contains("..");
+    let safe_path = safe_daemon_path;
     // Must be whole flag/value pairs. Checking the length up front lets us
     // iterate `chunks(2)` with every chunk guaranteed to have two elements
     // (avoids `chunks_exact`, which a newer clippy flags for `as_chunks`).
@@ -3171,6 +3203,13 @@ fn validate_zmnext_args(args: &[String]) -> Result<(), String> {
     for pair in args.chunks(2) {
         match (pair[0].as_str(), pair[1].as_str()) {
             ("--control-uid", v) if !have_control_uid && v.parse::<u32>().is_ok() => {
+                have_control_uid = true
+            }
+            ("--control-sid", v)
+                if !have_control_uid
+                    && v.starts_with("S-1-")
+                    && v[4..].chars().all(|c| c.is_ascii_digit() || c == '-') =>
+            {
                 have_control_uid = true
             }
             ("--monitor-id", v) if v.parse::<u32>().is_ok() => have_monitor = true,
@@ -3190,7 +3229,7 @@ fn validate_zmnext_args(args: &[String]) -> Result<(), String> {
 /// zm-api generates these itself; the validator still enforces the shape so a
 /// forwarded IPC/HTTP request can't smuggle arbitrary args.
 fn validate_zminfer_args(args: &[String]) -> Result<(), String> {
-    let safe_path = |p: &str| p.starts_with('/') && !p.contains("..");
+    let safe_path = safe_daemon_path;
     match args {
         [g, gpu, s, sock]
             if g == "--gpu" && gpu.parse::<u32>().is_ok() && s == "--socket" && safe_path(sock) =>
@@ -3908,6 +3947,16 @@ mod tests {
         assert!(validate_daemon_spec("zmtrack.pl", &args(&["-m", "3"])).is_ok());
     }
 
+    /// An absolute path on this platform: the Unix path as given, or the same
+    /// path on drive C: on Windows, where `/run/x` is relative to the drive.
+    fn abs(p: &str) -> String {
+        if cfg!(windows) {
+            format!("C:{}", p.replace('/', "\\"))
+        } else {
+            p.to_string()
+        }
+    }
+
     #[test]
     fn test_validate_zmnext_worker_spec() {
         // Valid, order-independent.
@@ -3917,9 +3966,9 @@ mod tests {
                 "--monitor-id",
                 "7",
                 "--pipeline",
-                "/var/lib/zm-api/pipelines/monitor_7.json",
+                &abs("/var/lib/zm-api/pipelines/monitor_7.json"),
                 "--socket",
-                "/run/zm/stream_7.sock",
+                &abs("/run/zm/stream_7.sock"),
             ])
         )
         .is_ok());
@@ -3927,9 +3976,9 @@ mod tests {
             "zm-core",
             &args(&[
                 "--socket",
-                "/run/zm/stream_7.sock",
+                &abs("/run/zm/stream_7.sock"),
                 "--pipeline",
-                "/p/monitor_7.json",
+                &abs("/p/monitor_7.json"),
                 "--monitor-id",
                 "7",
             ])
@@ -4002,8 +4051,10 @@ mod tests {
         let id = zminfer_daemon_id(0);
         assert_eq!(id, "zm-infer --gpu 0");
         // id + the `--socket` extra parse back into a validated arg list.
-        let (command, parsed) =
-            parse_daemon_command(&id, &args(&["--socket", "/run/zm/zm_infer_gpu0.sock"]));
+        let (command, parsed) = parse_daemon_command(
+            &id,
+            &args(&["--socket", &abs("/run/zm/zm_infer_gpu0.sock")]),
+        );
         assert_eq!(command, "zm-infer");
         assert!(validate_daemon_spec(&command, &parsed).is_ok());
         // Reject a relative/traversal socket, a non-numeric gpu, and a missing gpu.
@@ -4241,7 +4292,7 @@ mod tests {
                 "--pipeline",
                 "-",
                 "--socket",
-                "/run/zm/stream_3.sock",
+                &abs("/run/zm/stream_3.sock"),
             ]
             .iter()
             .map(|s| s.to_string())
@@ -4255,12 +4306,19 @@ mod tests {
         assert!(
             validate_zmnext_args(&base(&["--control-uid", "1", "--control-uid", "2"])).is_err()
         );
+        let sid = "S-1-5-21-1004336348-1177238915-682003330-512";
+        assert!(validate_zmnext_args(&base(&["--control-sid", sid])).is_ok());
+        assert!(validate_zmnext_args(&base(&["--control-sid", "S-1-5-x; rm"])).is_err());
+        assert!(validate_zmnext_args(&base(&["--control-sid", "Everyone"])).is_err());
+        assert!(
+            validate_zmnext_args(&base(&["--control-uid", "1", "--control-sid", sid])).is_err()
+        );
     }
 
     /// The `--help` text zm-next's Phase 1 zm-core prints (dev box, 2026-09-14).
     #[tokio::test]
     async fn control_uid_support_is_read_from_help() {
-        let help = b"Options:\n  --socket <path>      Unix socket\n  --control-uid <uid>  Also accept commands from this uid";
+        let help = b"Options:\n  --socket <path>      Unix socket\n  --control-uid <uid>  Also accept commands from this uid\n  --control-sid <who>  Windows form of --control-uid";
         assert!(help_mentions_control_uid(help));
         assert!(!help_mentions_control_uid(
             b"Usage: zm-core --pipeline <pipeline.json | ->"
@@ -4268,17 +4326,26 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("zmcore_probe_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        let new_help = format!("  {} ID  Also accept commands", control_peer_arg().0);
         for (name, text, want) in [
-            ("new", "  --control-uid <uid>  Also accept commands", true),
-            ("old", "  --socket <path>  Unix socket", false),
+            ("new", new_help.as_str(), true),
+            ("old", "  --socket PATH  Unix socket", false),
         ] {
-            let bin = dir.join(name);
-            std::fs::write(&bin, format!("#!/bin/sh\necho '{text}'\n")).unwrap();
             #[cfg(unix)]
-            {
+            let bin = {
                 use std::os::unix::fs::PermissionsExt;
+                let bin = dir.join(name);
+                std::fs::write(&bin, format!("#!/bin/sh\necho '{text}'\n")).unwrap();
                 std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-            }
+                bin
+            };
+            // Windows runs a .cmd file as a program, which a shell script isn't.
+            #[cfg(windows)]
+            let bin = {
+                let bin = dir.join(format!("{name}.cmd"));
+                std::fs::write(&bin, format!("@echo {text}\r\n")).unwrap();
+                bin
+            };
             // A test forking in parallel can briefly hold the just-written
             // file open, and exec then fails with ETXTBSY. Wait it out.
             for _ in 0..100 {

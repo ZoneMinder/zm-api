@@ -14,8 +14,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
-use tokio::net::UnixListener;
 use tokio::task::JoinHandle;
+use zm_api::util::uds::UnixListener;
 
 const CLIP: &[u8] = include_bytes!("../fixtures/testsrc-320x240-10fps.h264");
 const FRAME_INTERVAL: Duration = Duration::from_millis(100);

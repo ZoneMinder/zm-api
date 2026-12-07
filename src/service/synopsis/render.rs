@@ -173,9 +173,15 @@ pub fn render_mp4(
         .collect();
 
     // --- muxer + encoder setup ---------------------------------------------
-    let codec = encoder::find(codec::Id::H264).ok_or_else(|| {
-        SynopsisError::EncoderUnavailable("no H.264 encoder in linked ffmpeg".into())
-    })?;
+    // libx264 is what the options below are for. Builds without it (vcpkg's
+    // FFmpeg on Windows, which leaves GPL code out) may still offer a
+    // hardware H.264 encoder; use it if it opens with these settings.
+    let libx264 = encoder::find_by_name("libx264");
+    let codec = libx264
+        .or_else(|| encoder::find(codec::Id::H264))
+        .ok_or_else(|| {
+            SynopsisError::EncoderUnavailable("no H.264 encoder in linked ffmpeg".into())
+        })?;
 
     let mut octx = format::output(&out_path).map_err(enc_err("open output"))?;
     let global_header = octx.format().flags().contains(format::Flags::GLOBAL_HEADER);
@@ -199,7 +205,16 @@ pub fn render_mp4(
     let mut opts = Dictionary::new();
     opts.set("preset", "veryfast");
     opts.set("crf", "23");
-    let mut enc = enc.open_with(opts).map_err(enc_err("open encoder"))?;
+    let mut enc = match enc.open_with(opts) {
+        Ok(enc) => enc,
+        Err(e) if libx264.is_none() => {
+            return Err(SynopsisError::EncoderUnavailable(format!(
+                "no libx264, and {} would not open: {e}",
+                codec.name()
+            )))
+        }
+        Err(e) => return Err(enc_err("open encoder")(e)),
+    };
     ost.set_parameters(&enc);
     // The encoder's authoritative time_base after open (used for packet pts/dts).
     let enc_tb = enc.time_base();

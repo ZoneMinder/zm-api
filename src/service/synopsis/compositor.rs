@@ -30,7 +30,7 @@ pub fn safe_asset_path(base: &Path, rel: &str) -> Option<PathBuf> {
         return None;
     }
     let candidate = Path::new(rel);
-    if candidate.is_absolute() {
+    if crate::util::path::is_anchored(candidate) {
         return None;
     }
     Some(base.join(candidate))
@@ -490,6 +490,18 @@ mod tests {
         assert_eq!(safe_asset_path(base, "../../etc/passwd"), None);
         assert_eq!(safe_asset_path(base, "/etc/passwd"), None);
         assert_eq!(safe_asset_path(base, ""), None);
+        // On Windows each of these leaves `base` once joined. (On Unix they
+        // are ordinary file names.)
+        if cfg!(windows) {
+            for rel in [
+                r"\Windows\win.ini",
+                r"C:secret.txt",
+                r"C:\secret.txt",
+                r"\\server\share\x",
+            ] {
+                assert_eq!(safe_asset_path(base, rel), None, "{rel}");
+            }
+        }
     }
 
     #[test]

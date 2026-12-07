@@ -1832,7 +1832,7 @@ mod tests {
         };
         use tokio::io::AsyncReadExt;
 
-        let listener = tokio::net::UnixListener::bind(&path).expect("bind fake worker");
+        let listener = crate::util::uds::UnixListener::bind(&path).expect("bind fake worker");
         tokio::spawn(async move {
             let Ok((mut stream, _)) = listener.accept().await else {
                 return;
@@ -1992,7 +1992,7 @@ mod tests {
         use tokio::io::AsyncReadExt;
 
         let dir = test_sock_dir("router_hello");
-        let listener = tokio::net::UnixListener::bind(dir.join("stream_40.sock")).unwrap();
+        let listener = crate::util::uds::UnixListener::bind(dir.join("stream_40.sock")).unwrap();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let hello = serde_json::json!({
