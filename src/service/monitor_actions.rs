@@ -10,7 +10,7 @@
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, NotSet, QueryFilter, QueryOrder, Set};
 
 use crate::dto::request::monitor_actions::{
-    ActionType, CreateMonitorActionRequest, TriggerOn, UpdateMonitorActionRequest,
+    ActionTime, ActionType, CreateMonitorActionRequest, TriggerOn, UpdateMonitorActionRequest,
 };
 use crate::dto::response::monitor_actions::{ActionTargetResponse, MonitorActionResponse};
 use crate::dto::response::ptz::PtzCommandResponse;
@@ -114,20 +114,27 @@ async fn check_target(
 fn resolve_schedule(
     trigger: TriggerOn,
     requested: Option<&str>,
+    at: Option<&ActionTime>,
     existing: &str,
 ) -> AppResult<String> {
     if trigger != TriggerOn::Schedule {
         return Ok(String::new());
     }
-    let spec = requested.unwrap_or(existing).trim();
-    if crate::service::crontab::schedule_is_valid(spec) {
-        Ok(spec.to_string())
-    } else {
-        Err(AppError::BadRequestError(format!(
+    let spec = match (requested, at) {
+        (Some(_), Some(_)) => {
+            return Err(AppError::BadRequestError(
+                "give `schedule` or `at`, not both".into(),
+            ))
+        }
+        (None, Some(at)) => at.to_cron(),
+        (requested, None) => requested.unwrap_or(existing).to_string(),
+    };
+    crate::service::crontab::canonical_schedule(&spec).ok_or_else(|| {
+        AppError::BadRequestError(format!(
             "schedule {spec:?} is not a five-field cron spec this can run \
              (minute hour day-of-month month day-of-week; *, lists, ranges, steps)"
-        )))
-    }
+        ))
+    })
 }
 
 /// zmc reads its action list at start.
@@ -176,7 +183,7 @@ pub async fn create(
     )
     .await?;
     let trigger = req.trigger_on.unwrap_or(TriggerOn::EventStart);
-    let schedule = resolve_schedule(trigger, req.schedule.as_deref(), "")?;
+    let schedule = resolve_schedule(trigger, req.schedule.as_deref(), req.at.as_ref(), "")?;
     let am = monitor_actions::ActiveModel {
         id: NotSet,
         monitor_id: Set(monitor_id),
@@ -222,7 +229,7 @@ pub async fn update(
     };
     // A trigger this build doesn't know keeps its stored schedule untouched.
     let schedule = match trigger {
-        Some(t) => resolve_schedule(t, req.schedule.as_deref(), &row.schedule)?,
+        Some(t) => resolve_schedule(t, req.schedule.as_deref(), req.at.as_ref(), &row.schedule)?,
         None => row.schedule.clone(),
     };
 

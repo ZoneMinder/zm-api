@@ -43,6 +43,11 @@ pub async fn get_monitor_pipeline(
 #[utoipa::path(
     put,
     path = "/api/v3/monitors/{id}/pipeline",
+    description = "Replace the monitor's processing graph. A setting that takes a model \
+        (`model_path` and the like) names an enabled one from `/ai/models`, as \
+        `{\"$model\": \"<name>\"}`; a file path is refused. Leave `model_path` out of an \
+        object detector to use the server's configured model. The error for an unknown \
+        name lists the models there are.",
     params(("id" = u32, Path, description = "Monitor identifier")),
     responses(
         (status = 200, description = "Graph replaced", body = MonitorPipelineResponse),

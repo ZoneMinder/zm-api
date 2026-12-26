@@ -42,6 +42,7 @@ const KNOWN_KINDS: &[&str] = &[
     "audio_detect",
     "recognize_face",
     "lpr",
+    "vehicle_speed",
     "output_mqtt",
     "output_webhook",
     "store_snapshot",
@@ -84,6 +85,7 @@ const SERVER_PATH_KEYS: &[(&str, &str)] = &[
     ("decode_detect", "decode_path"),
     ("store_snapshot", "root"),
     ("motion_pixel_diff", "plate_dir"),
+    ("lpr", "log_dir"),
 ];
 
 /// `(kind, key)` settings naming a host the worker connects to. One on this
@@ -92,7 +94,412 @@ const DESTINATION_HOST_KEYS: &[(&str, &str)] = &[
     ("output_webhook", "url"),
     ("llm_event_review", "server_url"),
     ("output_mqtt", "host"),
+    ("describe_vlm", "server_url"),
 ];
+
+/// Every setting a stored graph may give each plugin: the ones zm-next's
+/// plugins read, minus those the server sets ([`SERVER_PATH_KEYS`], shared
+/// inference). A list of what is allowed and not of what isn't, so that a
+/// setting zm-next adds is refused until somebody has looked at what it does.
+/// A test checks it against zm-next's schemas.
+const CFG_KEYS: &[(&str, &[&str])] = &[
+    (
+        "decode_ffmpeg",
+        &[
+            "threads",
+            "stream_filter",
+            "scale",
+            "output_format",
+            "codec",
+            "hw_decode",
+            "hwaccel",
+            "gpu_output",
+        ],
+    ),
+    (
+        "decode_detect",
+        &[
+            "model_path",
+            "input_size",
+            "conf_threshold",
+            "roi_motion",
+            "motion_events",
+            "motion",
+            "zones",
+            "class_names",
+            "class_filter",
+            "stream_filter",
+            "max_fps",
+            "still_after",
+            "hw",
+            "codec",
+        ],
+    ),
+    (
+        "detect_onnx",
+        &[
+            "model_path",
+            "input_size",
+            "conf_threshold",
+            "frame_width",
+            "frame_height",
+            "reid",
+            "reid_model_path",
+            "reid_input_w",
+            "reid_input_h",
+            "ep",
+            "openvino_device",
+            "class_filter",
+            "stream_filter",
+            "class_names",
+            "roi_motion",
+            "motion_downscale",
+            "motion_threshold",
+            "motion_min_changed",
+            "max_regions",
+            "full_sweep_sec",
+            "shared_engine",
+            "shared_max_batch",
+            "shared_max_wait_us",
+        ],
+    ),
+    (
+        "detect_openvocab",
+        &[
+            "model_path",
+            "prompts",
+            "conf_threshold",
+            "ep",
+            "frame_width",
+            "frame_height",
+            "input_size",
+            "stream_filter",
+        ],
+    ),
+    (
+        "detect_pose",
+        &[
+            "model_path",
+            "conf_threshold",
+            "ep",
+            "frame_width",
+            "frame_height",
+            "input_size",
+            "iou_threshold",
+            "keypoint_names",
+            "stream_filter",
+        ],
+    ),
+    (
+        "detect_seg",
+        &[
+            "model_path",
+            "class_filter",
+            "class_names",
+            "conf_threshold",
+            "emit_soft_mask",
+            "ep",
+            "event_type",
+            "frame_width",
+            "frame_height",
+            "input_size",
+            "iou_threshold",
+            "mask_dim",
+            "mask_format",
+            "num_classes",
+            "soft_mask_max_edge",
+            "stream_filter",
+        ],
+    ),
+    (
+        "motion_gate",
+        &[
+            "cooldown_frames",
+            "downscale",
+            "frame_width",
+            "frame_height",
+            "gate",
+            "min_changed_pixels",
+            "pixel_threshold",
+            "stream_filter",
+        ],
+    ),
+    (
+        "motion_pixel_diff",
+        &[
+            "frame_width",
+            "frame_height",
+            "threshold",
+            "min_pixels",
+            "downscale",
+            "out_width",
+            "out_height",
+            "zone_aware",
+            "enable_background_update",
+            "background_learning_rate",
+            "enable_motion_map",
+            "enable_filtering",
+            "plate_export",
+            "plate_refresh_secs",
+            "plate_on_illum_change",
+            "monitor_id",
+        ],
+    ),
+    (
+        "zones",
+        &["monitor_id", "frame_width", "frame_height", "zones"],
+    ),
+    (
+        "tracker",
+        &[
+            "iou_threshold",
+            "max_age",
+            "min_hits",
+            "class_gated",
+            "appearance_threshold",
+            "appearance_weight",
+            "embed_alpha",
+            "det_high_thresh",
+            "low_iou_threshold",
+            "ocm_weight",
+        ],
+    ),
+    ("analytics_rules", &["rules"]),
+    (
+        "alert_policy",
+        &[
+            "classes",
+            "cooldown_sec",
+            "move_frac",
+            "realert_on_move",
+            "stationary_sec",
+            "stream_filter",
+        ],
+    ),
+    (
+        "describe_vlm",
+        &[
+            "server_url",
+            "model",
+            "prompt",
+            "frames",
+            "frame_interval_ms",
+            "json_output",
+            "max_tokens",
+            "frame_width",
+            "frame_height",
+            "interval_sec",
+            "stream_filter",
+            "trigger_types",
+        ],
+    ),
+    (
+        "llm_event_review",
+        &[
+            "provider",
+            "server_url",
+            "model",
+            "api_key",
+            "frame_width",
+            "frame_height",
+            "prompt",
+            "max_pixels",
+            "timeout_sec",
+            "enable_thinking",
+            "montage",
+            "montage_frames",
+            "montage_cols",
+            "montage_window_sec",
+            "montage_sample_fps",
+            "montage_max_pixels",
+            "store_max_pixels",
+            "montage_crop",
+            "montage_crop_margin",
+            "montage_crop_min_frac",
+            "montage_prompt",
+            "narrate",
+            "narrator_idle_sec",
+            "narrator_min_captions",
+            "narrator_prompt",
+            "debounce_sec",
+            "classes",
+            "stream_filter",
+            "trigger_events",
+        ],
+    ),
+    (
+        "audio_detect",
+        &[
+            "model_path",
+            "audio_stream_id",
+            "codec",
+            "conf_threshold",
+            "fmax",
+            "fmin",
+            "hop_length",
+            "hop_sec",
+            "input_type",
+            "labels",
+            "mel_log10",
+            "mel_log_offset",
+            "mel_slaney",
+            "n_fft",
+            "n_mels",
+            "sample_rate",
+            "top_k",
+            "window_sec",
+        ],
+    ),
+    (
+        "recognize_face",
+        &[
+            "detector_model_path",
+            "embedder_model_path",
+            "gallery",
+            "conf_threshold",
+            "embed_mean",
+            "embed_scale",
+            "embed_size",
+            "ep",
+            "frame_width",
+            "frame_height",
+            "input_size",
+            "match_threshold",
+            "stream_filter",
+        ],
+    ),
+    (
+        "lpr",
+        &[
+            "detector_model_path",
+            "ocr_model_path",
+            "ep",
+            "find_in",
+            "line",
+            "formats",
+            "watchlist",
+            "conf_threshold",
+            "keep_days",
+            "allow_unmasked",
+            "frame_width",
+            "frame_height",
+            "stream_filter",
+        ],
+    ),
+    (
+        "vehicle_speed",
+        &[
+            "calibration",
+            "zone",
+            "classes",
+            "stream_id",
+            "limit_kmh",
+            "speed_factor",
+            "min_frames",
+            "min_distance_m",
+            "max_margin_pct",
+            "calibration_error_pct",
+        ],
+    ),
+    (
+        "output_mqtt",
+        &[
+            "host",
+            "port",
+            "base_topic",
+            "client_id",
+            "username",
+            "password",
+            "qos",
+        ],
+    ),
+    (
+        "output_webhook",
+        &["url", "timeout_ms", "auth_header", "event_types"],
+    ),
+    (
+        "store_snapshot",
+        &[
+            "allow_unmasked",
+            "trigger_types",
+            "min_interval_ms",
+            "jpeg_quality",
+            "frame_width",
+            "frame_height",
+            "stream_filter",
+        ],
+    ),
+    (
+        "review_export",
+        &[
+            "monitor_id",
+            "frame_width",
+            "frame_height",
+            "sample_fps",
+            "cutout_max_edge",
+            "feather",
+            "ring_size",
+            "max_samples",
+            "stream_filter",
+        ],
+    ),
+    (
+        "overlay",
+        &[
+            "color",
+            "draw_labels",
+            "event_types",
+            "frame_width",
+            "frame_height",
+            "label_scale",
+            "stream_filter",
+            "thickness",
+            "ttl_ms",
+        ],
+    ),
+    (
+        "privacy_mask",
+        &[
+            "frame_width",
+            "frame_height",
+            "mode",
+            "blur_size",
+            "stream_filter",
+            "units",
+            "on_size_mismatch",
+            "regions",
+            "dynamic",
+        ],
+    ),
+    (
+        "encode_ffmpeg",
+        &[
+            "codec",
+            "hwaccel",
+            "encoder",
+            "bitrate",
+            "gop",
+            "fps",
+            "preset",
+            "tune",
+            "frame_width",
+            "frame_height",
+            "stream_filter",
+            "output_stream_id",
+        ],
+    ),
+    ("hello", &[]),
+];
+
+/// What a face in `recognize_face`'s `gallery` may have. zm-next also reads
+/// `image_path`, a file on this server.
+const GALLERY_KEYS: &[&str] = &["name", "embedding"];
+
+fn known_cfg_key(kind: &str, key: &str) -> bool {
+    CFG_KEYS
+        .iter()
+        .any(|(k, keys)| *k == kind && keys.contains(&key))
+}
 
 /// Validate a stored processing-graph document. Returns a human-readable reason
 /// on the first problem found.
@@ -111,9 +518,9 @@ pub fn validate_graph(doc: &Value) -> Result<(), String> {
 }
 
 /// Ready a stored graph for composing: settings go under `cfg`, where the
-/// values zm-api adds go too, and [`SERVER_PATH_KEYS`] come out. A graph saved
-/// before those were refused then runs with the server's own paths, instead of
-/// failing validation and losing the rest of its settings.
+/// values zm-api adds go too, and settings not in [`CFG_KEYS`] come out. A graph
+/// saved before those were refused then runs without them, instead of failing
+/// validation and losing the rest of its settings.
 pub fn prepare_stored(doc: &mut Value) {
     fn walk(node: &mut Value) {
         let kind = node
@@ -130,7 +537,21 @@ pub fn prepare_stored(doc: &mut Value) {
             }
         }
         if let Some(cfg) = node.get_mut("cfg").and_then(Value::as_object_mut) {
-            cfg.retain(|key, _| !SERVER_PATH_KEYS.contains(&(kind.as_str(), key.as_str())));
+            cfg.retain(|key, _| {
+                let known = known_cfg_key(&kind, key);
+                if !known {
+                    tracing::warn!("stored pipeline: leaving out `{kind}` setting {key:?}");
+                }
+                known
+            });
+            if kind == "recognize_face" {
+                let faces = cfg.get_mut("gallery").and_then(Value::as_array_mut);
+                for face in faces.into_iter().flatten() {
+                    if let Some(face) = face.as_object_mut() {
+                        face.retain(|key, _| GALLERY_KEYS.contains(&key.as_str()));
+                    }
+                }
+            }
         }
         if let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) {
             children.iter_mut().for_each(walk);
@@ -214,6 +635,20 @@ fn validate_node(node: &Value) -> Result<(), String> {
                     "`{kind}` `{key}` must not point at a cloud metadata service"
                 ));
             }
+            if super::models::is_model_key(kind, key) && super::models::model_name(value).is_none()
+            {
+                return Err(super::models::not_a_reference(kind, key));
+            }
+            if (kind, key.as_str()) == ("recognize_face", "gallery") {
+                let faces = value.as_array().into_iter().flatten();
+                if let Some(other) = faces
+                    .filter_map(Value::as_object)
+                    .flat_map(|face| face.keys())
+                    .find(|k| !GALLERY_KEYS.contains(&k.as_str()))
+                {
+                    return Err(format!("a `{kind}` gallery entry may not have {other:?}"));
+                }
+            }
             if DECLARED_CFG_KEYS.contains(&(kind, key.as_str())) {
                 continue;
             }
@@ -221,6 +656,9 @@ fn validate_node(node: &Value) -> Result<(), String> {
                 return Err(format!(
                     "`{kind}` cfg may not contain `{key}` — capture/credentials are injected at spawn, never stored"
                 ));
+            }
+            if !known_cfg_key(kind, key) {
+                return Err(format!("`{kind}` has no setting {key:?}"));
             }
         }
     }
@@ -278,11 +716,7 @@ mod tests {
             .expect("read zm-next plugins/CMakeLists.txt");
         let actual: BTreeSet<&str> = cmake
             .lines()
-            .filter_map(|l| {
-                l.trim()
-                    .strip_prefix("add_subdirectory(")?
-                    .strip_suffix(')')
-            })
+            .filter_map(|l| l.trim().strip_prefix("zm_add_plugin(")?.strip_suffix(')'))
             .collect();
         assert_eq!(
             zmnext_plugin_kinds(),
@@ -393,7 +827,7 @@ mod tests {
         // store_snapshot is allowed (distinct from the composed `store`); a
         // benign cfg key passes.
         let ok =
-            json!({ "plugins": [ { "kind": "store_snapshot", "cfg": { "interval_sec": 5 } } ] });
+            json!({ "plugins": [ { "kind": "store_snapshot", "cfg": { "min_interval_ms": 5 } } ] });
         assert!(validate_graph(&ok).is_ok());
     }
 
@@ -470,6 +904,7 @@ mod tests {
             ("output_webhook", "url"),
             ("llm_event_review", "server_url"),
             ("output_mqtt", "host"),
+            ("describe_vlm", "server_url"),
         ] {
             let bad = json!({ "kind": kind, "cfg": { key: "http://169.254.169.254/latest" } });
             assert!(one(bad).unwrap_err().contains(key));
@@ -477,6 +912,117 @@ mod tests {
             let ok = json!({ "kind": kind, "cfg": { key: "http://127.0.0.1:8000/v1" } });
             assert!(one(ok).is_ok());
         }
+    }
+
+    #[test]
+    fn a_model_is_named_and_never_a_path() {
+        for (kind, key) in super::super::models::MODEL_KEYS {
+            for bad in [
+                json!("/etc/passwd"),
+                json!(""),
+                json!(7),
+                json!({ "$model": "" }),
+                json!({ "$model": "a", "path": "/etc/passwd" }),
+            ] {
+                let err = one(json!({ "kind": kind, "cfg": { *key: bad } })).unwrap_err();
+                assert!(err.contains(key) && err.contains("$model"), "{err}");
+            }
+            let named = json!({ "kind": kind, "cfg": { *key: { "$model": "a" } } });
+            assert_eq!(one(named), Ok(()));
+        }
+    }
+
+    #[test]
+    fn a_face_gallery_may_not_name_files() {
+        let gallery =
+            |face: Value| json!({ "kind": "recognize_face", "cfg": { "gallery": [face] } });
+        assert_eq!(
+            one(gallery(json!({ "name": "Al", "embedding": [0.1] }))),
+            Ok(())
+        );
+        let with_file = gallery(json!({ "name": "Al", "image_path": "/etc/passwd" }));
+        assert!(one(with_file.clone()).unwrap_err().contains("image_path"));
+        let mut old = json!({ "plugins": [with_file] });
+        prepare_stored(&mut old);
+        assert_eq!(
+            old["plugins"][0]["cfg"]["gallery"],
+            json!([{ "name": "Al" }])
+        );
+    }
+
+    #[test]
+    fn a_setting_nobody_has_looked_at_is_refused() {
+        let node = json!({ "kind": "tracker", "cfg": { "max_age": 3, "debug_dump": "/x" } });
+        assert!(one(node.clone()).unwrap_err().contains("debug_dump"));
+        // In a graph saved earlier it is left out, and the rest kept.
+        let mut old = json!({ "plugins": [node] });
+        prepare_stored(&mut old);
+        assert_eq!(old["plugins"][0]["cfg"], json!({ "max_age": 3 }));
+        assert_eq!(validate_graph(&old), Ok(()));
+    }
+
+    /// The lists have to agree on every plugin, and nothing the server sets may
+    /// be let in by the allowlist.
+    #[test]
+    fn the_allowlist_covers_every_plugin_and_no_server_setting() {
+        let listed: BTreeSet<&str> = CFG_KEYS.iter().map(|(k, _)| *k).collect();
+        assert_eq!(listed, KNOWN_KINDS.iter().copied().collect());
+        assert_eq!(listed.len(), CFG_KEYS.len(), "a kind is listed twice");
+        for (kind, key) in SERVER_PATH_KEYS {
+            assert!(!known_cfg_key(kind, key), "{kind}.{key}");
+        }
+        for (kind, keys) in CFG_KEYS {
+            for key in *keys {
+                assert!(
+                    !FORBIDDEN_CFG_KEYS.contains(key)
+                        || DECLARED_CFG_KEYS.contains(&(kind, key))
+                        || super::super::secrets::is_secret_key(kind, key),
+                    "{kind}.{key}"
+                );
+                assert!(
+                    !key.contains("path") || super::super::models::is_model_key(kind, key),
+                    "{kind}.{key} looks like a file and is neither a model nor refused"
+                );
+            }
+        }
+        let listed_all = super::super::models::MODEL_KEYS
+            .iter()
+            .chain(DESTINATION_HOST_KEYS)
+            .chain(DECLARED_CFG_KEYS)
+            .chain(super::super::secrets::SECRET_KEYS);
+        for (kind, key) in listed_all {
+            assert!(known_cfg_key(kind, key), "{kind}.{key}");
+        }
+    }
+
+    /// Fails when a zm-next plugin gained or lost a setting. Runs only with
+    /// `ZMNEXT_SRC` pointing at a zm-next checkout. A new one belongs in
+    /// `CFG_KEYS` once it is known not to name a file, a host or a command, and
+    /// otherwise in the list for what it does name.
+    #[test]
+    fn the_allowlist_matches_zm_nexts_schemas() {
+        let Ok(src) = std::env::var("ZMNEXT_SRC") else {
+            return;
+        };
+        let mut checked = 0;
+        for (kind, keys) in CFG_KEYS {
+            let file = format!("{src}/plugins/{kind}/{kind}.schema.json");
+            let Ok(text) = std::fs::read_to_string(&file) else {
+                continue;
+            };
+            let schema: Value = serde_json::from_str(&text).unwrap();
+            let theirs: BTreeSet<&str> = schema["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .filter(|k| !SERVER_PATH_KEYS.contains(&(kind, k)))
+                .filter(|k| !matches!(*k, "infer_endpoint" | "gpu_id"))
+                .collect();
+            assert_eq!(theirs, keys.iter().copied().collect(), "{kind}");
+            checked += 1;
+        }
+        assert!(checked > 0, "no plugin schemas under {src}");
     }
 
     #[test]

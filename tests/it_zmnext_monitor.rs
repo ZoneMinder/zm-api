@@ -136,7 +136,7 @@ async fn another_servers_monitor_leaves_out_whether_zm_next_is_available() {
 }
 
 /// With no stored graph, `GET .../pipeline` shows the one zm-next would run.
-/// Only a caller who could save it sees where the model is on the server.
+/// It leaves out the configured model, whose path nobody may save or see.
 #[tokio::test]
 #[ignore = "requires the test database (APP_PROFILE=test-db)"]
 async fn the_pipeline_of_a_monitor_with_none_stored_is_the_generated_one() {
@@ -160,7 +160,7 @@ async fn the_pipeline_of_a_monitor_with_none_stored_is_the_generated_one() {
         !body["graph"]["plugins"].as_array().unwrap().is_empty(),
         "{body}"
     );
-    assert!(resp.text().contains("/srv/models/yolo.onnx"), "{body}");
+    assert!(!resp.text().contains("/srv/models"), "{body}");
 
     let viewer = token_with(UserPermissions {
         monitors: Level::View,
@@ -169,7 +169,6 @@ async fn the_pipeline_of_a_monitor_with_none_stored_is_the_generated_one() {
     let resp = app.get(&path, &viewer).await;
     assert_eq!(resp.status(), StatusCode::OK, "{}", resp.text());
     assert!(!resp.text().contains("/srv/models"), "{}", resp.text());
-    assert!(resp.text().contains("yolo.onnx"), "{}", resp.text());
 
     let missing = app
         .get("/api/v3/monitors/4294967295/pipeline", &superuser_token())

@@ -5209,6 +5209,26 @@
               }
             }
           },
+          "404": {
+            "description": "No such event",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The event is archived",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -12658,6 +12678,7 @@
         "tags": [
           "Monitors"
         ],
+        "description": "Replace the monitor's processing graph. A setting that takes a model (`model_path` and the like) names an enabled one from `/ai/models`, as `{\"$model\": \"<name>\"}`; a file path is refused. Leave `model_path` out of an object detector to use the server's configured model. The error for an unknown name lists the models there are.",
         "operationId": "put_monitor_pipeline",
         "parameters": [
           {
@@ -23374,6 +23395,37 @@
           }
         }
       },
+      "ActionTime": {
+        "type": "object",
+        "description": "A time of day a scheduled action runs at, on every day or on some days of\nthe week. In the server's time zone, as cron reads it.",
+        "required": [
+          "hour",
+          "minute"
+        ],
+        "properties": {
+          "days_of_week": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "0 is Sunday and 6 Saturday. Empty or left out: every day."
+          },
+          "hour": {
+            "type": "integer",
+            "format": "int32",
+            "maximum": 23,
+            "minimum": 0
+          },
+          "minute": {
+            "type": "integer",
+            "format": "int32",
+            "maximum": 59,
+            "minimum": 0
+          }
+        }
+      },
       "ActionType": {
         "type": "string",
         "description": "What the action does to the target monitor's device.",
@@ -26876,6 +26928,17 @@
           "action_type": {
             "$ref": "#/components/schemas/ActionType"
           },
+          "at": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ActionTime",
+                "description": "The time to run at, in place of a `schedule`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "audio_file": {
             "type": [
               "integer",
@@ -26903,7 +26966,7 @@
               "string",
               "null"
             ],
-            "description": "Five-field cron spec (`30 22 * * *`), required when `trigger_on` is\n`Schedule` and ignored otherwise. Standard fields with `*`, lists,\nranges and steps; no names."
+            "description": "Five-field cron spec (`30 22 * * *`). When `trigger_on` is `Schedule`,\ngive this or `at`; ignored otherwise. Standard fields with `*`, lists,\nranges and steps; no names."
           },
           "sequence": {
             "type": [
@@ -29240,7 +29303,7 @@
               "string",
               "null"
             ],
-            "description": "Why it was skipped or failed."
+            "description": "Why it was skipped or failed, or which lines `crontab` refused when the\nothers were installed."
           },
           "state": {
             "$ref": "#/components/schemas/CrontabState"
@@ -39147,6 +39210,17 @@
               }
             ]
           },
+          "at": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ActionTime",
+                "description": "The time to run at, in place of a `schedule`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "audio_file": {
             "type": [
               "integer",
@@ -39173,7 +39247,7 @@
               "string",
               "null"
             ],
-            "description": "See [`CreateMonitorActionRequest::schedule`]; required when the action\nis, or becomes, `Schedule` and has none yet."
+            "description": "See [`CreateMonitorActionRequest::schedule`]; this or `at` is required\nwhen the action is, or becomes, `Schedule` and has none yet."
           },
           "sequence": {
             "type": [

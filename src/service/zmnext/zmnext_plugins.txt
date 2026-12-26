@@ -1,5 +1,5 @@
-# zm-next plugin kinds, one per line: the add_subdirectory() entries of
-# zm-next/plugins/CMakeLists.txt at zm-next 405c18a (2026-09-13).
+# zm-next plugin kinds, one per line: the zm_add_plugin() entries of
+# zm-next/plugins/CMakeLists.txt at zm-next dbcbb7c (2026-12-26).
 # Source of truth for src/service/zmnext/graph.rs tests. Refresh when zm-next
 # adds or removes a plugin; ZMNEXT_SRC=<zm-next checkout> cargo test
 # zmnext_plugins_copy_matches_zm_next checks this copy against a checkout.
@@ -21,6 +21,7 @@ detect_pose
 detect_seg
 recognize_face
 lpr
+vehicle_speed
 tracker
 analytics_rules
 alert_policy

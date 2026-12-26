@@ -440,6 +440,151 @@ async fn a_camera_is_captured_without_the_shared_inference_daemon() {
     rig.finish().await;
 }
 
+/// Register a model; gone again when the guard drops.
+async fn register_model(rig: &Rig, name: &str, path: &str) -> RowGuard {
+    let model = rig
+        .send(
+            Method::POST,
+            "/ai/models",
+            json!({ "name": name, "model_path": path, "framework": "ONNX", "enabled": 1 }),
+        )
+        .await;
+    let id = model["id"].as_u64().unwrap() as u32;
+    RowGuard::new(format!("AI_Models#{id}"), move |db| async move {
+        let _ = zm_api::entity::ai_models::Entity::delete_by_id(id)
+            .exec(&db)
+            .await;
+    })
+}
+
+/// A detector beside a pose model on decoded pictures, which it needs.
+fn pose_graph(model: Value) -> Value {
+    json!({ "plugins": [
+        { "id": "d", "kind": "decode_detect", "cfg": {} },
+        { "id": "v", "kind": "decode_ffmpeg", "cfg": { "output_format": "rgb24" }, "children": [
+            { "id": "p", "kind": "detect_pose", "cfg": { "model_path": model } } ] }
+    ] })
+}
+
+/// The model [`pose_graph`]'s pose plugin has among `nodes`.
+fn pose_model(nodes: &Value) -> &Value {
+    let decode = nodes.as_array().unwrap().iter().find(|n| n["id"] == "v");
+    &decode.unwrap_or_else(|| panic!("{nodes}"))["children"][0]["cfg"]["model_path"]
+}
+
+/// A graph names a registered model. The worker gets its file, the API never
+/// says where that is, and a path is refused.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn a_graph_loads_registered_models_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let models = dir.path().canonicalize().unwrap();
+    std::fs::write(models.join("pose.onnx"), "").unwrap();
+    let models_dir = models.clone();
+    let rig = Rig::new("worker_models", move |c| {
+        c.pipeline.models_dir = Some(models_dir);
+    })
+    .await;
+    let good = common::fixtures::unique_name("pose");
+    let outside = common::fixtures::unique_name("outside");
+    let _good = register_model(&rig, &good, "pose.onnx").await;
+    let _outside = register_model(&rig, &outside, "/etc/hosts").await;
+    let path = format!("/monitors/{}/pipeline", rig.monitor);
+
+    let file = models.join("pose.onnx");
+    for bad in [
+        json!("/etc/hosts"),
+        json!(file),
+        json!({ "$model": "nobody" }),
+        json!({ "$model": outside }),
+    ] {
+        let resp = rig
+            .app
+            .request(Method::PUT, &format!("/api/v3{path}"))
+            .bearer(&superuser_token())
+            .json(&pose_graph(bad.clone()))
+            .send()
+            .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{bad}");
+        assert!(!resp.text().contains("/etc/hosts"), "{}", resp.text());
+        let check = rig
+            .send(
+                Method::POST,
+                &format!("{path}/validate"),
+                pose_graph(bad.clone()),
+            )
+            .await;
+        assert_eq!(check["valid"], false, "{bad}: {check}");
+    }
+
+    let named = pose_graph(json!({ "$model": good }));
+    let check = rig
+        .send(Method::POST, &format!("{path}/validate"), named.clone())
+        .await;
+    assert_eq!(check["valid"], true, "{check}");
+    let saved = rig.send(Method::PUT, &path, named.clone()).await;
+    assert_eq!(saved["graph"], named, "names, not paths");
+
+    rig.enable().await;
+    let pipeline = rig.pipeline(0).await;
+    assert_eq!(
+        *pose_model(&pipeline["plugins"][0]["children"]),
+        json!(file)
+    );
+    // It named no model, so it has the configured one.
+    assert_eq!(
+        detector(&pipeline)["cfg"]["model_path"],
+        "/var/lib/zm-api/models/yolo26n.onnx"
+    );
+    rig.finish().await;
+}
+
+/// Graphs saved while a model was a path: one the server knows still runs, and
+/// is returned by name; any other gives way to the default pipeline.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn old_graphs_with_model_paths_run_only_known_models() {
+    let dir = tempfile::tempdir().unwrap();
+    let models = dir.path().canonicalize().unwrap();
+    std::fs::write(models.join("pose.onnx"), "").unwrap();
+    let file = models.join("pose.onnx");
+    let models_dir = models.clone();
+    let rig = Rig::new("worker_old_models", move |c| {
+        c.pipeline.models_dir = Some(models_dir);
+    })
+    .await;
+    let name = common::fixtures::unique_name("old_pose");
+    let _model = register_model(&rig, &name, file.to_str().unwrap()).await;
+    let store = |model: &str| {
+        zm_api::repo::monitor_pipeline::upsert(
+            &rig.db,
+            rig.monitor,
+            pose_graph(json!(model)).to_string(),
+            1,
+            jiff::civil::date(2026, 1, 1).at(0, 0, 0, 0),
+        )
+    };
+
+    store(file.to_str().unwrap()).await.unwrap();
+    let got = rig.enable().await;
+    assert_eq!(
+        *pose_model(&got["graph"]["plugins"]),
+        json!({ "$model": name })
+    );
+    let pipeline = rig.pipeline(0).await;
+    assert_eq!(
+        *pose_model(&pipeline["plugins"][0]["children"]),
+        json!(file)
+    );
+
+    store("/etc/hosts").await.unwrap();
+    rig.enable().await;
+    let pipeline = rig.pipeline(1).await;
+    assert!(!pipeline.to_string().contains("/etc/hosts"), "{pipeline}");
+    detector(&pipeline);
+    rig.finish().await;
+}
+
 /// Shared inference that turned itself on takes nothing away: a worker that
 /// `zm-infer` keeps failing gets its own model, and `zm-infer`, which nobody
 /// uses then, stops.

@@ -20,6 +20,12 @@ fn not_found(id: u32) -> AppError {
     })
 }
 
+/// A request's schedule as it is stored: canonical when it is one, otherwise
+/// as given, for [`check`] to refuse by name.
+fn stored_schedule(spec: &str) -> String {
+    crontab::canonical_schedule(spec).unwrap_or_else(|| spec.to_string())
+}
+
 /// Schedule and command checked as ZoneMinder checks them before they reach a
 /// crontab line, with the allow-list's refusal naming what is allowed.
 async fn check(
@@ -90,7 +96,7 @@ pub async fn create(
     state: &AppState,
     req: CreateCronJobRequest,
 ) -> AppResult<CronJobSavedResponse> {
-    let schedule = req.schedule.trim().to_string();
+    let schedule = stored_schedule(&req.schedule);
     let command = req.command.trim().to_string();
     check(state, &schedule, &command, req.server_id).await?;
     let name = req
@@ -129,7 +135,7 @@ pub async fn update(
     let schedule = req
         .schedule
         .as_deref()
-        .map_or(row.schedule.clone(), |s| s.trim().to_string());
+        .map_or(row.schedule.clone(), stored_schedule);
     let command = req
         .command
         .as_deref()

@@ -354,14 +354,6 @@ pub fn generate_pipeline(
     if !zone_specs.is_empty() {
         detect_cfg["zones"] = Value::Array(zone_specs);
     }
-    if synopsis {
-        // Motion synopsis needs per-object **polygon** masks (not bbox-only) and
-        // stable **track ids** so the worker can build object "tubes" and emit
-        // them as `review_assets` (0x0306). `mask_format:"none"` would degrade
-        // tubes to bbox-only — see the hand-off spec §6.
-        detect_cfg["mask_format"] = json!("polygon");
-        detect_cfg["tracker"] = json!(true);
-    }
 
     // The merged `store` plugin (zm-next folded store_filesystem + store_event
     // into one). Common keys always; segment / event keys only for the modes
@@ -534,7 +526,7 @@ pub fn default_processing_graph(cfg: &PipelineConfig, analysis: Analysis) -> Val
         Path::new(""),
         analysis,
     );
-    let processing: Vec<Value> = full
+    let mut processing: Vec<Value> = full
         .get("plugins")
         .and_then(|p| p.get(0))
         .and_then(|c| c.get("children"))
@@ -547,6 +539,16 @@ pub fn default_processing_graph(cfg: &PipelineConfig, analysis: Analysis) -> Val
                 .collect()
         })
         .unwrap_or_default();
+    // Leaving the model out means the configured one, and a graph names models
+    // by their registered names, never by path.
+    fn without_model(node: &mut Value) {
+        if let Some(cfg) = node.get_mut("cfg").and_then(Value::as_object_mut) {
+            cfg.remove("model_path");
+        }
+        let children = node.get_mut("children").and_then(Value::as_array_mut);
+        children.into_iter().flatten().for_each(without_model);
+    }
+    processing.iter_mut().for_each(without_model);
     json!({ "plugins": processing })
 }
 
@@ -1716,9 +1718,9 @@ mod tests {
     }
 
     #[test]
-    fn synopsis_flag_adds_review_export_with_polygon_masks() {
+    fn synopsis_flag_adds_review_export() {
         let cfg = test_cfg();
-        // synopsis disabled → plain detect+store, bbox-only detect (no mask_format).
+        // synopsis disabled → plain detect+store.
         let plain = generate_pipeline(
             3,
             "rtsp://c",
@@ -1732,9 +1734,8 @@ mod tests {
         );
         let plain_children = plain["plugins"][0]["children"].as_array().unwrap();
         assert_eq!(plain_children.len(), 2);
-        assert!(plain_children[0]["cfg"].get("mask_format").is_none());
 
-        // synopsis enabled → polygon masks + tracker on detect, plus the two
+        // synopsis enabled → the same detect, plus the two
         // decode branches feeding review_export and motion_pixel_diff.
         let syn = generate_pipeline(
             3,
@@ -1748,8 +1749,8 @@ mod tests {
             Analysis::Synopsis,
         );
         let detect = &syn["plugins"][0]["children"][0];
-        assert_eq!(detect["cfg"]["mask_format"], "polygon");
-        assert_eq!(detect["cfg"]["tracker"], true);
+        // zm-next's decode_detect has no other settings for it.
+        assert_eq!(detect["cfg"], plain_children[0]["cfg"]);
 
         let kinds: Vec<&str> = syn["plugins"][0]["children"]
             .as_array()

@@ -12,6 +12,11 @@ recognisable path forward.
 accepted 1.39.57. On anything older than 1.39.62 this version answers 503 and
 changes nothing.
 
+**If a monitor has a saved zm-next pipeline that gives a model by its path**,
+register that model under `/api/v3/ai/models` and enable it before you upgrade.
+Its file has to be in the models directory. The configured model needs nothing.
+Otherwise the monitor runs the default pipeline until the model is registered.
+
 ### Added
 - **Media tokens** (#304). `POST /api/v3/auth/media-token` returns a token that
   lasts 15 minutes by default and goes in media URLs as `?st=`, so the access
@@ -40,9 +45,20 @@ changes nothing.
   saved pipeline sets `max_fps` on its detector instead.
 - Capture and analysis frame rates for monitors zm-next captures, which showed as
   0.00. They need zm-next from 26 December 2026 (commit `7b528e2`) or later.
+- `at` on monitor actions: the time a scheduled action runs, as an hour, a minute
+  and days of the week, instead of a cron spec in `schedule`.
+- `zmnext.pipeline.models_dir`, the directory a pipeline's models have to be in.
+  It defaults to the one `model_path` is in.
 
 ### Changed
 - The database schema follows ZoneMinder 1.39.62 (was 1.39.57).
+- **zm-next pipelines name their models.** `model_path` and the other model
+  settings take `{"$model": "<name>"}`, a model registered and enabled under
+  `/api/v3/ai/models`, and no longer a path. A saved pipeline with a path keeps
+  working if the path is the configured model's or a registered model's. With any
+  other path the monitor runs the default pipeline, and the log says why.
+- A zm-next pipeline may only use settings zm-api knows for each plugin. Saving
+  refuses others, and in a saved pipeline they are ignored with a warning.
 - zm-next workers share one copy of the detection model when the server has an
   NVIDIA GPU and zm-next's `zm-infer` is installed. Each worker loaded its own
   before, about 1.1 GB of memory per camera. If `zm-infer` fails a worker for two
@@ -95,6 +111,14 @@ changes nothing.
   zm-next versions mark objects that stay in one place and don't record them, so
   each of those events would have had no video. Live viewers still get their
   boxes.
+
+### Security
+- zm-next pipelines load registered models only, from the models directory.
+- `describe_vlm.server_url` in a pipeline gets the same address check as the
+  other servers a pipeline names.
+- Cron schedules are held to digits, `*`, `,`, `-`, `/`, spaces and tabs, and
+  crontab lines are written from the checked fields. If `crontab` refuses a line,
+  the rest are still installed and the cron jobs API names the one left out.
 
 ## [3.0.0-alpha.2]
 
