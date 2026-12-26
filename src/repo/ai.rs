@@ -16,6 +16,31 @@ use crate::entity::ai_object_classes::{
 };
 use crate::error::AppResult;
 
+/// The class names of the enabled model called `name`, from its dataset, if the
+/// registry has every one from id 0 up.
+pub async fn class_names_of_model(
+    db: &DatabaseConnection,
+    name: &str,
+) -> AppResult<Option<Vec<String>>> {
+    use crate::entity::ai_models::Column as ModelColumn;
+    let model = Models::find()
+        .filter(ModelColumn::Name.eq(name))
+        .filter(ModelColumn::Enabled.eq(1))
+        .one(db)
+        .await?;
+    let Some(dataset) = model.and_then(|m| m.dataset_id) else {
+        return Ok(None);
+    };
+    let classes = Classes::find()
+        .filter(ClassColumn::DatasetId.eq(dataset))
+        .order_by_asc(ClassColumn::ClassIndex)
+        .all(db)
+        .await?;
+    let gapless = classes.iter().zip(0..).all(|(c, i)| c.class_index == i);
+    Ok((gapless && !classes.is_empty())
+        .then(|| classes.into_iter().map(|c| c.class_name).collect()))
+}
+
 // --- Datasets --------------------------------------------------------------
 
 pub async fn datasets_paginated(

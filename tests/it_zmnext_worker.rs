@@ -440,6 +440,151 @@ async fn a_camera_is_captured_without_the_shared_inference_daemon() {
     rig.finish().await;
 }
 
+/// Register a model; gone again when the guard drops.
+async fn register_model(rig: &Rig, name: &str, path: &str) -> RowGuard {
+    let model = rig
+        .send(
+            Method::POST,
+            "/ai/models",
+            json!({ "name": name, "model_path": path, "framework": "ONNX", "enabled": 1 }),
+        )
+        .await;
+    let id = model["id"].as_u64().unwrap() as u32;
+    RowGuard::new(format!("AI_Models#{id}"), move |db| async move {
+        let _ = zm_api::entity::ai_models::Entity::delete_by_id(id)
+            .exec(&db)
+            .await;
+    })
+}
+
+/// A detector beside a pose model on decoded pictures, which it needs.
+fn pose_graph(model: Value) -> Value {
+    json!({ "plugins": [
+        { "id": "d", "kind": "decode_detect", "cfg": {} },
+        { "id": "v", "kind": "decode_ffmpeg", "cfg": { "output_format": "rgb24" }, "children": [
+            { "id": "p", "kind": "detect_pose", "cfg": { "model_path": model } } ] }
+    ] })
+}
+
+/// The model [`pose_graph`]'s pose plugin has among `nodes`.
+fn pose_model(nodes: &Value) -> &Value {
+    let decode = nodes.as_array().unwrap().iter().find(|n| n["id"] == "v");
+    &decode.unwrap_or_else(|| panic!("{nodes}"))["children"][0]["cfg"]["model_path"]
+}
+
+/// A graph names a registered model. The worker gets its file, the API never
+/// says where that is, and a path is refused.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn a_graph_loads_registered_models_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let models = dir.path().canonicalize().unwrap();
+    std::fs::write(models.join("pose.onnx"), "").unwrap();
+    let models_dir = models.clone();
+    let rig = Rig::new("worker_models", move |c| {
+        c.pipeline.models_dir = Some(models_dir);
+    })
+    .await;
+    let good = common::fixtures::unique_name("pose");
+    let outside = common::fixtures::unique_name("outside");
+    let _good = register_model(&rig, &good, "pose.onnx").await;
+    let _outside = register_model(&rig, &outside, "/etc/hosts").await;
+    let path = format!("/monitors/{}/pipeline", rig.monitor);
+
+    let file = models.join("pose.onnx");
+    for bad in [
+        json!("/etc/hosts"),
+        json!(file),
+        json!({ "$model": "nobody" }),
+        json!({ "$model": outside }),
+    ] {
+        let resp = rig
+            .app
+            .request(Method::PUT, &format!("/api/v3{path}"))
+            .bearer(&superuser_token())
+            .json(&pose_graph(bad.clone()))
+            .send()
+            .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{bad}");
+        assert!(!resp.text().contains("/etc/hosts"), "{}", resp.text());
+        let check = rig
+            .send(
+                Method::POST,
+                &format!("{path}/validate"),
+                pose_graph(bad.clone()),
+            )
+            .await;
+        assert_eq!(check["valid"], false, "{bad}: {check}");
+    }
+
+    let named = pose_graph(json!({ "$model": good }));
+    let check = rig
+        .send(Method::POST, &format!("{path}/validate"), named.clone())
+        .await;
+    assert_eq!(check["valid"], true, "{check}");
+    let saved = rig.send(Method::PUT, &path, named.clone()).await;
+    assert_eq!(saved["graph"], named, "names, not paths");
+
+    rig.enable().await;
+    let pipeline = rig.pipeline(0).await;
+    assert_eq!(
+        *pose_model(&pipeline["plugins"][0]["children"]),
+        json!(file)
+    );
+    // It named no model, so it has the configured one.
+    assert_eq!(
+        detector(&pipeline)["cfg"]["model_path"],
+        "/var/lib/zm-api/models/yolo26n.onnx"
+    );
+    rig.finish().await;
+}
+
+/// Graphs saved while a model was a path: one the server knows still runs, and
+/// is returned by name; any other gives way to the default pipeline.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn old_graphs_with_model_paths_run_only_known_models() {
+    let dir = tempfile::tempdir().unwrap();
+    let models = dir.path().canonicalize().unwrap();
+    std::fs::write(models.join("pose.onnx"), "").unwrap();
+    let file = models.join("pose.onnx");
+    let models_dir = models.clone();
+    let rig = Rig::new("worker_old_models", move |c| {
+        c.pipeline.models_dir = Some(models_dir);
+    })
+    .await;
+    let name = common::fixtures::unique_name("old_pose");
+    let _model = register_model(&rig, &name, file.to_str().unwrap()).await;
+    let store = |model: &str| {
+        zm_api::repo::monitor_pipeline::upsert(
+            &rig.db,
+            rig.monitor,
+            pose_graph(json!(model)).to_string(),
+            1,
+            jiff::civil::date(2026, 1, 1).at(0, 0, 0, 0),
+        )
+    };
+
+    store(file.to_str().unwrap()).await.unwrap();
+    let got = rig.enable().await;
+    assert_eq!(
+        *pose_model(&got["graph"]["plugins"]),
+        json!({ "$model": name })
+    );
+    let pipeline = rig.pipeline(0).await;
+    assert_eq!(
+        *pose_model(&pipeline["plugins"][0]["children"]),
+        json!(file)
+    );
+
+    store("/etc/hosts").await.unwrap();
+    rig.enable().await;
+    let pipeline = rig.pipeline(1).await;
+    assert!(!pipeline.to_string().contains("/etc/hosts"), "{pipeline}");
+    detector(&pipeline);
+    rig.finish().await;
+}
+
 /// Shared inference that turned itself on takes nothing away: a worker that
 /// `zm-infer` keeps failing gets its own model, and `zm-infer`, which nobody
 /// uses then, stops.
@@ -570,6 +715,8 @@ struct FakeSocket {
     /// The alarm state a new client is told.
     alarm: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
     events: tokio::sync::broadcast::Sender<Vec<u8>>,
+    /// What it refuses a `configure` with. `None`: it doesn't have the command.
+    refusal: Arc<std::sync::Mutex<Option<Value>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -620,6 +767,8 @@ impl FakeSocket {
         let events = tokio::sync::broadcast::channel::<Vec<u8>>(16).0;
         let alarm = Arc::new(std::sync::Mutex::new(None::<Vec<u8>>));
         let (kept, latest, tx) = (orders.clone(), alarm.clone(), events.clone());
+        let refusal = Arc::new(std::sync::Mutex::new(None::<Value>));
+        let refuse = refusal.clone();
         let task = tokio::spawn(async move {
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
@@ -648,6 +797,17 @@ impl FakeSocket {
                         Ok(event) = published.recv() => to.write_all(&event).await.unwrap(),
                         cmd = cmds.recv() => {
                             let Some(cmd) = cmd else { break };
+                            if cmd["cmd"] == "configure" {
+                                let errors = refuse.lock().unwrap().clone();
+                                let message = if errors.is_some() { "pipeline rejected" }
+                                    else { "unknown_command" };
+                                let resp = json!({"request_id": cmd["request_id"], "ok": false,
+                                    "message": message,
+                                    "data": json!({ "errors": errors }).to_string()});
+                                let resp = build_control_message(0x12, 1, resp.to_string().as_bytes());
+                                to.write_all(&resp).await.unwrap();
+                                continue;
+                            }
                             if cmd["cmd"] != "trigger" {
                                 continue; // the subscription
                             }
@@ -671,6 +831,7 @@ impl FakeSocket {
             orders,
             alarm,
             events,
+            refusal,
             task,
         }
     }
@@ -876,5 +1037,353 @@ async fn alarm_orders_go_to_the_worker() {
         .unwrap();
     rig.status_when(|b| b["alarms_disabled"] == false).await;
     socket.task.abort();
+    rig.finish().await;
+}
+
+/// Put zm-next's `decode_detect` schema and a manifest beside the rig's worker,
+/// cut down to what the tests set.
+fn install_plugins(rig: &Rig) {
+    let plugins = rig.dir.path().join("plugins");
+    let put = |kind: &str, schema: Value| {
+        std::fs::create_dir_all(plugins.join(kind)).unwrap();
+        let file = plugins.join(kind).join(format!("{kind}.schema.json"));
+        std::fs::write(file, schema.to_string()).unwrap();
+    };
+    put(
+        "decode_detect",
+        json!({"x-ui": {"group": "detect"}, "x-plugin-version": "1.0.0", "type": "object",
+            "additionalProperties": false, "properties": {
+            "model_path": {"type": "string", "x-choices": "models"},
+            "input_size": {"type": "integer", "exclusiveMinimum": 0},
+            "conf_threshold": {"type": "number", "minimum": 0, "maximum": 1, "$comment": "kept"},
+            "class_filter": {"type": "array", "items": {"type": "integer", "minimum": 0}},
+            "roi_motion": {"type": "boolean"}, "max_fps": {"type": "number", "minimum": 0},
+            "motion": {"type": "object", "additionalProperties": false,
+                       "properties": {"min_cells": {"type": "integer", "minimum": 0}}},
+            "stream_filter": {"type": "array", "maxItems": 1, "items": {"type": "integer"}},
+            "hw": {"type": "string", "enum": ["auto", "cpu", "cuda"]},
+            "decode_path": {"type": "string"},
+            "zones": {"type": "array", "x-server": true}}}),
+    );
+    put(
+        "store",
+        json!({"x-ui": {"group": "record"}, "properties": {}}),
+    );
+    put("hello", json!({"properties": {}}));
+    std::fs::write(
+        plugins.join("manifest.json"),
+        r#"{"version": "0.3.0", "plugins": [{"kind": "hello"}, {"kind": "decode_detect"}, {"kind": "store"}]}"#,
+    )
+    .unwrap();
+}
+
+async fn put_detection(rig: &Rig, settings: Value) -> (StatusCode, Value) {
+    let resp = rig
+        .app
+        .request(
+            Method::PUT,
+            &format!("/api/v3/monitors/{}/detection", rig.monitor),
+        )
+        .bearer(&superuser_token())
+        .json(&settings)
+        .send()
+        .await;
+    (resp.status(), resp.json())
+}
+
+async fn forget_detection(rig: &Rig) {
+    let now = zm_api::util::time::utc_now();
+    let _ = zm_api::repo::zmnext_detection::save(&rig.db, rig.monitor, None, now).await;
+}
+
+/// A monitor's own detector settings go over the server's and its columns, and
+/// what isn't set keeps following those.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn a_monitor_can_have_detection_settings_of_its_own() {
+    let rig = Rig::new("worker_detection", |_| {}).await;
+    install_plugins(&rig);
+    let monitor = format!("/monitors/{}", rig.monitor);
+    let path = format!("{monitor}/detection");
+    rig.send(
+        Method::PATCH,
+        &monitor,
+        json!({ "analysis_fps_limit": 5.0 }),
+    )
+    .await;
+
+    // On zmc: it answers, and can be set up before the switch.
+    let before = rig.send(Method::GET, &path, json!({})).await;
+    assert_eq!(before["in_use"], false);
+    assert_eq!(before["settings"], json!({}));
+    let defaults = json!({"model_path": "yolo26n.onnx", "input_size": 640, "hw": "auto",
+        "conf_threshold": 0.35, "roi_motion": true, "max_fps": 5.0});
+    assert_eq!(before["defaults"], defaults);
+    assert_eq!(before["effective"], defaults);
+    let set = json!({"conf_threshold": 0.6, "motion": {"min_cells": 4}, "max_fps": 0});
+    let (status, body) = put_detection(&rig, set.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!((&body["settings"], &body["defaults"]), (&set, &defaults));
+    assert_eq!(body["in_use"], false);
+    assert!(given(rig.dir.path(), 0).is_none(), "nothing was started");
+
+    rig.enable().await;
+    let pipeline = rig.pipeline(0).await;
+    let cfg = &detector(&pipeline)["cfg"];
+    assert_eq!(cfg["conf_threshold"], 0.6);
+    assert_eq!(cfg["motion"], json!({"min_cells": 4}));
+    assert_eq!(cfg["max_fps"], 0, "over the monitor's column");
+    assert_eq!(cfg["hw"], "auto");
+    assert!(cfg["model_path"]
+        .as_str()
+        .unwrap()
+        .ends_with("/yolo26n.onnx"));
+
+    // Replaced as a whole, and given to the worker at once.
+    let (_, body) = put_detection(&rig, json!({"class_filter": [0, 2]})).await;
+    assert_eq!(body["in_use"], true);
+    let pipeline = rig.pipeline(1).await;
+    let cfg = &detector(&pipeline)["cfg"];
+    assert_eq!(cfg["class_filter"], json!([0, 2]));
+    assert_eq!(
+        (&cfg["conf_threshold"], &cfg["max_fps"]),
+        (&json!(0.35), &json!(5.0))
+    );
+
+    // A stored pipeline has its own.
+    let graph = json!({"plugins": [{"kind": "decode_detect", "cfg": {"conf_threshold": 0.9}}]});
+    rig.send(Method::PUT, &format!("{monitor}/pipeline"), graph)
+        .await;
+    let pipeline = rig.pipeline(2).await;
+    let cfg = &detector(&pipeline)["cfg"];
+    assert_eq!(cfg["conf_threshold"], 0.9);
+    assert!(cfg.get("class_filter").is_none(), "{cfg}");
+    let body = rig.send(Method::GET, &path, json!({})).await;
+    assert_eq!(body["in_use"], false);
+    rig.send(Method::DELETE, &format!("{monitor}/pipeline"), json!({}))
+        .await;
+    let pipeline = rig.pipeline(3).await;
+    assert_eq!(detector(&pipeline)["cfg"]["class_filter"], json!([0, 2]));
+
+    let body = rig.send(Method::DELETE, &path, json!({})).await;
+    assert_eq!(
+        (&body["settings"], &body["effective"]),
+        (&json!({}), &defaults)
+    );
+    let pipeline = rig.pipeline(4).await;
+    assert!(detector(&pipeline)["cfg"].get("class_filter").is_none());
+
+    // Not detecting now, but it can still be prepared, without a restart.
+    rig.send(Method::PATCH, &monitor, json!({"analysing": "None"}))
+        .await;
+    rig.pipeline(5).await;
+    let (status, body) = put_detection(&rig, json!({"conf_threshold": 0.7})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["effective"]["conf_threshold"], 0.7);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(given(rig.dir.path(), 6).is_none(), "restarted for nothing");
+    forget_detection(&rig).await;
+    rig.finish().await;
+}
+
+/// Each bad setting is named by its path, and nothing changes.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn bad_detection_settings_are_refused_by_path() {
+    let rig = Rig::new("worker_bad_detection", |_| {}).await;
+    let path = format!("/monitors/{}/detection", rig.monitor);
+    let (status, body) = put_detection(&rig, json!({"conf_threshold": 0.5})).await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "no schemas: {body}"
+    );
+
+    install_plugins(&rig);
+    for (bad, at) in [
+        (json!({"conf_threshold": 1.5}), "conf_threshold"),
+        (json!({"motion": {"min_cells": -1}}), "motion.min_cells"),
+        (json!({"class_filter": [1, "car"]}), "class_filter[1]"),
+        (json!({"zones": []}), "zones"),
+        (json!({"infer_endpoint": "/tmp/x"}), "infer_endpoint"),
+        (json!({"decode_path": "/tmp/x.so"}), "decode_path"),
+        (json!({"model_path": "/etc/hosts"}), "model_path"),
+        (
+            json!({"model_path": {"$model": "yolo26n.onnx"}}),
+            "model_path",
+        ),
+        (json!({"stream_filter": [1]}), "stream_filter"),
+        (json!({"still_after": 5}), "still_after"),
+    ] {
+        let (status, body) = put_detection(&rig, bad.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+        assert_eq!(body["kind"], "INVALID_PIPELINE_ERROR");
+        assert_eq!(body["details"].as_array().unwrap().len(), 1, "{body}");
+        assert_eq!(body["details"][0][0], at, "{body}");
+    }
+    let (status, _) = put_detection(&rig, json!([1])).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let body = rig.send(Method::GET, &path, json!({})).await;
+    assert_eq!(body["settings"], json!({}));
+    rig.finish().await;
+}
+
+/// A worker that refuses a setting keeps what it has, and so does the monitor. A
+/// complaint about the rest of the pipeline isn't the setting's fault: the
+/// worker takes that pipeline when it starts with it.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn settings_the_worker_refuses_are_put_back() {
+    let rig = Rig::new("worker_refuses", |_| {}).await;
+    install_plugins(&rig);
+    put_detection(&rig, json!({"conf_threshold": 0.4})).await;
+    rig.enable().await;
+    rig.pipeline(0).await;
+    let socket = FakeSocket::open(&rig);
+    rig.router().keep_events_for(&[rig.monitor]).await;
+    rig.worker_says(|w| w.control_peer).await;
+
+    let refuse = |path: &str| {
+        *socket.refusal.lock().unwrap() = Some(json!([{ "path": path, "message": "no" }]));
+    };
+    refuse("plugins[0].children[0].cfg.class_filter[0]");
+    let (status, body) = put_detection(&rig, json!({"class_filter": [99]})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["details"], json!([["class_filter[0]", "no"]]));
+    let path = format!("/monitors/{}/detection", rig.monitor);
+    let body = rig.send(Method::GET, &path, json!({})).await;
+    assert_eq!(body["settings"], json!({"conf_threshold": 0.4}));
+    assert!(given(rig.dir.path(), 1).is_none(), "it was left running");
+
+    refuse("plugins[0].children[1].cfg.output_stream_id");
+    let (status, body) = put_detection(&rig, json!({"conf_threshold": 0.8})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let pipeline = rig.pipeline(1).await;
+    assert_eq!(detector(&pipeline)["cfg"]["conf_threshold"], 0.8);
+    socket.task.abort();
+    forget_detection(&rig).await;
+    rig.finish().await;
+}
+
+/// The settings reach the masked pipeline's detector too, those it has, and
+/// choose which of the camera's streams is looked at.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn detection_settings_follow_the_shape_of_the_pipeline() {
+    let rig = Rig::new("worker_shapes", |_| {}).await;
+    install_plugins(&rig);
+    let monitor = format!("/monitors/{}", rig.monitor);
+    rig.send(
+        Method::PATCH,
+        &monitor,
+        json!({ "second_path": "rtsp://camera.invalid/sub" }),
+    )
+    .await;
+    let streams = |p: &Value| p["plugins"][0]["cfg"]["streams"].as_array().unwrap().len();
+    let (status, body) = put_detection(&rig, json!({"stream_filter": [0]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    rig.enable().await;
+    let main = rig.pipeline(0).await;
+    assert_eq!(streams(&main), 1, "nothing uses the second one");
+    let (status, body) =
+        put_detection(&rig, json!({"stream_filter": [1], "conf_threshold": 0.6})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let sub = rig.pipeline(1).await;
+    assert_eq!(streams(&sub), 2);
+    assert_eq!(detector(&sub)["cfg"]["stream_filter"], json!([1]));
+
+    // The second stream goes away: the detector is not left looking at it.
+    rig.send(Method::PATCH, &monitor, json!({ "second_path": "" }))
+        .await;
+    let gone = rig.pipeline(2).await;
+    assert_eq!(streams(&gone), 1);
+    assert!(detector(&gone)["cfg"].get("stream_filter").is_none());
+
+    rig.add_zone("Privacy", "0,0 50,0 50,50 0,50").await;
+    let masked = rig.pipeline(3).await;
+    let detect = &masked["plugins"][0]["children"][0]["children"][0]["children"][0];
+    assert_eq!(detect["kind"], "detect_onnx", "{masked}");
+    assert_eq!(detect["cfg"]["conf_threshold"], 0.6);
+    for key in ["roi_motion", "hw", "stream_filter"] {
+        assert!(detect["cfg"].get(key).is_none(), "{detect}");
+    }
+    let body = rig
+        .send(Method::GET, &format!("{monitor}/detection"), json!({}))
+        .await;
+    assert!(body["effective"].get("roi_motion").is_none(), "{body}");
+    assert_eq!(
+        body["applies"],
+        json!(["model_path", "input_size", "conf_threshold", "class_filter"])
+    );
+    forget_detection(&rig).await;
+    rig.finish().await;
+}
+
+/// What a form offers: the installed plugins with their schemas as they are, and
+/// the models by name. Validation uses the same schemas with no worker running.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn the_installed_plugins_and_models_are_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let models = dir.path().canonicalize().unwrap();
+    for file in ["default.onnx", "other.onnx", "notes.txt"] {
+        std::fs::write(models.join(file), "12345").unwrap();
+    }
+    let default = models.join("default.onnx");
+    let rig = Rig::new("worker_lists", move |c| c.pipeline.model_path = default).await;
+    install_plugins(&rig);
+    let name = common::fixtures::unique_name("other");
+    let bad = common::fixtures::unique_name("notes");
+    let _good = register_model(&rig, &name, "other.onnx").await;
+    let _bad = register_model(&rig, &bad, "notes.txt").await;
+
+    let body = rig.send(Method::GET, "/zmnext/plugins", json!({})).await;
+    assert_eq!(body["zm_next_version"], "0.3.0");
+    let plugins = body["plugins"].as_array().unwrap();
+    assert_eq!(plugins.len(), 1, "{body}");
+    assert_eq!(plugins[0]["kind"], "decode_detect");
+    assert_eq!(plugins[0]["version"], "1.0.0");
+    let settings = &plugins[0]["schema"]["properties"];
+    assert_eq!(
+        settings["conf_threshold"],
+        json!({"type": "number", "minimum": 0, "maximum": 1, "$comment": "kept"})
+    );
+    assert_eq!(settings["decode_path"]["x-server"], true, "it is refused");
+
+    let body = rig.send(Method::GET, "/zmnext/models", json!({})).await;
+    let list = body["models"].as_array().unwrap();
+    let find = |n: &str| list.iter().find(|m| m["name"] == n);
+    assert_eq!(
+        find(&name).unwrap(),
+        &json!({"name": name, "size": 5, "input_size": null, "class_names": null})
+    );
+    assert!(
+        find("default.onnx").is_some() && find(&bad).is_none(),
+        "{body}"
+    );
+
+    let (status, body) = put_detection(&rig, json!({ "model_path": name })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["effective"]["model_path"], name);
+    rig.enable().await;
+    let pipeline = rig.pipeline(0).await;
+    assert_eq!(
+        detector(&pipeline)["cfg"]["model_path"],
+        json!(models.join("other.onnx"))
+    );
+
+    let graph = json!({"plugins": [{"kind": "decode_detect", "cfg": {"conf_threshold": 7}}]});
+    let path = format!("/monitors/{}/pipeline/validate", rig.monitor);
+    let check = rig.send(Method::POST, &path, graph).await;
+    assert_eq!(check["checked_against"], "zm-next 0.3.0 schemas");
+    assert_eq!(check["errors"][0]["path"], "plugins[0].cfg.conf_threshold");
+
+    // zm-next isn't there.
+    std::fs::remove_file(rig.dir.path().join("zm-core")).unwrap();
+    for path in ["/api/v3/zmnext/plugins", "/api/v3/zmnext/models"] {
+        let resp = rig.app.get(path, &superuser_token()).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+    }
+    forget_detection(&rig).await;
     rig.finish().await;
 }

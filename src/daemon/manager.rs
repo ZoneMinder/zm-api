@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use std::path::{Path, PathBuf};
 
-use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
+use rust_decimal::prelude::FromPrimitive;
 use rust_decimal::Decimal;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter,
@@ -28,6 +28,7 @@ use crate::daemon::stats;
 use crate::entity::sea_orm_active_enums::{Capturing, Function, MonitorType, Status};
 use crate::entity::{filters, monitors, servers, storage, zones};
 use crate::error::AppResult;
+use crate::service::zmnext::detection::Detection;
 use crate::service::zmnext::pipeline;
 use crate::zm_shm::{MonitorShm, DEFAULT_SHM_PATH, DEFAULT_SHM_PREFIX};
 
@@ -2416,69 +2417,53 @@ impl DaemonManager {
         // Whether the monitor runs its own graph, not the default.
         let mut own_graph = false;
         let mut value = match stored {
-            Some(row) => {
-                match serde_json::from_str::<serde_json::Value>(&row.graph_json).map(|mut graph| {
-                    crate::service::zmnext::graph::prepare_stored(&mut graph);
-                    graph
-                }) {
-                    Ok(graph) if crate::service::zmnext::graph::validate_graph(&graph).is_ok() => {
-                        // A worker that reads a plain pipeline gets the values in
-                        // place; a configure keeps the references.
-                        match self
-                            .graph_secrets(monitor_id, rt, graph, !configure_form)
-                            .await
-                        {
-                            Ok((graph, map)) => {
-                                graph_secrets = map;
-                                let composed = pipeline::compose_pipeline(
-                                    monitor_id,
-                                    &clean_url,
-                                    &username,
-                                    &password,
-                                    &graph,
-                                    &zone_specs,
-                                    &rt.config.pipeline,
-                                    mode,
-                                    &events_root,
-                                );
-                                own_graph = composed.is_some();
-                                composed.unwrap_or_else(default)
-                            }
-                            Err(e) => {
-                                error!(
-                                    "zm-next: monitor {monitor_id} stored pipeline graph needs \
-                                 secrets that can't be loaded ({e}); using the default \
-                                 generated pipeline"
-                                );
-                                default()
-                            }
-                        }
-                    }
-                    Ok(_) => {
-                        warn!(
-                        "zm-next: monitor {monitor_id} stored pipeline graph failed validation; \
-                         using the default generated pipeline"
+            Some(row) => match self
+                .ready_stored_graph(monitor_id, rt, &row.graph_json, !configure_form)
+                .await
+            {
+                Ok((graph, map)) => {
+                    graph_secrets = map;
+                    let composed = pipeline::compose_pipeline(
+                        monitor_id,
+                        &clean_url,
+                        &username,
+                        &password,
+                        &graph,
+                        &zone_specs,
+                        &rt.config.pipeline,
+                        mode,
+                        &events_root,
                     );
-                        default()
-                    }
-                    Err(e) => {
-                        warn!(
-                        "zm-next: monitor {monitor_id} stored pipeline graph is not valid JSON \
-                         ({e}); using the default generated pipeline"
-                    );
-                        default()
-                    }
+                    own_graph = composed.is_some();
+                    composed.unwrap_or_else(default)
                 }
-            }
+                Err(why) => {
+                    error!(
+                        "zm-next: monitor {monitor_id} stored pipeline graph can't be used \
+                         ({why}); using the default generated pipeline"
+                    );
+                    default()
+                }
+            },
             None => default(),
         };
 
-        // Only RTSP: the capture plugin opens nothing else.
-        let second = monitor.second_path.as_deref().unwrap_or_default().trim();
-        let scheme = second.split("://").next().unwrap_or_default();
-        if ["rtsp", "rtsps"].contains(&scheme.to_ascii_lowercase().as_str()) {
-            let (url, username, password) = login(second);
-            if url != clean_url && pipeline::wants_sub_stream(&value, own_graph) {
+        // A stored graph has its detector's settings in it.
+        if let (Some(db), false) = (&self.db, own_graph) {
+            let detection = Detection::load(
+                db.as_ref(),
+                &rt.config.pipeline,
+                Some(&self.zmcore_binary(rt)),
+                monitor,
+                analysis == pipeline::Analysis::Synopsis,
+            )
+            .await?;
+            pipeline::set_detection(&mut value, &detection.for_worker());
+        }
+
+        if let Some(second) = pipeline::second_stream(monitor) {
+            if pipeline::wants_sub_stream(&value, own_graph) {
+                let (url, username, password) = login(second);
                 pipeline::add_sub_stream(
                     &mut value,
                     &url,
@@ -2486,17 +2471,6 @@ impl DaemonManager {
                     &password,
                     &rt.config.pipeline.rtsp_transport,
                 );
-            }
-        }
-
-        // A stored graph sets its own limit.
-        let limit = monitor
-            .analysis_fps_limit
-            .and_then(|fps| fps.to_f64())
-            .filter(|fps| *fps > 0.0 && !own_graph);
-        if let Some(fps) = limit {
-            if pipeline::plugin_has_setting(&self.zmcore_binary(rt), "decode_detect", "max_fps") {
-                pipeline::limit_analysis(&mut value, fps);
             }
         }
 
@@ -2526,6 +2500,39 @@ impl DaemonManager {
             graph_secrets.extend(camera);
         }
         Ok((value, graph_secrets))
+    }
+
+    /// A stored graph checked again and given its models' paths and its
+    /// secrets, or why it can't be used. With `resolve_secrets` the values go
+    /// in place, for a worker that reads a plain pipeline; without, they stay
+    /// references for a configure.
+    async fn ready_stored_graph(
+        &self,
+        monitor_id: u32,
+        rt: &ZmNextRuntime,
+        graph_json: &str,
+        resolve_secrets: bool,
+    ) -> Result<
+        (
+            serde_json::Value,
+            crate::service::zmnext::secrets::SecretMap,
+        ),
+        String,
+    > {
+        use crate::service::zmnext::{graph as rules, models::Models};
+        let mut graph: serde_json::Value =
+            serde_json::from_str(graph_json).map_err(|e| format!("not valid JSON: {e}"))?;
+        let db = self.db.as_ref().ok_or("no database for the models")?;
+        let models = Models::load(db.as_ref(), &rt.config.pipeline)
+            .await
+            .map_err(|e| format!("reading the registered models: {e}"))?;
+        rules::prepare_stored(&mut graph);
+        models.name_paths(&mut graph);
+        rules::validate_graph(&graph)?;
+        models.resolve(&mut graph)?;
+        self.graph_secrets(monitor_id, rt, graph, resolve_secrets)
+            .await
+            .map_err(|e| format!("its secrets can't be loaded: {e}"))
     }
 
     /// Load the secrets a stored graph references and, with `resolve`, put

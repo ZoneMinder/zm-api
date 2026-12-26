@@ -343,24 +343,11 @@ pub fn generate_pipeline(
     }
     let synopsis = analysis == Analysis::Synopsis;
 
-    let mut detect_cfg = json!({
-        "model_path": cfg.model_path.to_string_lossy(),
-        "hw": cfg.detect_hw,
-        "input_size": cfg.detect_input_size,
-        "conf_threshold": cfg.detect_conf_threshold,
-        "roi_motion": true,
-    });
+    let mut detect_cfg = Value::Object(super::detection::defaults(cfg, None));
+    detect_cfg["model_path"] = json!(cfg.model_path.to_string_lossy());
     let zone_specs = detect_zones(zones);
     if !zone_specs.is_empty() {
         detect_cfg["zones"] = Value::Array(zone_specs);
-    }
-    if synopsis {
-        // Motion synopsis needs per-object **polygon** masks (not bbox-only) and
-        // stable **track ids** so the worker can build object "tubes" and emit
-        // them as `review_assets` (0x0306). `mask_format:"none"` would degrade
-        // tubes to bbox-only — see the hand-off spec §6.
-        detect_cfg["mask_format"] = json!("polygon");
-        detect_cfg["tracker"] = json!(true);
     }
 
     // The merged `store` plugin (zm-next folded store_filesystem + store_event
@@ -534,7 +521,7 @@ pub fn default_processing_graph(cfg: &PipelineConfig, analysis: Analysis) -> Val
         Path::new(""),
         analysis,
     );
-    let processing: Vec<Value> = full
+    let mut processing: Vec<Value> = full
         .get("plugins")
         .and_then(|p| p.get(0))
         .and_then(|c| c.get("children"))
@@ -547,6 +534,16 @@ pub fn default_processing_graph(cfg: &PipelineConfig, analysis: Analysis) -> Val
                 .collect()
         })
         .unwrap_or_default();
+    // Leaving the model out means the configured one, and a graph names models
+    // by their registered names, never by path.
+    fn without_model(node: &mut Value) {
+        if let Some(cfg) = node.get_mut("cfg").and_then(Value::as_object_mut) {
+            cfg.remove("model_path");
+        }
+        let children = node.get_mut("children").and_then(Value::as_array_mut);
+        children.into_iter().flatten().for_each(without_model);
+    }
+    processing.iter_mut().for_each(without_model);
     json!({ "plugins": processing })
 }
 
@@ -651,7 +648,7 @@ fn build_capture_node(
 }
 
 /// The monitor's `Path`: recorded, and what the worker's socket carries.
-const MAIN_STREAM: u64 = 0;
+pub(super) const MAIN_STREAM: u64 = 0;
 /// The monitor's `SecondPath`.
 const SUB_STREAM: u64 = 1;
 
@@ -678,7 +675,8 @@ fn stream_json(id: u64, url: &str, username: &str, password: &str, transport: &s
 /// must match the detector's outlines and the monitor's frame size.
 ///
 /// A `stored` graph chose its stream when it was written, so it gets the sub
-/// stream only if one of its nodes asks for it with `stream_filter`.
+/// stream only if one of its nodes asks for it with `stream_filter`. So does a
+/// generated pipeline whose detector was given a stream.
 pub fn wants_sub_stream(doc: &Value, stored: bool) -> bool {
     fn any(node: &Value, test: &dyn Fn(&Value) -> bool) -> bool {
         test(node)
@@ -696,10 +694,27 @@ pub fn wants_sub_stream(doc: &Value, stored: bool) -> bool {
         return false;
     };
     if stored {
-        any(capture, &names_it)
-    } else {
-        has_kind(capture, "decode_detect") && !has_kind(capture, "decode_ffmpeg")
+        return any(capture, &names_it);
     }
+    let takes_it = |node: &Value| {
+        node["kind"] == "decode_detect"
+            && (names_it(node)
+                || cfg_value(node, "stream_filter")
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty))
+    };
+    any(capture, &takes_it) && !has_kind(capture, "decode_ffmpeg")
+}
+
+/// The monitor's `SecondPath`, if a worker can open it as a second stream. Only
+/// RTSP: the capture plugin opens nothing else.
+pub fn second_stream(monitor: &crate::entity::monitors::Model) -> Option<&str> {
+    let second = monitor.second_path.as_deref()?.trim();
+    let scheme = second.split_once("://")?.0;
+    let main = monitor.path.as_deref().unwrap_or_default();
+    (["rtsp", "rtsps"].contains(&scheme.to_ascii_lowercase().as_str())
+        && split_url_credentials(second).0 != split_url_credentials(main).0)
+        .then_some(second)
 }
 
 /// Have the capture open the sub stream beside the main one, and keep the main
@@ -875,30 +890,24 @@ pub fn inject_shared_inference(doc: &mut Value, endpoint: &str, gpu_id: u32) {
     }
 }
 
-/// Have the detector of a generated pipeline check at most `fps` frames a
-/// second, which is ZoneMinder's `AnalysisFPSLimit`.
-pub fn limit_analysis(doc: &mut Value, fps: f64) {
-    let children = doc
-        .pointer_mut("/plugins/0/children")
-        .and_then(Value::as_array_mut);
-    for node in children.into_iter().flatten() {
-        if node["kind"] == "decode_detect" {
-            node["cfg"]["max_fps"] = json!(fps);
+/// Give the detector of a generated pipeline its settings, those it takes.
+pub fn set_detection(doc: &mut Value, settings: &super::detection::Settings) {
+    fn walk(node: &mut Value, settings: &super::detection::Settings) {
+        let kind = node["kind"].as_str().unwrap_or_default().to_string();
+        for (key, value) in settings {
+            if super::detection::applies(&kind, key) {
+                set_cfg(node, key, value.clone());
+            }
+        }
+        let children = node.get_mut("children").and_then(Value::as_array_mut);
+        for child in children.into_iter().flatten() {
+            walk(child, settings);
         }
     }
-}
-
-/// Whether the zm-next `worker` is installed with a `kind` plugin that has the
-/// setting `key`. A worker refuses a pipeline with a key it doesn't know.
-pub fn plugin_has_setting(worker: &Path, kind: &str, key: &str) -> bool {
-    let schema = worker
-        .with_file_name("plugins")
-        .join(kind)
-        .join(format!("{kind}.schema.json"));
-    std::fs::read(schema)
-        .ok()
-        .and_then(|text| serde_json::from_slice::<Value>(&text).ok())
-        .is_some_and(|schema| schema["properties"].get(key).is_some())
+    let plugins = doc.get_mut("plugins").and_then(Value::as_array_mut);
+    for node in plugins.into_iter().flatten() {
+        walk(node, settings);
+    }
 }
 
 /// Whether [`inject_shared_inference`] gave this serialized pipeline a detector
@@ -1716,9 +1725,9 @@ mod tests {
     }
 
     #[test]
-    fn synopsis_flag_adds_review_export_with_polygon_masks() {
+    fn synopsis_flag_adds_review_export() {
         let cfg = test_cfg();
-        // synopsis disabled → plain detect+store, bbox-only detect (no mask_format).
+        // synopsis disabled → plain detect+store.
         let plain = generate_pipeline(
             3,
             "rtsp://c",
@@ -1732,9 +1741,8 @@ mod tests {
         );
         let plain_children = plain["plugins"][0]["children"].as_array().unwrap();
         assert_eq!(plain_children.len(), 2);
-        assert!(plain_children[0]["cfg"].get("mask_format").is_none());
 
-        // synopsis enabled → polygon masks + tracker on detect, plus the two
+        // synopsis enabled → the same detect, plus the two
         // decode branches feeding review_export and motion_pixel_diff.
         let syn = generate_pipeline(
             3,
@@ -1748,8 +1756,8 @@ mod tests {
             Analysis::Synopsis,
         );
         let detect = &syn["plugins"][0]["children"][0];
-        assert_eq!(detect["cfg"]["mask_format"], "polygon");
-        assert_eq!(detect["cfg"]["tracker"], true);
+        // zm-next's decode_detect has no other settings for it.
+        assert_eq!(detect["cfg"], plain_children[0]["cfg"]);
 
         let kinds: Vec<&str> = syn["plugins"][0]["children"]
             .as_array()

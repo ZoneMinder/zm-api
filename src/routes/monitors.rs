@@ -1,4 +1,4 @@
-use crate::handlers::{monitor, monitor_pipeline};
+use crate::handlers::{monitor, monitor_detection, monitor_pipeline};
 use crate::server::state::AppState;
 use crate::util::middleware::auth_middleware;
 use axum::{
@@ -40,6 +40,12 @@ pub fn add_monitor_routes(router: Router<AppState>) -> Router<AppState> {
             axum::routing::post(monitor_pipeline::validate_monitor_pipeline),
         )
         .route(
+            &format!("{}/monitors/{{id}}/detection", api_prefix),
+            get(monitor_detection::get_monitor_detection)
+                .put(monitor_detection::put_monitor_detection)
+                .delete(monitor_detection::delete_monitor_detection),
+        )
+        .route(
             &format!("{}/monitors/{{id}}/zmnext", api_prefix),
             get(monitor_pipeline::get_monitor_zmnext_status)
                 .post(monitor_pipeline::enable_monitor_zmnext)
@@ -60,4 +66,19 @@ pub fn add_monitor_routes(router: Router<AppState>) -> Router<AppState> {
         .layer(middleware::from_fn(auth_middleware));
 
     router.merge(protected_routes)
+}
+
+/// What the installed zm-next offers for a monitor's pipeline and detector.
+pub fn add_zmnext_routes(router: Router<AppState>) -> Router<AppState> {
+    let protected = Router::new()
+        .route(
+            "/api/v3/zmnext/plugins",
+            get(monitor_detection::list_zmnext_plugins),
+        )
+        .route(
+            "/api/v3/zmnext/models",
+            get(monitor_detection::list_zmnext_models),
+        )
+        .layer(middleware::from_fn(auth_middleware));
+    router.merge(protected)
 }

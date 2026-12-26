@@ -204,6 +204,20 @@ async fn scheduled_actions_carry_a_valid_schedule() {
         .await;
     assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{}", r.text());
 
+    // A typed time in place of a cron spec, but not beside one.
+    let at = json!({ "hour": 21, "minute": 5, "days_of_week": [6, 0] });
+    let r = app.patch_json(&path, &token, &json!({ "at": at })).await;
+    assert_eq!(r.status(), StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json::<serde_json::Value>()["schedule"], "5 21 * * 0,6");
+    for bad in [
+        json!({ "at": at, "schedule": "0 6 * * *" }),
+        json!({ "at": { "hour": 24, "minute": 0 } }),
+        json!({ "at": { "hour": "1 * * *", "minute": 0 } }),
+    ] {
+        let r = app.patch_json(&path, &token, &bad).await;
+        assert!(r.status().is_client_error(), "{bad}: {}", r.text());
+    }
+
     // No longer scheduled: the schedule goes, as ZoneMinder stores it.
     let r = app
         .patch_json(&path, &token, &json!({ "trigger_on": "Manual" }))

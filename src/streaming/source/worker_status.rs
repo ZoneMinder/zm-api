@@ -220,6 +220,19 @@ impl WorkerStatus {
                 if let Some(h) = str_field(&detail, "pipeline_hash") {
                     self.pipeline_hash = Some(h);
                 }
+                // A pipeline applied in place starts new plugins, which report a
+                // recovery only from a failure of their own. The old capture can
+                // still report one while it stops, if it was connecting, so its
+                // streams are forgotten once the new pipeline runs. A failure of
+                // the new one that beats this event is repeated within a minute.
+                match (self.state.as_deref(), self.reason.as_deref()) {
+                    (Some("configuring"), _) => {
+                        self.streams.clear();
+                        self.degraded.clear();
+                    }
+                    (Some("running"), Some("configured")) => self.streams.clear(),
+                    _ => {}
+                }
             }
             EVENT_STREAM_AUTH_FAILED => set_stream(StreamState::AuthFailed, error),
             EVENT_CONNECTION_FAILED => set_stream(StreamState::ConnectionFailed, error),
@@ -423,6 +436,50 @@ mod tests {
             ),
         );
         assert!(s.degraded.is_empty());
+    }
+
+    /// A pipeline applied in place starts a new capture, which doesn't know
+    /// what the last one reported and so never sends "restored" for it.
+    #[test]
+    fn a_new_pipeline_starts_with_a_clean_slate() {
+        let state = |state: &str, reason: &str| {
+            detail_event(
+                EVENT_WORKER_STATE,
+                json!({"state": state, "reason": reason}),
+            )
+        };
+        let failed = |id: u32| {
+            message_event(
+                EVENT_CONNECTION_FAILED,
+                json!({"stream_id": id, "attempt": 1}),
+            )
+        };
+        let degraded = |component: &str| {
+            detail_event(
+                EVENT_WORKER_DEGRADED,
+                json!({"component": component, "effect": "detections_dropped"}),
+            )
+        };
+        let mut s = running();
+        s.apply(1, &failed(0));
+        s.apply(1, &degraded("zm-infer"));
+        assert!(!s.is_capturing());
+
+        s.apply(1, &state("configuring", "configure"));
+        assert!(s.degraded.is_empty());
+        // The old capture was still connecting, and reports the interruption.
+        s.apply(1, &failed(0));
+        s.apply(1, &failed(1));
+        // The new pipeline reports a problem of its own as it starts.
+        s.apply(1, &degraded("decode_detect"));
+        s.apply(1, &state("running", "configured"));
+        assert!(s.is_capturing());
+        assert!(s.streams.is_empty());
+        assert!(s.degraded.contains_key("decode_detect"));
+
+        // From here on a failure is the new capture's.
+        s.apply(1, &failed(0));
+        assert!(!s.is_capturing());
     }
 
     #[test]

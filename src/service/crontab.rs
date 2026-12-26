@@ -47,7 +47,8 @@ pub struct CrontabStatus {
     pub state: CrontabState,
     /// The lines in ZoneMinder's block, when installed.
     pub lines: Vec<String>,
-    /// Why it was skipped or failed.
+    /// Why it was skipped or failed, or which lines `crontab` refused when the
+    /// others were installed.
     pub message: Option<String>,
 }
 
@@ -60,11 +61,17 @@ pub struct CrontabStatus {
 /// Deliberately strict: the five standard fields with `*`, lists, ranges and
 /// steps, nothing else. No newline, carriage return or `%` (where cron ends
 /// the command), no named days or months, at most 64 characters (the column).
+///
+/// Only the characters a schedule is made of get through, and only space and
+/// tab separate fields. cron knows no other separator, so any other white
+/// space would end up inside a field, and `crontab` refuses the whole file for
+/// one bad field.
 pub fn schedule_is_valid(spec: &str) -> bool {
-    if spec.contains(['\r', '\n', '%']) || spec.len() > 64 {
+    let allowed = |b: u8| b.is_ascii_digit() || b"*,-/ \t".contains(&b);
+    if spec.len() > 64 || !spec.bytes().all(allowed) {
         return false;
     }
-    let fields: Vec<&str> = spec.split_whitespace().collect();
+    let fields: Vec<&str> = schedule_fields(spec).collect();
     if fields.len() != 5 {
         return false;
     }
@@ -107,6 +114,18 @@ pub fn schedule_is_valid(spec: &str) -> bool {
         }
     }
     true
+}
+
+fn schedule_fields(spec: &str) -> impl Iterator<Item = &str> {
+    spec.split([' ', '\t']).filter(|f| !f.is_empty())
+}
+
+/// `spec` as it is written to the crontab: its five fields with one space
+/// between them, or `None` when it is not a schedule. The line is built from
+/// the parsed fields and never from the stored text, which something other
+/// than this API may have written.
+pub fn canonical_schedule(spec: &str) -> Option<String> {
+    schedule_is_valid(spec).then(|| schedule_fields(spec).collect::<Vec<_>>().join(" "))
 }
 
 /// Whether `command` keeps to its own crontab line and means in cron what it
@@ -235,16 +254,16 @@ pub fn zmcontrol_command(action_type: &str) -> Option<&'static str> {
 /// schedule is validated, the command comes from a fixed list, ids are
 /// integers.
 pub fn action_line(a: &monitor_actions::Model, path_bin: &str) -> Option<String> {
-    if a.trigger_on != "Schedule" || a.enabled == 0 || !schedule_is_valid(&a.schedule) {
+    if a.trigger_on != "Schedule" || a.enabled == 0 {
         return None;
     }
+    let schedule = canonical_schedule(&a.schedule)?;
     let command = zmcontrol_command(&a.action_type)?;
     if a.target_monitor_id == 0 {
         return None;
     }
     let mut line = format!(
-        "{} {path_bin}/zmcontrol.pl --id {}",
-        a.schedule.trim(),
+        "{schedule} {path_bin}/zmcontrol.pl --id {}",
         a.target_monitor_id
     );
     if a.action_type == "AudioPlay" {
@@ -265,9 +284,10 @@ pub fn action_line(a: &monitor_actions::Model, path_bin: &str) -> Option<String>
 /// that did not check. Narrowing `ZM_ALLOWED_COMMANDS` drops jobs it no
 /// longer covers at the next rebuild.
 pub fn job_line(j: &cron_jobs::Model, allowed: &str) -> Option<String> {
-    if j.enabled == 0 || !schedule_is_valid(&j.schedule) || !command_is_valid(&j.command) {
+    if j.enabled == 0 || !command_is_valid(&j.command) {
         return None;
     }
+    let schedule = canonical_schedule(&j.schedule)?;
     if !command_is_allowed(&j.command, allowed) {
         warn!(
             "scheduled task {} is not in ZM_ALLOWED_COMMANDS, leaving it out of the crontab",
@@ -276,8 +296,7 @@ pub fn job_line(j: &cron_jobs::Model, allowed: &str) -> Option<String> {
         return None;
     }
     Some(format!(
-        "{} {} # ZoneMinder job {}",
-        j.schedule.trim(),
+        "{schedule} {} # ZoneMinder job {}",
         j.command.trim(),
         j.id
     ))
@@ -382,6 +401,44 @@ async fn write(content: &str) -> Result<(), String> {
     }
 }
 
+/// Install `lines` as ZoneMinder's block in `existing`, through `write`.
+/// Returns the lines installed and the ones left out.
+///
+/// `crontab` takes or refuses a file whole, so one line it won't have would
+/// keep every other change out, whoever made it. When it refuses the block,
+/// the lines go in one at a time and the refused ones stay out. The lines are
+/// checked before they get here; this is for what those checks miss.
+///
+/// The first of those writes has none of our lines. If that is refused too,
+/// the trouble is elsewhere (no `crontab`, an account cron won't serve, a bad
+/// line of somebody else's) and the crontab is left as it was.
+async fn install<F, Fut>(
+    existing: &str,
+    lines: Vec<String>,
+    mut write: F,
+) -> Result<(Vec<String>, Vec<String>), String>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let Err(why) = write(splice_block(existing, &lines)).await else {
+        return Ok((lines, Vec::new()));
+    };
+    if lines.is_empty() || write(splice_block(existing, &[])).await.is_err() {
+        return Err(why);
+    }
+    let (mut kept, mut refused) = (Vec::new(), Vec::new());
+    for line in lines {
+        kept.push(line);
+        if let Err(e) = write(splice_block(existing, &kept)).await {
+            let line = kept.pop().unwrap_or_default();
+            error!("left out of the crontab, which refused it: {line:?}: {e}");
+            refused.push(line);
+        }
+    }
+    Ok((kept, refused))
+}
+
 /// Every line cron should run on this server, jobs first, as `cronRebuild`.
 async fn lines(state: &AppState) -> Result<Vec<String>, sea_orm::DbErr> {
     let here = state.server_id;
@@ -456,6 +513,9 @@ pub async fn rebuild(state: &AppState) -> CrontabStatus {
         lines,
         message,
     };
+    // One at a time: each reads the crontab, changes it and writes it back.
+    static REBUILDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = REBUILDING.lock().await;
     if let Err(why) = runs_as_web_user() {
         warn!("not updating the crontab for scheduled items: {why}");
         return status(CrontabState::Skipped, Vec::new(), Some(why));
@@ -474,15 +534,21 @@ pub async fn rebuild(state: &AppState) -> CrontabStatus {
             return status(CrontabState::Failed, Vec::new(), Some(e));
         }
     };
-    if let Err(e) = write(&splice_block(&existing, &lines)).await {
-        error!("{e}");
-        return status(CrontabState::Failed, Vec::new(), Some(e));
-    }
+    let (lines, refused) = match install(&existing, lines, |c| async move { write(&c).await }).await
+    {
+        Ok(done) => done,
+        Err(e) => {
+            error!("{e}");
+            return status(CrontabState::Failed, Vec::new(), Some(e));
+        }
+    };
     debug!(
         "installed {} scheduled item(s) into the crontab",
         lines.len()
     );
-    status(CrontabState::Installed, lines, None)
+    let message = (!refused.is_empty())
+        .then(|| format!("crontab refused, and these are left out: {refused:?}"));
+    status(CrontabState::Installed, lines, message)
 }
 
 #[cfg(test)]
@@ -727,5 +793,128 @@ mod tests {
             None
         );
         assert!(job_line(&job("/usr/local/bin/backup.sh"), "/usr/local/bin/backup.sh").is_some());
+    }
+
+    /// cron separates fields with space and tab only. Anything else Unicode
+    /// calls white space would sit inside a field, and `crontab` refuses the
+    /// whole file for one bad field.
+    #[test]
+    fn a_schedule_holds_nothing_but_cron_characters() {
+        for spec in [
+            "0\u{b}0 * * *",
+            "0\u{c}0 * * *",
+            "0\u{a0}0 * * *",
+            "0 0 *\u{2028}* *",
+            "0 0 * *\u{85}*",
+            "0 0 * * *\u{3000}",
+            // Digits, but not ASCII ones.
+            "\u{663} 0 * * *",
+            "0 0 * * * #",
+            "0 0 * * * x",
+            "0 0 * * \\*",
+        ] {
+            assert!(!schedule_is_valid(spec), "{spec:?}");
+            assert_eq!(canonical_schedule(spec), None, "{spec:?}");
+        }
+    }
+
+    #[test]
+    fn a_canonical_schedule_is_five_fields_with_one_space_between() {
+        assert_eq!(
+            canonical_schedule("0 22 * * *").as_deref(),
+            Some("0 22 * * *")
+        );
+        assert_eq!(
+            canonical_schedule(" 0\t22  *\t\t* 1-5 ").as_deref(),
+            Some("0 22 * * 1-5")
+        );
+        assert_eq!(canonical_schedule("30 22 * *"), None);
+    }
+
+    /// The line is built from the parsed fields, not from the stored text.
+    #[test]
+    fn lines_carry_the_canonical_schedule() {
+        let line = action_line(&action("Schedule", "30\t22  * * *", "LightOff"), "/usr/bin");
+        assert_eq!(
+            line.as_deref(),
+            Some("30 22 * * * /usr/bin/zmcontrol.pl --id 24 --command=lightOff # ZoneMinder action 7")
+        );
+        let job = cron_jobs::Model {
+            id: 4,
+            name: "backup".into(),
+            enabled: 1,
+            schedule: "0\t3 *  * *".into(),
+            command: "/bin/true".into(),
+            server_id: None,
+        };
+        assert_eq!(
+            job_line(&job, "").as_deref(),
+            Some("0 3 * * * /bin/true # ZoneMinder job 4")
+        );
+    }
+
+    /// A `crontab` that refuses any content holding "BAD", and what it has
+    /// installed.
+    #[allow(clippy::type_complexity)]
+    fn picky() -> (
+        std::sync::Arc<std::sync::Mutex<String>>,
+        impl FnMut(String) -> std::future::Ready<Result<(), String>>,
+    ) {
+        let installed = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let seen = installed.clone();
+        let write = move |content: String| {
+            std::future::ready(if content.contains("BAD") {
+                Err("bad minute".to_string())
+            } else {
+                *seen.lock().unwrap() = content;
+                Ok(())
+            })
+        };
+        (installed, write)
+    }
+
+    fn line(n: u32, command: &str) -> String {
+        format!("0 {n} * * * {command} # ZoneMinder job {n}")
+    }
+
+    /// One line `crontab` won't take costs that line, not everybody's.
+    #[tokio::test]
+    async fn a_refused_line_is_left_out_and_the_rest_installed() {
+        const THEIRS: &str = "0 3 * * * /usr/local/bin/backup.sh\n";
+        let lines = vec![line(1, "/bin/a"), line(2, "BAD"), line(3, "/bin/c")];
+        let (installed, write) = picky();
+        let (kept, dropped) = install(THEIRS, lines.clone(), write).await.unwrap();
+        assert_eq!(kept, vec![lines[0].clone(), lines[2].clone()]);
+        assert_eq!(dropped, vec![lines[1].clone()]);
+        let now = installed.lock().unwrap().clone();
+        assert_eq!(now, splice_block(THEIRS, &kept));
+        assert!(now.contains("/usr/local/bin/backup.sh"));
+    }
+
+    #[tokio::test]
+    async fn a_block_crontab_accepts_is_installed_in_one_go() {
+        let lines = vec![line(1, "/bin/a"), line(2, "/bin/b")];
+        let (installed, mut write) = picky();
+        let mut calls = 0;
+        let counted = |content: String| {
+            calls += 1;
+            write(content)
+        };
+        let (kept, dropped) = install("", lines.clone(), counted).await.unwrap();
+        assert_eq!((kept, dropped), (lines.clone(), Vec::new()));
+        assert_eq!(calls, 1);
+        assert_eq!(*installed.lock().unwrap(), splice_block("", &lines));
+    }
+
+    /// When the lines outside the block are what `crontab` refuses, nothing of
+    /// ours can be installed and nothing is changed.
+    #[tokio::test]
+    async fn a_crontab_refused_without_our_lines_is_left_alone() {
+        let (installed, write) = picky();
+        let err = install("BAD line of theirs\n", vec![line(1, "/bin/a")], write)
+            .await
+            .unwrap_err();
+        assert!(err.contains("bad minute"), "{err}");
+        assert_eq!(*installed.lock().unwrap(), "");
     }
 }

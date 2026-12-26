@@ -53,6 +53,7 @@ pub mod media_jobs;
 pub mod media_links;
 pub mod monitor;
 pub mod monitor_actions;
+pub mod monitor_detection;
 pub mod monitor_pipeline;
 pub mod notifications;
 pub mod role_permissions;

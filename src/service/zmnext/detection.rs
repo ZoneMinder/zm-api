@@ -1,0 +1,435 @@
+//! The settings of a monitor's detector, in the pipeline zm-api makes for it.
+//!
+//! Three layers, each over the one before: the server's configuration, the
+//! monitor's own columns (`AnalysisFPSLimit`), and what was set for this monitor
+//! (the `zmnext_detection` table). A monitor with a stored pipeline runs that
+//! instead, which has the settings in it.
+//!
+//! Settings go by zm-next's names for its `decode_detect` plugin and are checked
+//! against the schema that comes with it. A model is given by name.
+
+use std::path::{Path, PathBuf};
+
+use rust_decimal::prelude::ToPrimitive;
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter};
+use serde_json::{json, Map, Value};
+
+use super::control::{check, PathError, SecretRule};
+use super::models::Models;
+use super::{installed, onnx_info, pipeline};
+use crate::configure::zmnext::PipelineConfig;
+use crate::entity::sea_orm_active_enums::ZoneType;
+use crate::entity::{monitors, zones};
+use crate::error::AppResult;
+
+pub type Settings = Map<String, Value>;
+
+/// What may be set for a monitor. zm-api fills in the plugin's others itself.
+pub const SETTINGS: &[&str] = &[
+    "model_path",
+    "input_size",
+    "conf_threshold",
+    "class_filter",
+    "roi_motion",
+    "motion_events",
+    "motion",
+    "max_fps",
+    "still_after",
+    "hw",
+    "stream_filter",
+];
+
+/// Whether a `kind` detector takes the setting `key`. A monitor with privacy
+/// zones runs `detect_onnx`, which gets masked pictures from the stages above it
+/// and has no say in how they are decoded or which are looked at.
+pub fn applies(kind: &str, key: &str) -> bool {
+    match kind {
+        "decode_detect" => SETTINGS.contains(&key),
+        "detect_onnx" => matches!(
+            key,
+            "model_path" | "input_size" | "conf_threshold" | "class_filter"
+        ),
+        _ => false,
+    }
+}
+
+/// The first two layers, without the model. `fps_limit` is the monitor's
+/// `AnalysisFPSLimit`.
+pub fn defaults(cfg: &PipelineConfig, fps_limit: Option<f64>) -> Settings {
+    let mut out = Settings::new();
+    out.insert("hw".into(), json!(cfg.detect_hw));
+    out.insert("input_size".into(), json!(cfg.detect_input_size));
+    out.insert(
+        "conf_threshold".into(),
+        json!(shortest(cfg.detect_conf_threshold)),
+    );
+    out.insert("roi_motion".into(), json!(true));
+    if let Some(fps) = fps_limit.filter(|fps| *fps > 0.0) {
+        out.insert("max_fps".into(), json!(fps));
+    }
+    out
+}
+
+/// `0.35_f32` as 0.35, not as 0.3499999940395355.
+fn shortest(v: f32) -> f64 {
+    v.to_string().parse().unwrap_or(f64::from(v))
+}
+
+/// Everything wrong with `settings`, by path within them. `schema` is the
+/// installed `decode_detect`'s.
+pub fn problems(settings: &Settings, schema: &Value) -> Vec<PathError> {
+    let mut errors = Vec::new();
+    for (key, value) in settings {
+        let known = SETTINGS.contains(&key.as_str());
+        match schema["properties"].get(key).filter(|_| known) {
+            Some(rules) => check(value, rules, key, SecretRule::ReferenceOnly, &mut errors),
+            None if known => errors.push(PathError::new(
+                key,
+                "the zm-next installed on this server doesn't have this setting",
+            )),
+            None => errors.push(PathError::new(key, "can't be set for a monitor")),
+        }
+    }
+    errors
+}
+
+/// Whether the installed detector has the setting `key`. After going back to an
+/// older zm-next it may not, and a worker refuses a setting it doesn't know.
+fn installed_has(schema: Option<&Value>, key: &str) -> bool {
+    // What zm-api has always sent, for a zm-next that comes without schemas.
+    matches!(
+        key,
+        "model_path" | "hw" | "input_size" | "conf_threshold" | "roi_motion"
+    ) || schema.is_some_and(|s| s["properties"].get(key).is_some())
+}
+
+/// Whether the settings pick a stream other than the camera's main one.
+pub fn wants_second_stream(settings: &Settings) -> bool {
+    settings
+        .get("stream_filter")
+        .and_then(Value::as_array)
+        .is_some_and(|ids| ids.iter().any(|id| *id != json!(pipeline::MAIN_STREAM)))
+}
+
+/// A monitor's detector settings, by layer. Models are given by name.
+#[derive(Debug, Clone)]
+pub struct Detection {
+    /// What was set for this monitor.
+    pub settings: Settings,
+    /// What it has without those.
+    pub defaults: Settings,
+    /// What its detector runs with.
+    pub effective: Settings,
+    /// The settings its detector takes.
+    pub applies: Vec<&'static str>,
+    /// The file of the model in `effective`.
+    model: PathBuf,
+}
+
+impl Detection {
+    /// The settings of `monitor`, given the zm-next `worker` it runs on, if this
+    /// server has one. `synopsis`: its pipeline has the synopsis stages.
+    pub async fn load(
+        db: &DatabaseConnection,
+        cfg: &PipelineConfig,
+        worker: Option<&Path>,
+        monitor: &monitors::Model,
+        synopsis: bool,
+    ) -> AppResult<Self> {
+        let stored = crate::repo::zmnext_detection::find(db, monitor.id).await;
+        let settings = match stored.map(|text| text.map(|t| serde_json::from_str(&t))) {
+            Ok(None) => Settings::new(),
+            Ok(Some(Ok(settings))) => settings,
+            // It still has to be captured.
+            unreadable => {
+                tracing::error!(
+                    "monitor {}: its detection settings can't be read ({unreadable:?}); \
+                     it runs without them",
+                    monitor.id
+                );
+                Settings::new()
+            }
+        };
+        let masked = zones::Entity::find()
+            .filter(zones::Column::MonitorId.eq(monitor.id))
+            .filter(zones::Column::Type.eq(ZoneType::Privacy))
+            .count(db)
+            .await?
+            > 0;
+        let models = Models::load(db, cfg).await?;
+        let schema = worker.and_then(|w| installed::schema(w, "decode_detect"));
+        Ok(Self::layer(
+            cfg,
+            &models,
+            schema.as_ref(),
+            Around {
+                monitor_id: monitor.id,
+                fps_limit: monitor.analysis_fps_limit.and_then(|fps| fps.to_f64()),
+                masked,
+                // The synopsis stages need the camera opened once (see
+                // `pipeline::wants_sub_stream`).
+                second_stream: !synopsis && pipeline::second_stream(monitor).is_some(),
+            },
+            settings,
+        ))
+    }
+
+    fn layer(
+        cfg: &PipelineConfig,
+        models: &Models,
+        schema: Option<&Value>,
+        around: Around,
+        settings: Settings,
+    ) -> Self {
+        let mut defaults = defaults(cfg, around.fps_limit);
+        defaults.insert("model_path".into(), json!(models.default_name()));
+        let mut own = settings.clone();
+        let chosen = own.get("model_path").and_then(Value::as_str);
+        let model = match chosen.map(|name| models.file(name)) {
+            Some(Ok(file)) => {
+                let file = PathBuf::from(file);
+                // The configured size is for the configured model.
+                if file != models.default_file() {
+                    if let Some(side) = onnx_info::read(&file).input_size {
+                        defaults.insert("input_size".into(), json!(side));
+                    }
+                }
+                file
+            }
+            Some(Err(why)) => {
+                tracing::error!(
+                    "monitor {}: {why}; it detects with the server's model",
+                    around.monitor_id
+                );
+                // Its size went with it.
+                own.remove("model_path");
+                own.remove("input_size");
+                models.default_file().to_path_buf()
+            }
+            None => models.default_file().to_path_buf(),
+        };
+        if wants_second_stream(&own) && !around.second_stream {
+            own.remove("stream_filter");
+        }
+
+        let kind = if around.masked {
+            "detect_onnx"
+        } else {
+            "decode_detect"
+        };
+        let applies: Vec<&'static str> = SETTINGS
+            .iter()
+            .copied()
+            .filter(|key| applies(kind, key) && installed_has(schema, key))
+            .collect();
+        for layer in [&mut defaults, &mut own] {
+            layer.retain(|key, _| applies.contains(&key.as_str()));
+        }
+        let mut effective = defaults.clone();
+        effective.extend(own);
+        Self {
+            settings,
+            defaults,
+            effective,
+            applies,
+            model,
+        }
+    }
+
+    /// `effective` as the worker takes it, with the model's file.
+    pub fn for_worker(&self) -> Settings {
+        let mut out = self.effective.clone();
+        out.insert("model_path".into(), json!(self.model.to_string_lossy()));
+        out
+    }
+
+    /// What is wrong with the choice of model or stream, which no schema says.
+    pub fn conflicts(settings: &Settings, models: &Models, second_stream: bool) -> Vec<PathError> {
+        let mut errors = Vec::new();
+        let file = match settings.get("model_path").and_then(Value::as_str) {
+            Some(name) => models.file(name).map(PathBuf::from),
+            None => Ok(models.default_file().to_path_buf()),
+        };
+        match file {
+            Ok(file) => {
+                let set = settings.get("input_size").and_then(Value::as_u64);
+                let takes = set.and_then(|_| onnx_info::read(&file).input_size);
+                if let Some(side) = takes.filter(|side| set != Some(u64::from(*side))) {
+                    errors.push(PathError::new(
+                        "input_size",
+                        format!("this model takes {side} only"),
+                    ));
+                }
+            }
+            Err(why) => errors.push(PathError::new("model_path", why)),
+        }
+        if let Some(id) = settings
+            .get("stream_filter")
+            .and_then(|s| s.get(0))
+            .and_then(Value::as_u64)
+        {
+            if id > 1 || id == 1 && !second_stream {
+                errors.push(PathError::new(
+                    "stream_filter",
+                    format!("the monitor has no stream {id}"),
+                ));
+            }
+        }
+        errors
+    }
+}
+
+/// What the monitor has to do with its detector's settings.
+#[derive(Clone, Copy)]
+struct Around {
+    monitor_id: u32,
+    /// `AnalysisFPSLimit`.
+    fps_limit: Option<f64>,
+    /// It has privacy zones.
+    masked: bool,
+    /// Its detector can look at the camera's second stream.
+    second_stream: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn map(v: Value) -> Settings {
+        v.as_object().unwrap().clone()
+    }
+
+    fn schema() -> Value {
+        json!({ "properties": {
+            "conf_threshold": { "type": "number", "minimum": 0, "maximum": 1 },
+            "stream_filter": { "type": "array", "maxItems": 1, "items": { "type": "integer" } },
+            "motion": { "type": "object", "additionalProperties": false,
+                        "properties": { "min_cells": { "type": "integer", "minimum": 0 } } },
+            "infer_endpoint": { "type": "string" },
+        }})
+    }
+
+    #[test]
+    fn the_defaults_are_the_configuration_and_the_monitors_limit() {
+        let cfg = PipelineConfig::default();
+        assert_eq!(
+            Value::Object(defaults(&cfg, None)),
+            json!({"hw": "auto", "input_size": 640, "conf_threshold": 0.35, "roi_motion": true})
+        );
+        assert_eq!(defaults(&cfg, Some(5.0))["max_fps"], json!(5.0));
+        assert!(!defaults(&cfg, Some(0.0)).contains_key("max_fps"));
+    }
+
+    #[test]
+    fn problems_are_found_by_path_within_the_settings() {
+        let good = json!({"conf_threshold": 0.5, "motion": {"min_cells": 3}, "stream_filter": [1]});
+        assert_eq!(problems(&map(good), &schema()), []);
+        let bad = json!({"conf_threshold": 2, "motion": {"min_cells": -1, "x": 1},
+            "stream_filter": [0, 1], "infer_endpoint": "/tmp/s", "still_after": 5, "zones": []});
+        let mut paths: Vec<String> = problems(&map(bad), &schema())
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            [
+                "conf_threshold",
+                "infer_endpoint",
+                "motion.min_cells",
+                "motion.x",
+                "still_after",
+                "stream_filter",
+                "zones"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_detector_gets_only_what_it_takes() {
+        let cfg = PipelineConfig::default();
+        let models = Models::new(&cfg, Vec::new());
+        let own = map(json!({"hw": "cpu", "conf_threshold": 0.5, "max_fps": 5, "motion": {}}));
+        let layer = |schema: Option<&Value>, masked| {
+            let around = Around { masked, ..PLAIN };
+            let d = Detection::layer(&cfg, &models, schema, around, own.clone());
+            assert_eq!(d.settings, own, "kept for when they apply");
+            for key in d.effective.keys() {
+                assert!(d.applies.contains(&key.as_str()), "{key}");
+            }
+            (d.applies, d.effective)
+        };
+        // This schema has no max_fps.
+        let (applies, effective) = layer(Some(&schema()), false);
+        assert!(applies.contains(&"motion") && !applies.contains(&"max_fps"));
+        assert!(effective.contains_key("motion") && !effective.contains_key("max_fps"));
+        let (applies, _) = layer(None, false);
+        assert!(applies.contains(&"hw") && !applies.contains(&"motion"));
+        let (applies, effective) = layer(Some(&schema()), true);
+        assert_eq!(applies, ["model_path", "input_size", "conf_threshold"]);
+        assert_eq!(effective["conf_threshold"], 0.5);
+    }
+
+    #[test]
+    fn a_second_stream_is_any_but_the_first() {
+        let picks = |v: Value| wants_second_stream(&map(json!({ "stream_filter": v })));
+        assert!(picks(json!([1])));
+        assert!(!picks(json!([0])) && !picks(json!([])));
+        assert!(!wants_second_stream(&Settings::new()));
+    }
+
+    const PLAIN: Around = Around {
+        monitor_id: 1,
+        fps_limit: None,
+        masked: false,
+        second_stream: false,
+    };
+
+    #[test]
+    fn a_model_brings_its_input_size_along() {
+        use super::onnx_info::fake_model;
+        use std::path::Path;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = PipelineConfig {
+            model_path: dir.path().join("default.onnx"),
+            ..Default::default()
+        };
+        for (file, side) in [("default", None), ("small", Some(320)), ("any", None)] {
+            let file = dir.path().join(format!("{file}.onnx"));
+            std::fs::write(file, fake_model(side, None)).unwrap();
+        }
+        let names = ["small", "any", "gone"];
+        let registered = names.map(|n| (n.to_string(), format!("{n}.onnx")));
+        let models = Models::new(&cfg, registered.to_vec());
+        let sizes = |settings: Value| {
+            let d = Detection::layer(&cfg, &models, None, PLAIN, map(settings));
+            (d.effective["input_size"].clone(), d.for_worker())
+        };
+        let (size, worker) = sizes(json!({"model_path": "small"}));
+        assert_eq!(size, 320);
+        let file = worker["model_path"].as_str().unwrap();
+        assert!(Path::new(file).ends_with("small.onnx"), "{file}");
+        assert_eq!(sizes(json!({"model_path": "any"})).0, 640);
+        assert_eq!(
+            sizes(json!({"model_path": "any", "input_size": 960})).0,
+            960
+        );
+        // Gone since it was chosen: back to the server's, with its size.
+        let (size, worker) = sizes(json!({"model_path": "gone", "input_size": 960}));
+        assert_eq!(size, 640);
+        assert_eq!(worker["model_path"], json!(cfg.model_path));
+
+        let wrong = |settings: Value| -> Vec<String> {
+            let found = Detection::conflicts(&map(settings), &models, false);
+            found.into_iter().map(|e| e.path).collect()
+        };
+        assert_eq!(
+            wrong(json!({"model_path": "small", "input_size": 640})),
+            ["input_size"]
+        );
+        assert!(wrong(json!({"model_path": "small", "input_size": 320})).is_empty());
+        assert!(wrong(json!({"input_size": 960, "stream_filter": [0]})).is_empty());
+        assert_eq!(wrong(json!({"model_path": "gone"})), ["model_path"]);
+        assert_eq!(wrong(json!({"stream_filter": [1]})), ["stream_filter"]);
+    }
+}

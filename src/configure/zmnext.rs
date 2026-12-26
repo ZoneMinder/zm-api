@@ -198,6 +198,9 @@ pub struct PipelineConfig {
     pub dir: PathBuf,
     /// Detection model the generated `decode_detect` stage points at.
     pub model_path: PathBuf,
+    /// Directory holding every model a stored graph may use. Unset: the one
+    /// `model_path` is in.
+    pub models_dir: Option<PathBuf>,
     /// Hardware selector for the detect stage ("auto"/"cpu"/"cuda"/"metal").
     pub detect_hw: String,
     /// Square detector input size in pixels.
@@ -245,11 +248,24 @@ impl Default for WorkerConfig {
     }
 }
 
+impl PipelineConfig {
+    /// The directory a registered model's file has to be in.
+    pub fn models_dir(&self) -> PathBuf {
+        self.models_dir.clone().unwrap_or_else(|| {
+            self.model_path
+                .parent()
+                .map(PathBuf::from)
+                .unwrap_or_default()
+        })
+    }
+}
+
 impl Default for PipelineConfig {
     fn default() -> Self {
         Self {
             dir: PathBuf::from("/var/lib/zm-api/pipelines"),
             model_path: PathBuf::from("/var/lib/zm-api/models/yolo26n.onnx"),
+            models_dir: None,
             detect_hw: "auto".to_string(),
             detect_input_size: 640,
             detect_conf_threshold: 0.35,

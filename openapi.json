@@ -5209,6 +5209,26 @@
               }
             }
           },
+          "404": {
+            "description": "No such event",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The event is archived",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -12577,6 +12597,290 @@
         ]
       }
     },
+    "/api/v3/monitors/{id}/detection": {
+      "get": {
+        "tags": [
+          "Monitors"
+        ],
+        "description": "The settings of the monitor's zm-next object detector. Answers for a monitor on zmc too, with `in_use` false, so that it can be set up before it is switched.",
+        "operationId": "get_monitor_detection",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Monitor identifier",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The detector's settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MonitorDetectionResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Monitor not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "jwt": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "Monitors"
+        ],
+        "description": "Replace the settings the monitor's detector has of its own. A setting left out follows the server's configuration and the monitor's analysis FPS limit again. A running worker gets the change at once; if it refuses, the old settings stay.",
+        "operationId": "put_monitor_detection",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Monitor identifier",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "The settings object itself, such as `{\"conf_threshold\": 0.5}`",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DetectionSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Settings replaced",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MonitorDetectionResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A setting can't be used. `details` has a `[path, message]` pair for each, with the path relative to the settings, such as `motion.min_cells`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Caller's monitor access is restricted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Monitor not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "zm-next is not available on this server, or too old to check settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "jwt": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "Monitors"
+        ],
+        "description": "Remove the settings the monitor's detector has of its own.",
+        "operationId": "delete_monitor_detection",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Monitor identifier",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Settings removed; what the detector has now",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MonitorDetectionResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Caller's monitor access is restricted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Monitor not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "jwt": []
+          }
+        ]
+      }
+    },
     "/api/v3/monitors/{id}/pipeline": {
       "get": {
         "tags": [
@@ -12658,6 +12962,7 @@
         "tags": [
           "Monitors"
         ],
+        "description": "Replace the monitor's processing graph. A setting that takes a model (`model_path` and the like) names an enabled one from `/ai/models`, as `{\"$model\": \"<name>\"}`; a file path is refused. Leave `model_path` out of an object detector to use the server's configured model. The error for an unknown name lists the models there are.",
         "operationId": "put_monitor_pipeline",
         "parameters": [
           {
@@ -22888,6 +23193,138 @@
         ]
       }
     },
+    "/api/v3/zmnext/models": {
+      "get": {
+        "tags": [
+          "Monitors"
+        ],
+        "description": "The models a zm-next detector on this server can use: the enabled ones in the registry whose file is in the models directory, and the one in the server's configuration.",
+        "operationId": "list_zmnext_models",
+        "responses": {
+          "200": {
+            "description": "The models, by name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZmNextModelsResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "zm-next is not available on this server",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "jwt": []
+          }
+        ]
+      }
+    },
+    "/api/v3/zmnext/plugins": {
+      "get": {
+        "tags": [
+          "Monitors"
+        ],
+        "description": "The plugins a monitor's pipeline can be built from, with the schemas of their settings. Left out are the ones zm-api adds itself: capture, recording and zones.",
+        "operationId": "list_zmnext_plugins",
+        "responses": {
+          "200": {
+            "description": "The installed plugins",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZmNextPluginsResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "zm-next is not available on this server",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "jwt": []
+          }
+        ]
+      }
+    },
     "/api/v3/zone-presets": {
       "get": {
         "tags": [
@@ -23371,6 +23808,37 @@
               "$ref": "#/components/schemas/ActionType"
             },
             "description": "The action types its control can perform."
+          }
+        }
+      },
+      "ActionTime": {
+        "type": "object",
+        "description": "A time of day a scheduled action runs at, on every day or on some days of\nthe week. In the server's time zone, as cron reads it.",
+        "required": [
+          "hour",
+          "minute"
+        ],
+        "properties": {
+          "days_of_week": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "0 is Sunday and 6 Saturday. Empty or left out: every day."
+          },
+          "hour": {
+            "type": "integer",
+            "format": "int32",
+            "maximum": 23,
+            "minimum": 0
+          },
+          "minute": {
+            "type": "integer",
+            "format": "int32",
+            "maximum": 59,
+            "minimum": 0
           }
         }
       },
@@ -26876,6 +27344,17 @@
           "action_type": {
             "$ref": "#/components/schemas/ActionType"
           },
+          "at": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ActionTime",
+                "description": "The time to run at, in place of a `schedule`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "audio_file": {
             "type": [
               "integer",
@@ -26903,7 +27382,7 @@
               "string",
               "null"
             ],
-            "description": "Five-field cron spec (`30 22 * * *`), required when `trigger_on` is\n`Schedule` and ignored otherwise. Standard fields with `*`, lists,\nranges and steps; no names."
+            "description": "Five-field cron spec (`30 22 * * *`). When `trigger_on` is `Schedule`,\ngive this or `at`; ignored otherwise. Standard fields with `*`, lists,\nranges and steps; no names."
           },
           "sequence": {
             "type": [
@@ -29240,7 +29719,7 @@
               "string",
               "null"
             ],
-            "description": "Why it was skipped or failed."
+            "description": "Why it was skipped or failed, or which lines `crontab` refused when the\nothers were installed."
           },
           "state": {
             "$ref": "#/components/schemas/CrontabState"
@@ -29466,6 +29945,100 @@
           "text": {
             "type": "string",
             "description": "The model's description."
+          }
+        }
+      },
+      "DetectionSettings": {
+        "type": "object",
+        "description": "Settings of a monitor's object detector, by zm-next's names for them. Each\none is optional. Their limits and texts are in the `decode_detect` schema\nfrom `GET /zmnext/plugins`.",
+        "properties": {
+          "class_filter": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Class ids to report: places in the model's `class_names`. Empty: all."
+          },
+          "conf_threshold": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "0 to 1."
+          },
+          "hw": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "input_size": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Side of the square picture the model gets. A model built for one size\ntakes only that, and brings it along when it is chosen.",
+            "minimum": 0
+          },
+          "max_fps": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "0: every picture."
+          },
+          "model_path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A model by name, one of `GET /zmnext/models`. Never a path."
+          },
+          "motion": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "motion_events": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "roi_motion": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "still_after": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Seconds. 0: never."
+          },
+          "stream_filter": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "`[0]` for the main stream, `[1]` for the second one. Empty: the smallest."
           }
         }
       },
@@ -32283,6 +32856,48 @@
                 "type": "null"
               }
             ]
+          }
+        }
+      },
+      "MonitorDetectionResponse": {
+        "type": "object",
+        "description": "A monitor's detector settings, by layer.",
+        "required": [
+          "monitor_id",
+          "settings",
+          "effective",
+          "defaults",
+          "applies",
+          "in_use"
+        ],
+        "properties": {
+          "applies": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The settings this monitor's detector takes, by name. Fewer for a monitor\nwith privacy zones, which runs another detector, and where zm-next is\nolder. `settings` keeps the others, which do nothing for now."
+          },
+          "defaults": {
+            "$ref": "#/components/schemas/DetectionSettings",
+            "description": "What it has without `settings`, from the server's configuration and the\nmonitor's analysis FPS limit."
+          },
+          "effective": {
+            "$ref": "#/components/schemas/DetectionSettings",
+            "description": "What the detector runs with: `defaults` with `settings` on top. A setting\nin neither has the default in zm-next's schema. Filled in as well for a\nmonitor that doesn't detect now."
+          },
+          "in_use": {
+            "type": "boolean",
+            "description": "Whether these settings are the ones that count. False for a monitor that\nisn't on zm-next, and for one with a stored pipeline, which has settings\nof its own."
+          },
+          "monitor_id": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "settings": {
+            "$ref": "#/components/schemas/DetectionSettings",
+            "description": "What was set for this monitor."
           }
         }
       },
@@ -39147,6 +39762,17 @@
               }
             ]
           },
+          "at": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ActionTime",
+                "description": "The time to run at, in place of a `schedule`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "audio_file": {
             "type": [
               "integer",
@@ -39173,7 +39799,7 @@
               "string",
               "null"
             ],
-            "description": "See [`CreateMonitorActionRequest::schedule`]; required when the action\nis, or becomes, `Schedule` and has none yet."
+            "description": "See [`CreateMonitorActionRequest::schedule`]; this or `at` is required\nwhen the action is, or becomes, `Schedule` and has none yet."
           },
           "sequence": {
             "type": [
@@ -42004,6 +42630,105 @@
               "null"
             ],
             "description": "zm-next version and commit from the hello."
+          }
+        }
+      },
+      "ZmNextModel": {
+        "type": "object",
+        "description": "A detection model on this server.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "class_names": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "A class's id is its place in the list. `null` when unknown."
+          },
+          "input_size": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Side of the square picture it takes, or `null` when it takes any size or\ndoesn't say.",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string",
+            "description": "What to call it, in detector settings and in a pipeline's\n`{\"$model\": \"<name>\"}`."
+          },
+          "size": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Bytes.",
+            "minimum": 0
+          }
+        }
+      },
+      "ZmNextModelsResponse": {
+        "type": "object",
+        "required": [
+          "models"
+        ],
+        "properties": {
+          "models": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ZmNextModel"
+            }
+          }
+        }
+      },
+      "ZmNextPlugin": {
+        "type": "object",
+        "required": [
+          "kind",
+          "schema"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "schema": {
+            "type": "object",
+            "description": "The JSON Schema of the plugin's settings, as zm-next wrote it. zm-api adds\n`x-server: true` to a setting it won't take from a client."
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "ZmNextPluginsResponse": {
+        "type": "object",
+        "description": "The plugins a pipeline can be built from.",
+        "required": [
+          "plugins"
+        ],
+        "properties": {
+          "plugins": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ZmNextPlugin"
+            }
+          },
+          "zm_next_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`null` when zm-next doesn't say and no worker is running."
           }
         }
       },

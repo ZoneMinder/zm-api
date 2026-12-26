@@ -37,7 +37,7 @@ pub struct PathError {
 }
 
 impl PathError {
-    fn new(path: impl Into<String>, message: impl Into<String>) -> Self {
+    pub fn new(path: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             path: path.into(),
             message: message.into(),
@@ -246,9 +246,16 @@ fn type_matches(v: &Value, ty: &str) -> bool {
 }
 
 /// The doc's schema subset: `type`, `properties`, `required`, `enum`,
-/// `minimum`/`maximum`, `items`, `additionalProperties`, plus `x-secret`.
+/// `minimum`/`maximum`, `items`, `maxItems`, `additionalProperties`, plus
+/// `x-secret`.
 /// `default` and `description` don't constrain.
-fn check(v: &Value, schema: &Value, path: &str, rule: SecretRule, errors: &mut Vec<PathError>) {
+pub(super) fn check(
+    v: &Value,
+    schema: &Value,
+    path: &str,
+    rule: SecretRule,
+    errors: &mut Vec<PathError>,
+) {
     let Some(s) = schema.as_object() else {
         return;
     };
@@ -340,6 +347,11 @@ fn check(v: &Value, schema: &Value, path: &str, rule: SecretRule, errors: &mut V
         }
     }
 
+    if let (Some(arr), Some(max)) = (v.as_array(), s.get("maxItems").and_then(Value::as_u64)) {
+        if arr.len() as u64 > max {
+            errors.push(PathError::new(path, format!("must have at most {max}")));
+        }
+    }
     if let (Some(arr), Some(items)) = (v.as_array(), s.get("items")) {
         for (i, item) in arr.iter().enumerate() {
             check(item, items, &format!("{path}[{i}]"), rule, errors);

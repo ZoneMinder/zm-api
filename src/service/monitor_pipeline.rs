@@ -13,7 +13,7 @@ use crate::error::{AppError, AppResult, Resource, ResourceType};
 use crate::repo;
 use crate::server::state::AppState;
 use crate::service::monitor_acl::MonitorScope;
-use crate::service::zmnext::{graph, pipeline};
+use crate::service::zmnext::{graph, installed, models::Models, pipeline};
 
 /// Fetch a monitor's processing graph: the stored one, or the one made from its
 /// settings. 404 if the monitor is unknown or the caller may not see it.
@@ -27,21 +27,16 @@ pub async fn get(
     match repo::monitor_pipeline::find_by_monitor(state.db(), monitor_id).await? {
         // A graph saved before secrets were split out: move them now, so the
         // response never carries a secret value.
-        Some(row) => Ok(crate::service::zmnext::secrets::migrate_row(
-            state.db(),
-            &state.config.zmnext.secrets.key_file,
-            row,
-        )
-        .await?
-        .into()),
-        None => {
-            let mut response = generated(state, monitor_id).await?;
-            // Only someone who could save a graph needs the server's paths.
-            if scope.is_restricted() {
-                model_names_only(&mut response.graph);
-            }
-            Ok(response)
+        Some(row) => {
+            let row = crate::service::zmnext::secrets::migrate_row(
+                state.db(),
+                &state.config.zmnext.secrets.key_file,
+                row,
+            )
+            .await?;
+            stored_response(state, row).await
         }
+        None => generated(state, monitor_id).await,
     }
 }
 
@@ -66,23 +61,19 @@ async fn generated(state: &AppState, monitor_id: u32) -> AppResult<MonitorPipeli
     ))
 }
 
-/// Cut every `model_path` in a graph down to the file's name.
-fn model_names_only(graph: &mut Value) {
-    match graph {
-        Value::Object(map) => {
-            for (key, value) in map {
-                match value.as_str() {
-                    Some(path) if key == "model_path" => {
-                        let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
-                        *value = Value::from(name);
-                    }
-                    _ => model_names_only(value),
-                }
-            }
-        }
-        Value::Array(items) => items.iter_mut().for_each(model_names_only),
-        _ => {}
-    }
+/// A stored graph as the API returns it: one saved when a model was a path
+/// names the model instead, so it can be sent back as it is.
+async fn stored_response(
+    state: &AppState,
+    row: crate::entity::monitor_pipeline::Model,
+) -> AppResult<MonitorPipelineResponse> {
+    let mut response = MonitorPipelineResponse::from(row);
+    models(state).await?.name_paths(&mut response.graph);
+    Ok(response)
+}
+
+pub(super) async fn models(state: &AppState) -> AppResult<Models> {
+    Models::load(state.db(), &state.config.zmnext.pipeline).await
 }
 
 /// Validate and replace a monitor's processing graph, then best-effort restart
@@ -96,9 +87,12 @@ pub async fn replace(
 ) -> AppResult<MonitorPipelineResponse> {
     crate::service::monitor::get_by_id(state, monitor_id, scope).await?;
     graph::validate_graph(&graph_doc).map_err(AppError::BadRequestError)?;
+    let with_models = with_models(state, &graph_doc)
+        .await?
+        .map_err(AppError::BadRequestError)?;
     if let Some((schemas, _)) = worker_schemas(state, monitor_id).await {
         let errors = crate::service::zmnext::control::validate_graph_with_schemas(
-            &graph_doc,
+            &with_models,
             &schemas,
             crate::service::zmnext::control::SecretRule::LiteralOrReference,
         );
@@ -215,7 +209,7 @@ pub async fn enable_zmnext(
         .await?;
 
     let response = match repo::monitor_pipeline::find_by_monitor(state.db(), monitor_id).await? {
-        Some(existing) => MonitorPipelineResponse::from(existing),
+        Some(existing) => stored_response(state, existing).await?,
         None => generated(state, monitor_id).await?,
     };
     apply_or_log(state, monitor_id).await;
@@ -336,6 +330,14 @@ async fn restore_graph(
     Ok(())
 }
 
+/// `graph_doc` as the worker would get it, with a path for each model it names,
+/// or why one can't be used. Never stored or returned: the paths are the
+/// server's business.
+async fn with_models(state: &AppState, graph_doc: &Value) -> AppResult<Result<Value, String>> {
+    let mut graph = graph_doc.clone();
+    Ok(models(state).await?.resolve(&mut graph).map(|()| graph))
+}
+
 /// Check a graph without saving it, for the pipeline editor. Uses the
 /// worker's plugin schemas when it offers them, otherwise zm-api's built-in
 /// plugin list.
@@ -347,16 +349,23 @@ pub async fn validate(
 ) -> AppResult<crate::dto::response::monitor_pipeline::PipelineValidationResponse> {
     use crate::dto::response::monitor_pipeline::PipelineValidationResponse;
     crate::service::monitor::get_by_id(state, monitor_id, scope).await?;
-    if let Err(message) = graph::validate_graph(graph_doc) {
-        return Ok(PipelineValidationResponse {
-            valid: false,
-            checked_against: "builtin".into(),
-            errors: vec![crate::service::zmnext::control::PathError {
-                path: String::new(),
-                message,
-            }],
-        });
-    }
+    let checked = match graph::validate_graph(graph_doc) {
+        Ok(()) => with_models(state, graph_doc).await?,
+        Err(message) => Err(message),
+    };
+    let with_models = match checked {
+        Ok(graph) => graph,
+        Err(message) => {
+            return Ok(PipelineValidationResponse {
+                valid: false,
+                checked_against: "builtin".into(),
+                errors: vec![crate::service::zmnext::control::PathError {
+                    path: String::new(),
+                    message,
+                }],
+            })
+        }
+    };
     let Some((schemas, source)) = worker_schemas(state, monitor_id).await else {
         return Ok(PipelineValidationResponse {
             valid: true,
@@ -365,7 +374,7 @@ pub async fn validate(
         });
     };
     let errors = crate::service::zmnext::control::validate_graph_with_schemas(
-        graph_doc,
+        &with_models,
         &schemas,
         crate::service::zmnext::control::SecretRule::LiteralOrReference,
     );
@@ -376,7 +385,7 @@ pub async fn validate(
     })
 }
 
-fn invalid_pipeline(
+pub(super) fn invalid_pipeline(
     message: &str,
     errors: Vec<crate::service::zmnext::control::PathError>,
 ) -> AppError {
@@ -399,13 +408,30 @@ async fn control_hello(
         .filter(|h| h.protocol.control >= 1 && h.control_peer)
 }
 
-/// The worker's plugin schemas and where they came from, or `None` when the
-/// worker doesn't offer them (no hello, older zm-next, zmc).
+/// The plugin schemas installed beside the worker, for a monitor whose worker
+/// isn't there to ask.
+fn installed_schemas(
+    state: &AppState,
+) -> Option<(std::collections::BTreeMap<String, Value>, String)> {
+    let (worker, _) = state.daemon_manager.as_ref()?.zmcore_installed()?;
+    let schemas = installed::schemas(&worker);
+    let source = match installed::version(&worker) {
+        Some(version) => format!("zm-next {version} schemas"),
+        None => "installed zm-next schemas".to_string(),
+    };
+    (!schemas.is_empty()).then_some((schemas, source))
+}
+
+/// The worker's plugin schemas and where they came from: the worker itself, or
+/// else the files it was installed with. `None` when neither has them (zmc, or
+/// an older zm-next).
 async fn worker_schemas(
     state: &AppState,
     monitor_id: u32,
 ) -> Option<(std::collections::BTreeMap<String, Value>, String)> {
-    let hello = control_hello(state, monitor_id).await?;
+    let Some(hello) = control_hello(state, monitor_id).await else {
+        return installed_schemas(state);
+    };
     let router = state.source_router.as_ref()?;
     match crate::service::zmnext::control::fetch_schemas(
         router,
@@ -422,13 +448,13 @@ async fn worker_schemas(
         )),
         Err(e) => {
             tracing::warn!("monitor {monitor_id}: couldn't fetch plugin schemas: {e}");
-            None
+            installed_schemas(state)
         }
     }
 }
 
 /// How a graph change reached the worker.
-enum WorkerApply {
+pub(super) enum WorkerApply {
     /// Applied in place with `configure`.
     Configured,
     /// Restarted, or picked up at its next start.
@@ -439,7 +465,7 @@ enum WorkerApply {
 
 /// Apply the stored graph to the monitor's worker: `configure` when its hello
 /// says it can take one, otherwise a restart as before.
-async fn apply_to_worker(state: &AppState, monitor_id: u32) -> WorkerApply {
+pub(super) async fn apply_to_worker(state: &AppState, monitor_id: u32) -> WorkerApply {
     use crate::service::zmnext::control::{configure_command, configure_errors};
     use crate::streaming::source::command::CommandError;
 
@@ -521,7 +547,7 @@ async fn apply_or_log(state: &AppState, monitor_id: u32) {
 /// Best-effort: restart the monitor's worker so a graph change is applied now.
 /// Never fails the request — the change is already persisted and applies on the
 /// next (re)start regardless.
-async fn reload_worker(state: &AppState, monitor_id: u32) {
+pub(super) async fn reload_worker(state: &AppState, monitor_id: u32) {
     if let Some(mgr) = &state.daemon_manager {
         match mgr.restart_monitor(monitor_id).await {
             Ok(resp) if !resp.success => tracing::warn!(

@@ -18,6 +18,7 @@ mod m20260627_000001_create_monitor_pipeline;
 mod m20260914_000001_create_zmnext_secret;
 mod m20261018_000001_create_media_jobs;
 mod m20261205_000001_create_zmnext_monitor;
+mod m20261227_000001_create_zmnext_detection;
 mod mysql_compat;
 pub mod schema_check;
 pub mod stamp;
@@ -40,6 +41,9 @@ impl MigratorTrait for Migrator {
         all.push(Box::new(m20260914_000001_create_zmnext_secret::Migration));
         all.push(Box::new(m20261018_000001_create_media_jobs::Migration));
         all.push(Box::new(m20261205_000001_create_zmnext_monitor::Migration));
+        all.push(Box::new(
+            m20261227_000001_create_zmnext_detection::Migration,
+        ));
         all
     }
 }
