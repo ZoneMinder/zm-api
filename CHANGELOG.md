@@ -8,6 +8,33 @@ recognisable path forward.
 
 ## [Unreleased]
 
+## [3.0.0-alpha.4]
+
+**This version works beside ZoneMinder 1.39.41 and newer.** alpha.3 needed
+1.39.62, and takeover still does. ZoneMinder 1.38 and older are not supported.
+
+Installing for the first time? Back up the database, then follow
+[Install](https://zoneminder.github.io/zm-api/getting-started/install.html).
+zm-api starts in passive mode, so it leaves a running ZoneMinder's daemons alone.
+
+### Upgrading from alpha.3
+- Install the new package over the old one. Your settings and signing keys are
+  kept. The service restarts, so in takeover mode the cameras stop recording for
+  a few seconds.
+- **If you use zm-next with a saved pipeline**, stages that did nothing before,
+  such as pose detection and snapshots, start working. Expect more load, and
+  snapshot files in the monitor's storage.
+- **If your MQTT broker only lets in known client names**, allow
+  `zm-next-<monitor id>` for each monitor.
+
+### Known issues
+- There are no packages for RHEL, Rocky or Alma, and none for arm64 on Fedora or
+  openSUSE (#317).
+- There is no apt, dnf or zypper repository yet, so you download each new version
+  from the release page yourself (#68).
+- The number plate log can't be read through the API. It is on the server only.
+- Live H.265 in Safari has not been checked.
+
 ### Added
 - **Packages for Ubuntu 22.04**, on amd64 and arm64.
 - **zm-api works with ZoneMinder 1.39.41 and newer**, where alpha.3 needed

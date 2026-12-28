@@ -7,7 +7,7 @@
       "name": "AGPL-3.0-or-later",
       "identifier": "AGPL-3.0-or-later"
     },
-    "version": "3.0.0-alpha.3"
+    "version": "3.0.0-alpha.4"
   },
   "paths": {
     "/api/v3/ai/datasets": {

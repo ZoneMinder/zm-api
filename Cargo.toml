@@ -4,7 +4,7 @@ name = "zm-api"
 # history. cargo-deb maps the `-alpha.1` suffix to a Debian `~alpha.1` so it
 # sorts before the eventual 3.0.0. See packaging/rpm/zm-api.spec and
 # packaging/arch/PKGBUILD for the rpm/Arch equivalents, and docs/deployment.md.
-version = "3.0.0-alpha.3"
+version = "3.0.0-alpha.4"
 edition = "2021"
 # tests/*.rs are modules of one integration binary (tests/integration.rs),
 # not one binary each: every extra test binary links the whole crate again.

@@ -7,8 +7,8 @@ _appname=zm-api
 # pkgver cannot contain '-'. Letters straight after the number sort before the
 # final 3.0.0. '~' does not do that here as it does in a .deb: pacman takes
 # 3.0.0~alpha2 for newer than 3.0.0. The git tag is the SemVer string in _pkgtag.
-pkgver=3.0.0alpha3
-_pkgtag=v3.0.0-alpha.3
+pkgver=3.0.0alpha4
+_pkgtag=v3.0.0-alpha.4
 pkgrel=1
 pkgdesc="ZoneMinder REST API and daemon supervisor"
 arch=('x86_64' 'aarch64')
