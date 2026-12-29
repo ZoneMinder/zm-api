@@ -27,19 +27,15 @@ impl Default for QualityVariant {
 }
 
 /// Master playlist for ABR (Adaptive Bitrate) streaming
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct MasterPlaylist {
     pub variants: Vec<QualityVariant>,
-    pub base_url: String,
 }
 
 impl MasterPlaylist {
     /// Create a new master playlist
-    pub fn new(base_url: &str) -> Self {
-        Self {
-            variants: Vec::new(),
-            base_url: base_url.to_string(),
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// Add a quality variant
@@ -71,7 +67,8 @@ impl MasterPlaylist {
             }
 
             writeln!(output, "#EXT-X-STREAM-INF:{}", stream_info).unwrap();
-            writeln!(output, "{}/{}.m3u8", self.base_url, variant.name).unwrap();
+            // Relative to the master playlist, so it works under any proxy path.
+            writeln!(output, "{}.m3u8", variant.name).unwrap();
         }
 
         output
@@ -284,7 +281,6 @@ impl MediaPlaylist {
 /// Playlist generator that manages master and media playlists
 pub struct PlaylistGenerator {
     pub monitor_id: u32,
-    pub base_url: String,
     pub target_duration: u32,
     pub playlist_size: usize,
     pub ll_hls_enabled: bool,
@@ -295,15 +291,9 @@ pub struct PlaylistGenerator {
 
 impl PlaylistGenerator {
     /// Create a new playlist generator
-    pub fn new(
-        monitor_id: u32,
-        base_url: &str,
-        target_duration: u32,
-        playlist_size: usize,
-    ) -> Self {
+    pub fn new(monitor_id: u32, target_duration: u32, playlist_size: usize) -> Self {
         Self {
             monitor_id,
-            base_url: base_url.to_string(),
             target_duration,
             playlist_size,
             ll_hls_enabled: false,
@@ -321,7 +311,7 @@ impl PlaylistGenerator {
 
     /// Generate a master playlist with default variant
     pub fn generate_master_playlist(&self) -> MasterPlaylist {
-        let mut master = MasterPlaylist::new(&self.base_url);
+        let mut master = MasterPlaylist::new();
 
         let codecs = self
             .codec
@@ -360,7 +350,7 @@ mod tests {
 
     #[test]
     fn test_master_playlist_generation() {
-        let mut master = MasterPlaylist::new("/hls/1");
+        let mut master = MasterPlaylist::new();
 
         master.add_variant(QualityVariant {
             name: "720p".to_string(),
@@ -384,8 +374,8 @@ mod tests {
         assert!(content.contains("#EXT-X-VERSION:6"));
         assert!(content.contains("BANDWIDTH=2500000"));
         assert!(content.contains("RESOLUTION=1280x720"));
-        assert!(content.contains("/hls/1/720p.m3u8"));
-        assert!(content.contains("/hls/1/1080p.m3u8"));
+        assert!(content.lines().any(|line| line == "720p.m3u8"));
+        assert!(content.lines().any(|line| line == "1080p.m3u8"));
     }
 
     #[test]
@@ -483,14 +473,15 @@ mod tests {
 
     #[test]
     fn test_playlist_generator() {
-        let generator = PlaylistGenerator::new(1, "/api/v3/live/1/hls", 4, 6);
+        let generator = PlaylistGenerator::new(1, 4, 6);
 
         let master = generator.generate_master_playlist();
         assert_eq!(master.variants.len(), 1);
         assert_eq!(master.variants[0].name, "live");
 
         let master_content = master.generate();
-        assert!(master_content.contains("/api/v3/live/1/hls/live.m3u8"));
+        // Relative, so it resolves under whatever path the master was fetched from.
+        assert!(master_content.lines().any(|line| line == "live.m3u8"));
 
         let media = generator.generate_media_playlist();
         assert_eq!(media.target_duration, 4);
@@ -556,7 +547,7 @@ mod tests {
 
     #[test]
     fn test_generator_dynamic_codec() {
-        let mut generator = PlaylistGenerator::new(1, "/api/v3/live/1/hls", 4, 6);
+        let mut generator = PlaylistGenerator::new(1, 4, 6);
 
         // Default codec
         let master = generator.generate_master_playlist();

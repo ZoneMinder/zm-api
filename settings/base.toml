@@ -18,7 +18,7 @@ allowed_origins = []
 
 # Path a reverse proxy publishes zm-api under when it strips it before passing
 # requests on, e.g. "/zm" for /zm/api/v3 -> /api/v3. Routes do not change; only
-# URLs zm-api writes into responses get it: HLS playlists, media links, the
+# URLs zm-api writes into responses get it: stream and media links, the
 # WHEP session Location, search results, Swagger UI's document and "try it out".
 # Empty means the site root.
 #

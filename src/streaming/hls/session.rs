@@ -46,7 +46,7 @@ impl HlsSession {
     /// `has_audio` declares whether the source delivers an audio stream;
     /// when true, init-segment generation waits (bounded) for the first AAC
     /// frame so the audio track is muxed in.
-    pub fn new(monitor_id: u32, config: &HlsConfig, base_url: &str, has_audio: bool) -> Self {
+    pub fn new(monitor_id: u32, config: &HlsConfig, has_audio: bool) -> Self {
         let target_duration = Duration::from_secs(config.segment_duration_seconds as u64);
         let mut segmenter = HlsSegmenter::new(monitor_id, target_duration);
         segmenter.limit_open_segment(MAX_OPEN_SEGMENT);
@@ -54,7 +54,6 @@ impl HlsSession {
 
         let mut playlist_generator = PlaylistGenerator::new(
             monitor_id,
-            base_url,
             config.segment_duration_seconds,
             config.playlist_size as usize,
         );
@@ -250,7 +249,6 @@ pub struct HlsSessionManager {
     sessions: Arc<RwLock<HashMap<u32, HlsSession>>>,
     storage: Arc<HlsStorage>,
     config: HlsConfig,
-    base_url: String,
     /// Handle to the background storage-cleanup loop, retained so it is aborted
     /// when the manager is dropped (otherwise the task would outlive the manager
     /// and keep its `Arc<HlsStorage>` clone alive — a leak on reload/in tests).
@@ -259,7 +257,7 @@ pub struct HlsSessionManager {
 
 impl HlsSessionManager {
     /// Create a new session manager
-    pub fn new(config: HlsConfig, base_url: &str) -> Self {
+    pub fn new(config: HlsConfig) -> Self {
         let storage_config = StorageConfig {
             base_path: config.storage.path.clone().into(),
             retention: Duration::from_secs(config.storage.retention_minutes as u64 * 60),
@@ -272,7 +270,6 @@ impl HlsSessionManager {
             sessions: Arc::new(RwLock::new(HashMap::new())),
             storage: Arc::new(HlsStorage::new(storage_config)),
             config,
-            base_url: base_url.to_string(),
             cleanup_handle: Mutex::new(None),
         }
     }
@@ -289,9 +286,7 @@ impl HlsSessionManager {
         self.storage.init_monitor(monitor_id).await?;
         self.storage.clean_monitor(monitor_id).await?;
 
-        // Create session with per-monitor base URL including /hls/ prefix
-        let session_base_url = format!("{}/{}/hls", self.base_url, monitor_id);
-        let session = HlsSession::new(monitor_id, &self.config, &session_base_url, has_audio);
+        let session = HlsSession::new(monitor_id, &self.config, has_audio);
         sessions.insert(monitor_id, session);
 
         info!("Started HLS session for monitor {}", monitor_id);
@@ -596,7 +591,7 @@ mod tests {
     #[test]
     fn test_session_creation() {
         let config = test_config();
-        let session = HlsSession::new(1, &config, "/api/v3/live/1/hls", false);
+        let session = HlsSession::new(1, &config, false);
 
         assert_eq!(session.monitor_id(), 1);
         assert_eq!(session.segment_count, 0);
@@ -605,7 +600,7 @@ mod tests {
     #[test]
     fn test_session_stats() {
         let config = test_config();
-        let session = HlsSession::new(1, &config, "/api/v3/live/1/hls", false);
+        let session = HlsSession::new(1, &config, false);
 
         let stats = session.stats();
         assert_eq!(stats.monitor_id, 1);
@@ -616,7 +611,7 @@ mod tests {
     #[test]
     fn test_playlist_generation() {
         let config = test_config();
-        let session = HlsSession::new(1, &config, "/api/v3/live/1/hls", false);
+        let session = HlsSession::new(1, &config, false);
 
         let playlist = session.generate_playlist();
         assert!(playlist.contains("#EXTM3U"));
@@ -627,7 +622,7 @@ mod tests {
     #[tokio::test]
     async fn test_session_manager_creation() {
         let config = test_config();
-        let manager = HlsSessionManager::new(config, "/api/v3/live");
+        let manager = HlsSessionManager::new(config);
 
         let sessions = manager.list_sessions().await;
         assert!(sessions.is_empty());
@@ -639,7 +634,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let mut config = test_config();
         config.storage.path = tmp.path().to_string_lossy().into_owned();
-        let manager = HlsSessionManager::new(config, "/api/v3/live");
+        let manager = HlsSessionManager::new(config);
 
         manager.start_session(1, false).await.unwrap();
         manager.start_session(2, false).await.unwrap();
@@ -665,7 +660,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let mut config = test_config();
         config.storage.path = tmp.path().to_string_lossy().into_owned();
-        let manager = HlsSessionManager::new(config, "/api/v3/live");
+        let manager = HlsSessionManager::new(config);
 
         manager.start_session(7, false).await.unwrap();
         let _ = manager.get_playlist(7).await.unwrap();
@@ -684,7 +679,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let mut config = test_config();
         config.storage.path = tmp.path().to_string_lossy().into_owned();
-        let manager = HlsSessionManager::new(config, "/api/v3/live");
+        let manager = HlsSessionManager::new(config);
         manager.start_session(7, false).await.unwrap();
 
         // The first process had run for a minute when the viewer came.
