@@ -652,10 +652,7 @@ pub fn live_services(
     // Initialize HLS session manager (Phase 3)
     let hls_session_manager = if config.streaming.hls.enabled {
         tracing::info!("HLS streaming enabled, initializing session manager");
-        let manager = Arc::new(HlsSessionManager::new(
-            config.streaming.hls.clone(),
-            &crate::configure::server::public_path("/api/v3/live"),
-        ));
+        let manager = Arc::new(HlsSessionManager::new(config.streaming.hls.clone()));
         // Start the background segment-cleanup loop (previously never
         // started — its handle was dropped on the floor). See §3.1.
         manager.start_cleanup_task();
