@@ -151,6 +151,23 @@ impl SearchService {
         }
     }
 
+    /// The same search over the connections of `db`, for reading only: what is
+    /// indexed goes through the service this came from.
+    pub fn reading_from(&self, db: Arc<DatabaseConnection>) -> Self {
+        let store: Arc<dyn VectorStore> = match self.backend {
+            Backend::Mariadb => Arc::new(MariaDbVectorStore::new(db, self.config.embed_dim)),
+            _ => self.store.clone(),
+        };
+        Self::with_components(
+            self.config.clone(),
+            self.backend,
+            store,
+            self.embed.clone(),
+            self.rerank.clone(),
+            self.chat.clone(),
+        )
+    }
+
     /// Resolve the backend (probing the DB when `auto`/`mariadb`), build the
     /// matching store + HTTP inference providers, and create the schema.
     /// Off-by-default: when disabled, no probe runs and the store is the no-op

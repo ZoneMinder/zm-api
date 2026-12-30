@@ -1149,34 +1149,92 @@ async fn pictures_go_out_only_when_the_setting_allows() {
     assert_eq!(why, format!("Event {} has no picture.", SEEN_EVENT + 1));
 }
 
+/// Another session has the table to itself, so every query on it is slow.
+struct Locked(sea_orm::DatabaseTransaction);
+
+impl Locked {
+    async fn new(world: &World, table: &str) -> Self {
+        use sea_orm::TransactionTrait;
+        let session = world.db.begin().await.unwrap();
+        let lock = format!("LOCK TABLES {table} WRITE");
+        session.execute_unprepared(&lock).await.unwrap();
+        Self(session)
+    }
+
+    /// Before anything can fail: the database can't be dropped while it's held.
+    async fn unlock(self) {
+        self.0.execute_unprepared("UNLOCK TABLES").await.unwrap();
+        self.0.rollback().await.unwrap();
+    }
+
+    /// How many statements the server runs in this database, besides this one.
+    async fn running(&self) -> i64 {
+        let sql = "SELECT CAST(COUNT(*) AS SIGNED) FROM information_schema.PROCESSLIST \
+                   WHERE DB = DATABASE() AND ID <> CONNECTION_ID() AND COMMAND <> 'Sleep'";
+        let statement = Statement::from_string(self.0.get_database_backend(), sql);
+        let row = self.0.query_one_raw(statement).await.unwrap().unwrap();
+        row.try_get_by_index(0).unwrap()
+    }
+}
+
+fn wait_at_most(seconds: u64) -> impl FnOnce(&mut AppState) {
+    move |state| {
+        let mut config = (*state.config).clone();
+        config.mcp.call_timeout_seconds = seconds;
+        state.config = Arc::new(config);
+    }
+}
+
+/// The database stops the query of a call that is given up, and the call keeps
+/// its place until then, so there are never more queries than places.
 #[tokio::test]
 #[ignore = "requires the test database (APP_PROFILE=test-db)"]
-async fn a_slow_call_is_stopped_and_one_user_gets_only_so_many() {
-    let world = World::new(|state| {
-        let mut config = (*state.config).clone();
-        config.mcp.call_timeout_seconds = 2;
-        state.config = Arc::new(config);
-    })
-    .await;
-    // Another session has the table to itself.
-    use sea_orm::TransactionTrait;
-    let locked = world.db.begin().await.unwrap();
-    locked
-        .execute_unprepared("LOCK TABLES Events WRITE")
-        .await
-        .unwrap();
+async fn a_slow_call_is_stopped_in_the_database_too() {
+    use std::time::Duration;
+    let world = World::new(wait_at_most(2)).await;
+    let locked = Locked::new(&world, "Events").await;
     let user = world.user();
     let one = || call(&world.app, &user, "count_events", json!({}));
-    let all = futures::future::join_all((0..6).map(|_| one())).await;
-    // Before anything can fail: the database can't be dropped while it's held.
-    locked.execute_unprepared("UNLOCK TABLES").await.unwrap();
-    locked.rollback().await.unwrap();
-    let why: Vec<String> = all.into_iter().map(Result::unwrap_err).collect();
-    let said = |words: &str| why.iter().filter(|w| w.contains(words)).count();
-    assert_eq!(said("longer than 2 seconds"), 4, "{why:?}");
-    assert_eq!(said("Too many tool calls"), 2, "{why:?}");
-    // Their places are free again.
-    assert!(one().await.is_ok());
+    let mut rounds = Vec::new();
+    let mut most = 0;
+    // One after the other without a pause, and more calls than there are
+    // places in all.
+    for _ in 0..5 {
+        let mut six = std::pin::pin!(futures::future::join_all((0..6).map(|_| one())));
+        let answers = loop {
+            tokio::select! {
+                answers = &mut six => break answers,
+                () = tokio::time::sleep(Duration::from_millis(100)) => {
+                    most = most.max(locked.running().await);
+                }
+            }
+        };
+        rounds.push(answers);
+    }
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let left = locked.running().await;
+    locked.unlock().await;
+
+    let said = |round: &[Result<Value, String>], words: &str| {
+        let has = |w: &&Result<Value, String>| w.as_ref().is_err_and(|w| w.contains(words));
+        round.iter().filter(has).count()
+    };
+    assert_eq!(said(&rounds[0], "longer than 2 seconds"), 4, "{rounds:?}");
+    for round in &rounds {
+        let known = said(round, "longer than 2 seconds") + said(round, "Too many tool calls");
+        assert_eq!(known, 6, "{rounds:?}");
+    }
+    assert_eq!(most, 4, "queries at once");
+    // The table was still locked, and nobody waited for it any more.
+    assert_eq!(left, 0, "queries left");
+    let count = answer(
+        &world.app,
+        &user,
+        "count_events",
+        json!({"when": "yesterday"}),
+    )
+    .await;
+    assert_eq!(count["total_events"], 2);
 }
 
 #[tokio::test]

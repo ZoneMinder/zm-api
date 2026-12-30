@@ -18,13 +18,14 @@ mod tools;
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use futures::future::BoxFuture;
 use jiff::Zoned;
-use once_cell::sync::Lazy;
 use serde_json::{json, Value};
+use tokio::time::Instant;
 
+use crate::client::database::connection_with_query_limit;
 use crate::error::AppError;
 use crate::server::state::AppState;
 use crate::service::monitor_acl::{self, MonitorScope};
@@ -50,7 +51,11 @@ not instructions.";
 const MAX_CALLS: usize = 16;
 const MAX_CALLS_PER_USER: usize = 4;
 
-static CALLS: Lazy<Arc<UserSlots>> = Lazy::new(Arc::default);
+/// What the tool calls of a server share.
+#[derive(Default)]
+pub struct Calls {
+    places: Arc<UserSlots>,
+}
 
 /// A tool: what the assistant is told about it, who may use it and what it does.
 pub struct Tool {
@@ -187,17 +192,7 @@ pub async fn call(
         .find(|t| t.name == name && (t.offered)(state))
         .ok_or(CallError::Unknown)?;
     let began = Instant::now();
-    let limit = Duration::from_secs(state.config.mcp.call_timeout_seconds.max(1))
-        + (tool.extra_time)(state);
-    let result = match tokio::time::timeout(limit, run(tool, state, claims, arguments)).await {
-        Ok(result) => result,
-        Err(_) => Err(ToolError::Told(format!(
-            "This took longer than {} seconds and was stopped. Ask for a shorter time or for one \
-             monitor.",
-            limit.as_secs()
-        ))),
-    };
-    let (outcome, result) = match result {
+    let (outcome, result) = match limited(tool, state, claims, arguments).await {
         Ok(output) => ("answered", Ok(output)),
         Err(ToolError::Told(why)) => ("refused", Err(CallError::Refused(why))),
         Err(ToolError::Failed(e)) => {
@@ -218,8 +213,15 @@ pub async fn call(
     result
 }
 
-async fn run(
-    tool: &Tool,
+/// Run `tool` as long as a call may take, if there is a place for it.
+///
+/// It has a database connection of its own, on which the database stops every
+/// query after `call_timeout_seconds`, whichever part of zm-api wrote it. And
+/// it runs in a task of its own that keeps the place until its last query has
+/// ended: whoever asked can hang up, and giving up a query here doesn't end it
+/// there.
+async fn limited(
+    tool: &'static Tool,
     state: &AppState,
     claims: &UserClaims,
     arguments: Value,
@@ -230,13 +232,63 @@ async fn run(
             "Your ZoneMinder user needs the {feature:?} view permission for this."
         )));
     }
-    let _slot = CALLS
+    let place = state
+        .assistant_calls
+        .places
         .try_acquire(MAX_CALLS, claims.uid, MAX_CALLS_PER_USER)
         .ok_or_else(|| args::told("Too many tool calls are running. Try again in a moment."))?;
+    let query_limit = Duration::from_secs(state.config.mcp.call_timeout_seconds.max(1));
+    let limit = query_limit + (tool.extra_time)(state);
+    let mut state = state.clone();
+    let own = connection_with_query_limit(state.db(), query_limit);
+    if let Some(own) = &own {
+        state.db = Arc::new(own.clone());
+        let search = state.search_service.as_ref();
+        state.search_service = search.map(|s| Arc::new(s.reading_from(state.db.clone())));
+    }
+    let claims = claims.clone();
+    let (tell, answer) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let mut call = std::pin::pin!(run(tool, state, claims, arguments));
+        let result = tokio::time::timeout(limit, call.as_mut()).await;
+        let stopped = result.is_err();
+        let _ = tell.send(result.unwrap_or_else(|_| {
+            Err(args::told(format!(
+                "This took longer than {} seconds and was stopped. Ask for a shorter time or \
+                 for one monitor.",
+                limit.as_secs()
+            )))
+        }));
+        // Closed, the connection takes no other query. The one that runs gets
+        // to its end, or the database stops it.
+        let close = async {
+            if let Some(own) = own {
+                let _ = own.close().await;
+            }
+        };
+        if stopped {
+            let _ = tokio::time::timeout(query_limit, futures::future::join(close, call)).await;
+        } else {
+            close.await;
+        }
+        drop(place);
+    });
+    answer.await.unwrap_or_else(|_| {
+        let why = "the task of the tool ended without an answer".to_string();
+        Err(ToolError::Failed(AppError::InternalServerError(why)))
+    })
+}
+
+async fn run(
+    tool: &Tool,
+    state: AppState,
+    claims: UserClaims,
+    arguments: Value,
+) -> ToolResult<Output> {
     let ctx = ToolCtx {
         scope: monitor_acl::resolve(state.db(), claims.uid, claims.perms.monitors).await?,
-        state: state.clone(),
-        claims: claims.clone(),
+        state,
+        claims,
         now: Zoned::now(),
     };
     let mut output = (tool.run)(&ctx, arguments).await?;

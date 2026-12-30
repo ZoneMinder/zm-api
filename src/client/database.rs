@@ -1,7 +1,12 @@
 use std::time::Duration;
 
-use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection};
+use sea_orm::{
+    ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DatabaseConnectionType,
+    SqlxMySqlConnector,
+};
 use sea_orm_migration::MigratorTrait;
+use sqlx::mysql::MySqlPoolOptions;
+use sqlx::{AssertSqlSafe, Executor};
 use tracing::info;
 
 use crate::configure::AppConfig;
@@ -36,6 +41,43 @@ impl DatabaseClientExt for DatabaseClient {
         let db = Database::connect(opt).await?;
         Ok(db)
     }
+}
+
+/// The SQL that has the database stop each query of a session after `limit`.
+/// Whoever asked can give up sooner, but the database doesn't notice that and
+/// works on.
+fn query_limit(limit: Duration) -> String {
+    // MariaDB counts seconds and skips a comment for MySQL 8, MySQL counts
+    // milliseconds and skips one for MariaDB. Preparing a statement is outside
+    // that limit. It can wait only for a lock on the table.
+    format!(
+        "SET /*M! max_statement_time = {:.3}, */ /*!80000 max_execution_time = {}, */ \
+         lock_wait_timeout = {}",
+        limit.as_secs_f64().max(0.001),
+        limit.as_millis().max(1),
+        limit.as_secs().max(1),
+    )
+}
+
+/// One more connection to the database of `db`, on which it stops each query
+/// after `limit`. `None` for a mock.
+pub fn connection_with_query_limit(
+    db: &DatabaseConnection,
+    limit: Duration,
+) -> Option<DatabaseConnection> {
+    if !matches!(db.inner, DatabaseConnectionType::SqlxMySqlPoolConnection(_)) {
+        return None;
+    }
+    let options = db.get_mysql_connection_pool().connect_options();
+    let pool = MySqlPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(limit)
+        .after_connect(move |connection, _| {
+            let set = AssertSqlSafe(query_limit(limit));
+            Box::pin(async move { connection.execute(set).await.map(|_| ()) })
+        })
+        .connect_lazy_with((*options).clone());
+    Some(SqlxMySqlConnector::from_sqlx_mysql_pool(pool))
 }
 
 async fn create_database(db: &DatabaseConnection, database_name: &str) -> AppResult {
