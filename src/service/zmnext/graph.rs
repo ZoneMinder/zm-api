@@ -358,6 +358,7 @@ const CFG_KEYS: &[(&str, &[&str])] = &[
             "fmin",
             "hop_length",
             "hop_sec",
+            "ignore",
             "input_type",
             "labels",
             "mel_log10",
