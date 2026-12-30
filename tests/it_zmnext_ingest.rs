@@ -10,14 +10,14 @@ use std::time::Duration;
 
 use common::fixtures::{insert_monitor, insert_storage, RowGuard};
 use common::test_db::{get_test_db, migrate_test_db};
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, Set,
 };
 use tokio::sync::mpsc;
 use zm_api::configure::zmnext::IngestConfig;
 use zm_api::entity::sea_orm_active_enums::{Recording, Scheme};
-use zm_api::entity::{events, monitors};
+use zm_api::entity::{events, frames, monitors};
 use zm_api::service::zmnext::EventIngestor;
 use zm_api::streaming::source::protocol::{
     EVENT_DETECTION, EVENT_RECORDING_OPENING, EVENT_RECORDING_SAVED,
@@ -160,6 +160,77 @@ async fn event_times_are_stored_as_zoneminder_stores_them() {
     assert_eq!(rows.len(), 1);
     assert_eq!(datetime_to_utc(rows[0].start_date_time.unwrap()), start);
     assert_eq!(datetime_to_utc(rows[0].end_date_time.unwrap()), end);
+}
+
+/// A clip has the seconds before its trigger in it. The event starts where the
+/// clip does, so that a time in one is the same time in the other.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn an_event_starts_where_its_clip_starts() {
+    let opening = r#"{"clip_token":"a","trigger":"detection","pre_roll_sec":7.6}"#;
+    let saved = r#"{"path":"/x/a.mp4","duration":40.0}"#;
+    // The detection is mostly first with its news, and opens the event.
+    for detected_first in [true, false] {
+        let rig = Rig::new("ingest_pre_roll", Recording::OnMotion, 0).await;
+        let trigger = at(60);
+        if detected_first {
+            rig.send(EVENT_DETECTION, trigger, PERSON).await;
+        }
+        rig.send(EVENT_RECORDING_OPENING, trigger, opening).await;
+        let second = trigger + SignedDuration::from_secs(2);
+        rig.send(EVENT_DETECTION, second, PERSON).await;
+        let (db, monitor) = (rig.db.clone(), rig.monitor);
+        let mut deltas = Vec::new();
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let Some(event) = rig.rows().await.pop() else {
+                continue;
+            };
+            deltas = frames::Entity::find()
+                .filter(frames::Column::EventId.eq(event.id))
+                .order_by_asc(frames::Column::FrameId)
+                .all(&db)
+                .await
+                .unwrap()
+                .iter()
+                .map(|f| f.delta.to_string())
+                .collect();
+            if deltas.len() == 1 + usize::from(detected_first) {
+                break;
+            }
+        }
+        let expected: &[&str] = if detected_first {
+            &["7.60", "9.60"]
+        } else {
+            &["9.60"]
+        };
+        assert_eq!(deltas, expected, "monitor {monitor}");
+        let end = trigger + SignedDuration::from_millis(32_400);
+        rig.send(EVENT_RECORDING_SAVED, end, saved).await;
+        let rows = rig.finish().await;
+        assert_eq!(rows.len(), 1);
+        let start = datetime_to_utc(rows[0].start_date_time.unwrap());
+        // DATETIME keeps whole seconds.
+        let early = trigger.duration_since(start).as_secs_f64();
+        assert!((7.0..=8.0).contains(&early), "{early} s before the trigger");
+    }
+}
+
+/// Nonsense from a worker doesn't move an event to another day.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn a_pre_roll_that_cannot_be_is_not_believed() {
+    for wrong in ["-5", "1e9", "null"] {
+        let rig = Rig::new("ingest_pre_roll_wrong", Recording::OnMotion, 0).await;
+        let opening =
+            format!(r#"{{"clip_token":"a","trigger":"detection","pre_roll_sec":{wrong}}}"#);
+        let trigger = at(60);
+        rig.send(EVENT_RECORDING_OPENING, trigger, &opening).await;
+        let rows = rig.finish().await;
+        assert_eq!(rows.len(), 1, "{wrong}");
+        let start = datetime_to_utc(rows[0].start_date_time.unwrap());
+        assert_eq!(start, trigger, "{wrong}");
+    }
 }
 
 /// Recording = None: ZoneMinder makes no events, whatever is detected.

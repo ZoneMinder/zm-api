@@ -304,9 +304,23 @@ pub struct RecordingOpeningDetail {
     pub clip_token: String,
     #[serde(default)]
     pub trigger: Option<String>,
+    /// Seconds of the clip from before this message. An older zm-next doesn't
+    /// say.
+    #[serde(default)]
+    pub pre_roll_sec: Option<f64>,
 }
 
 impl RecordingOpeningDetail {
+    /// How long before the message its clip starts. Zero when that is missing or
+    /// can't be right.
+    pub fn pre_roll(&self) -> jiff::SignedDuration {
+        self.pre_roll_sec
+            .filter(|seconds| (0.0..=3600.0).contains(seconds))
+            .map_or(jiff::SignedDuration::ZERO, |seconds| {
+                jiff::SignedDuration::from_millis((seconds * 1000.0).round() as i64)
+            })
+    }
+
     pub fn parse(json: &str) -> Result<Self, serde_json::Error> {
         serde_json::from_str(json)
     }

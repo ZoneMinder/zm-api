@@ -718,9 +718,12 @@ impl EventIngestor {
 
         // Adopt an event already opened by an earlier detection, else create
         // one now. Either way the id is what store_event will name the clip.
+        // The clip has the seconds before its trigger in it, so it starts earlier.
+        let clip_start = when - detail.pre_roll();
         let event_id = self
-            .ensure_open_event(monitor_id, when, Some(cause.clone()))
+            .ensure_open_event(monitor_id, clip_start, Some(cause.clone()))
             .await?;
+        self.start_earlier(monitor_id, clip_start).await?;
         let mut start = when;
         if let Some(open) = self.open.get_mut(&monitor_id) {
             open.recording = Some(detail.clip_token.clone());
@@ -772,6 +775,35 @@ impl EventIngestor {
         } else {
             debug!("zm-next ingest: assigned event {event_id} → {dir}/{video_name}");
         }
+        Ok(())
+    }
+
+    /// Have the monitor's open event start at `start`, if that is earlier: a time
+    /// in the event is then the same time in its clip. The frames it has already
+    /// stay where they were.
+    async fn start_earlier(&mut self, monitor_id: u32, start: Timestamp) -> AppResult<()> {
+        // Here only: its `max` gets in the way of the numbers'.
+        use sea_orm::sea_query::{Expr, ExprTrait};
+        let Some(open) = self.open.get_mut(&monitor_id).filter(|o| start < o.start) else {
+            return Ok(());
+        };
+        let moved = open.start.duration_since(start).as_millis() as f64 / 1000.0;
+        frames::Entity::update_many()
+            .col_expr(
+                frames::Column::Delta,
+                Expr::col(frames::Column::Delta).add(decimal_seconds(moved)),
+            )
+            .filter(frames::Column::EventId.eq(open.event_id))
+            .exec(&*self.db)
+            .await?;
+        events::ActiveModel {
+            id: Set(open.event_id),
+            start_date_time: Set(Some(utc_to_datetime(start))),
+            ..Default::default()
+        }
+        .update(&*self.db)
+        .await?;
+        open.start = start;
         Ok(())
     }
 

@@ -145,6 +145,9 @@ recognisable path forward.
   found. It no longer starts a `zmc` for such a monitor.
 - HLS goes on when a camera's video parameters change. WebRTC and RTSP viewers are
   disconnected when its codec changes, and can connect again.
+- **Events from zm-next start when their video does.** They started at the trigger,
+  while the video has the seconds before it too, so every time shown on the event
+  page was that much late. This needs a zm-next that sends `pre_roll_sec`.
 - **A monitor on zm-next with `RecordAudio` off records no sound.** Its recordings had
   the camera's sound. This needs a zm-next whose `store` has `record_audio`. With an
   older one the log says that the setting was left out.
