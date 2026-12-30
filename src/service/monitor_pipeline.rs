@@ -570,6 +570,10 @@ pub(super) async fn apply_to_worker(state: &AppState, monitor_id: u32) -> Worker
             tracing::warn!("monitor {monitor_id}: its zm-next doesn't have {what}; left out");
         }
     }
+    crate::service::zmnext::pipeline::let_rules_pick_sounds(
+        &mut pipeline,
+        &state.config.zmnext.pipeline,
+    );
     let salt = match crate::service::zmnext::secrets::secrets_salt(
         &state.config.zmnext.secrets.key_file,
         monitor_id,

@@ -2569,6 +2569,7 @@ impl DaemonManager {
             for what in crate::service::zmnext::fit::leave_out_unknown(&mut value, &schemas) {
                 warn!("monitor {monitor_id}: the installed zm-next doesn't have {what}; left out");
             }
+            pipeline::let_rules_pick_sounds(&mut value, &rt.config.pipeline);
         }
 
         for problem in &problems {

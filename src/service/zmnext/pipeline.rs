@@ -771,18 +771,40 @@ fn names_every_sound(node: &Value) -> bool {
             .is_some_and(|nodes| nodes.iter().any(names_every_sound))
 }
 
-/// What the recorder records on beside a stage that names every sound. Such a
-/// stage always hears something, a passing car or a breeze, so the sounds don't
-/// count by themselves. An `analytics_rules` rule says which ones do. Unless
-/// the configuration says otherwise.
-fn sound_triggers(cfg: &PipelineConfig) -> Vec<String> {
-    let mut types = cfg.trigger_types.clone();
-    if types == PipelineConfig::default().trigger_types {
-        for kind in types.iter_mut().filter(|kind| *kind == "audio_event") {
-            *kind = "analytics".into();
-        }
+/// Whether `node`, or a stage below it, has an `analytics_rules` rule for sounds.
+fn has_sound_rule(node: &Value) -> bool {
+    any_node(node, &|node| {
+        let rules = cfg_value(node, "rules").and_then(Value::as_array);
+        node["kind"] == "analytics_rules"
+            && rules.is_some_and(|rules| rules.iter().any(|rule| rule["type"] == "sound"))
+    })
+}
+
+/// Record on the sounds a rule names, not on every sound. A model that names
+/// AudioSet's sounds always hears something, a passing car or a breeze, so beside
+/// a `sound` rule the sounds don't count by themselves, unless the configuration
+/// says otherwise. Without such a rule they are what a recording starts on, so
+/// this comes once the rules a worker doesn't know are left out.
+pub fn let_rules_pick_sounds(doc: &mut Value, cfg: &PipelineConfig) {
+    let node = &mut doc["plugins"][0];
+    if cfg.trigger_types != PipelineConfig::default().trigger_types
+        || !names_every_sound(node)
+        || !has_sound_rule(node)
+    {
+        return;
     }
-    types
+    fn swap(node: &mut Value) {
+        if node["kind"] == "store" {
+            let types = node.pointer_mut("/cfg/trigger_types");
+            let types = types.and_then(Value::as_array_mut).into_iter().flatten();
+            for kind in types.filter(|kind| *kind == "audio_event") {
+                *kind = json!("analytics");
+            }
+        }
+        let children = node.get_mut("children").and_then(Value::as_array_mut);
+        children.into_iter().flatten().for_each(swap);
+    }
+    swap(node);
 }
 
 /// The id of the `motion_gate` zm-api puts above its own detector, and how it
@@ -833,11 +855,7 @@ fn build_store_node(
         store_cfg["pre_roll_sec"] = json!(cfg.pre_roll_sec);
         store_cfg["post_roll_sec"] = json!(cfg.post_roll_sec);
         store_cfg["max_buffer_sec"] = json!(cfg.max_buffer_sec);
-        let mut types = if nodes.iter().any(names_every_sound) {
-            sound_triggers(cfg)
-        } else {
-            cfg.trigger_types.clone()
-        };
+        let mut types = cfg.trigger_types.clone();
         if only_the_gate_moves(nodes) {
             types.retain(|kind| kind != "motion");
         }
@@ -1750,23 +1768,31 @@ pub(crate) mod tests {
         for (name, bytes) in [("ced", fake::ced()), ("own", fake::yolox(640))] {
             std::fs::write(dir.path().join(name), bytes).unwrap();
         }
-        let triggers = |cfg: &PipelineConfig, model: &str, mode| {
+        let triggers = |cfg: &PipelineConfig, model: &str, rule: &str, mode| {
             let sound = json!({"kind": "audio_detect",
                 "cfg": {"model_path": dir.path().join(model)}});
-            let graph = json!({"plugins": [{"kind": "tracker", "children": [sound]}]});
+            let rules = json!({"kind": "analytics_rules", "cfg": {"rules": [{"type": rule}]}});
+            let graph = json!({"plugins": [{"kind": "tracker", "children": [sound, rules]}]});
             let doc = compose_pipeline(1, "", "", "", &graph, &[], cfg, mode, Path::new("/e"));
-            doc.unwrap()["plugins"][0]["children"][1]["cfg"]["trigger_types"].clone()
+            let mut doc = doc.unwrap();
+            let_rules_pick_sounds(&mut doc, cfg);
+            find(&doc, "store").unwrap()["cfg"]["trigger_types"].clone()
         };
         let mut cfg = test_cfg();
-        let rules = json!(["detection", "motion", "analytics", "tracked_detection"]);
-        assert_eq!(triggers(&cfg, "ced", StoreMode::Event), rules);
-        assert_eq!(triggers(&cfg, "ced", StoreMode::Continuous), Value::Null);
-        // One that was made for a few sounds.
         let usual = json!(cfg.trigger_types);
-        assert_eq!(triggers(&cfg, "own", StoreMode::Event), usual);
+        let rules = json!(["detection", "motion", "analytics", "tracked_detection"]);
+        assert_eq!(triggers(&cfg, "ced", "sound", StoreMode::Event), rules);
+        assert_eq!(
+            triggers(&cfg, "ced", "sound", StoreMode::Continuous),
+            Value::Null
+        );
+        // No rule says which sounds count, so all of them do, as before.
+        assert_eq!(triggers(&cfg, "ced", "loitering", StoreMode::Event), usual);
+        // A model that was made for a few sounds.
+        assert_eq!(triggers(&cfg, "own", "sound", StoreMode::Event), usual);
         cfg.trigger_types = vec!["audio_event".into()];
         assert_eq!(
-            triggers(&cfg, "ced", StoreMode::Event),
+            triggers(&cfg, "ced", "sound", StoreMode::Event),
             json!(["audio_event"])
         );
     }
