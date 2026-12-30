@@ -11,6 +11,8 @@ use std::path::Path;
 
 use serde_json::{json, Map, Value};
 
+use crate::migration::upstream::zm_1_39_17::COCO;
+
 /// A sound model that names AudioSet's sounds. They include silence.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Sound {
@@ -32,12 +34,21 @@ pub struct ModelInfo {
     pub input_size: Option<u32>,
     /// Class names, by class id.
     pub class_names: Option<Vec<String>>,
+    /// Whether it is a detector zm-next's download script fetches, by its name and
+    /// what is in it. Those find COCO's 80 classes, and their files don't say so.
+    pub coco: bool,
     /// Whether it finds outlines the way YOLO-seg does, which is what zm-next's
     /// `detect_seg` reads: one output of boxes and one of mask prototypes.
     pub outlines: bool,
 }
 
 impl ModelInfo {
+    /// The names of its classes, by class id, where they are certain.
+    pub fn known_classes(&self) -> Option<Vec<String>> {
+        let coco = || self.coco.then(|| COCO.map(str::to_string).to_vec());
+        self.class_names.clone().or_else(coco)
+    }
+
     /// What a stage gets with this model unless a person chose something else.
     /// Confidence means something different in each family: at zm-next's default
     /// of 0.25, D-FINE and RF-DETR report people who aren't there. The numbers
@@ -107,16 +118,17 @@ pub fn read(path: &Path) -> ModelInfo {
             let _ = scan_model(&mut BufReader::new(file), len, &mut info);
         }
     }
-    if info.license.is_none() {
-        let is = info.format.or(match info.sound {
-            Some(Sound::Ced) => Some("ced"),
-            _ => None,
-        });
-        let stem = path.file_stem().and_then(|stem| stem.to_str());
-        info.license = NAMED
-            .iter()
-            .find(|(name, kind, _)| Some(*name) == stem && Some(*kind) == is)
-            .map(|(_, _, license)| license.to_string());
+    let is = info.format.or(match info.sound {
+        Some(Sound::Ced) => Some("ced"),
+        _ => None,
+    });
+    let stem = path.file_stem().and_then(|stem| stem.to_str());
+    let named = NAMED
+        .iter()
+        .find(|(name, kind, _)| Some(*name) == stem && Some(*kind) == is);
+    if let Some((_, kind, license)) = named {
+        info.license.get_or_insert_with(|| license.to_string());
+        info.coco = info.class_names.is_none() && matches!(*kind, "d_fine" | "yolox");
     }
     info
 }

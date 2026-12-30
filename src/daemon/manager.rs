@@ -2503,7 +2503,13 @@ impl DaemonManager {
             pipeline::set_detection(&mut value, &detection.for_worker());
             if let Some(outliner) = &detection.outliner {
                 let file = serde_json::json!(outliner.file.to_string_lossy());
-                pipeline::outline_objects(&mut value, outliner, file);
+                if !pipeline::outline_objects(&mut value, outliner, file) {
+                    warn!(
+                        "monitor {monitor_id}: its motion synopsis has no objects in it: its \
+                         pipeline has no place for {}",
+                        outliner.name
+                    );
+                }
             }
         }
 

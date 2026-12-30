@@ -60,6 +60,9 @@ pub fn applies(kind: &str, key: &str) -> bool {
     }
 }
 
+/// How sure a YOLO must be, unless someone says otherwise.
+const CONFIDENCE: f32 = 0.35;
+
 /// The first two layers, without the model. `fps_limit` is the monitor's
 /// `AnalysisFPSLimit`, and `suited` the settings its model brings.
 pub fn defaults(cfg: &PipelineConfig, fps_limit: Option<f64>, suited: Settings) -> Settings {
@@ -67,7 +70,7 @@ pub fn defaults(cfg: &PipelineConfig, fps_limit: Option<f64>, suited: Settings) 
     out.insert("hw".into(), json!(cfg.detect_hw));
     let side = cfg.detect_input_size.unwrap_or(640);
     out.insert("input_size".into(), json!(side));
-    let confidence = shortest(cfg.detect_conf_threshold.unwrap_or(0.35));
+    let confidence = shortest(cfg.detect_conf_threshold.unwrap_or(CONFIDENCE));
     out.insert("conf_threshold".into(), json!(confidence));
     out.extend(suited);
     out.insert("roi_motion".into(), json!(true));
@@ -142,17 +145,27 @@ pub struct Outliner {
     pub name: String,
     pub file: PathBuf,
     pub info: onnx_info::ModelInfo,
-    /// Whether a class id means the same as in the detector's model.
+    /// Whether a class id is known to mean the same as in the detector's model.
     pub same_classes: bool,
+    pub conf_threshold: Value,
 }
 
-/// The first of the usable models that finds outlines.
-fn outliner(models: &Models, detector: &Path) -> Option<Outliner> {
+/// The first of the usable models that finds outlines. `settings`: what was set
+/// for the monitor, with the model at `detector` in mind.
+fn outliner(models: &Models, detector: &Path, settings: &Settings) -> Option<Outliner> {
     models.usable().into_iter().find_map(|(name, file)| {
         let info = onnx_info::read(&file);
         info.outlines.then(|| Outliner {
             name,
-            same_classes: info.class_names == onnx_info::read(detector).class_names,
+            same_classes: info
+                .known_classes()
+                .is_some_and(|classes| onnx_info::read(detector).known_classes() == Some(classes)),
+            // How sure a model is means something else in each family, so what suits
+            // the detector stays with it. A person's choice counts.
+            conf_threshold: settings
+                .get("conf_threshold")
+                .cloned()
+                .unwrap_or_else(|| json!(shortest(CONFIDENCE))),
             file,
             info,
         })
@@ -206,18 +219,37 @@ impl Detection {
         );
         let has_outlines =
             worker.is_none_or(|w| schema.is_none() || installed::schema(w, "detect_seg").is_some());
-        if synopsis && !masked && has_outlines {
-            detection.outliner = outliner(&models, &detection.model);
-            if detection.outliner.is_some() && pipeline::zones_restrict(&zones) {
-                // `detect_seg` knows no zones, and would raise the alarms they
-                // are there to stop.
-                tracing::warn!(
-                    "monitor {}: its zones leave out part of the picture, so its motion synopsis \
-                     has no object outlines",
+        if synopsis {
+            let found = outliner(&models, &detection.model, &detection.settings);
+            let found = if masked {
+                Err("it has privacy zones")
+            } else if !has_outlines {
+                Err("the installed zm-next has no detect_seg")
+            } else if !cfg.software_detect && pipeline::zones_restrict(&zones) {
+                // `detect_seg` knows no zones, and would raise the alarms they are
+                // there to stop. Nor does the detector a server without a GPU has.
+                Err("its zones leave out part of the picture")
+            } else {
+                found.ok_or("no model that finds outlines, such as YOLO-seg, is registered")
+            };
+            match &found {
+                Err(why) => tracing::warn!(
+                    "monitor {}: its motion synopsis has no objects in it: {why}",
                     monitor.id
-                );
-                detection.outliner = None;
+                ),
+                Ok(outliner) => {
+                    if detection.settings.contains_key("class_filter") && !outliner.same_classes {
+                        tracing::warn!(
+                            "monitor {}: its class filter is not used, because {} may number its \
+                             classes in another way than the detector. It reports everything it \
+                             finds",
+                            monitor.id,
+                            outliner.name
+                        );
+                    }
+                }
             }
+            detection.outliner = found.ok();
         }
         Ok(detection)
     }
@@ -570,13 +602,74 @@ mod tests {
         write("pose.onnx", picture_model(Some(640), coco));
         let names = ["pose", "seg"].map(|n| (n.to_string(), format!("{n}.onnx")));
         let models = Models::new(&cfg, names.to_vec());
-        assert!(outliner(&models, &cfg.model_path).is_none());
+        let none = Settings::new();
+        assert!(outliner(&models, &cfg.model_path, &none).is_none());
 
         write("seg.onnx", with_outputs(Some(320), coco, &[3, 4]));
-        let found = outliner(&models, &cfg.model_path).unwrap();
+        let found = outliner(&models, &cfg.model_path, &none).unwrap();
         assert_eq!((found.name.as_str(), found.same_classes), ("seg", true));
         assert_eq!(found.info.input_size, Some(320));
         write("default.onnx", picture_model(None, Some("{0: 'deer'}")));
-        assert!(!outliner(&models, &cfg.model_path).unwrap().same_classes);
+        let found = outliner(&models, &cfg.model_path, &none).unwrap();
+        assert!(!found.same_classes);
+    }
+
+    /// A class filter goes by number, so it only moves to a model that is known
+    /// to number its classes the same way.
+    #[test]
+    fn a_class_filter_moves_between_models_that_are_known_to_agree() {
+        use super::onnx_info::fake::{d_fine, picture_model, with_outputs, yolox};
+        use crate::migration::upstream::zm_1_39_17::COCO;
+        let names: Vec<String> = (0..)
+            .zip(COCO)
+            .map(|(i, n)| format!("{i}: '{n}'"))
+            .collect();
+        let coco = format!("{{{}}}", names.join(", "));
+        let dir = tempfile::tempdir().unwrap();
+        let same = |file: &str, detector: Vec<u8>, seg_names: Option<&str>| {
+            let detector_file = dir.path().join(file);
+            std::fs::write(&detector_file, detector).unwrap();
+            let seg = with_outputs(Some(320), seg_names, &[3, 4]);
+            std::fs::write(dir.path().join("seg.onnx"), seg).unwrap();
+            let cfg = PipelineConfig {
+                model_path: detector_file.clone(),
+                ..Default::default()
+            };
+            let models = Models::new(&cfg, vec![("seg".into(), "seg.onnx".into())]);
+            let found = outliner(&models, &detector_file, &Settings::new());
+            found.unwrap().same_classes
+        };
+        let coco = Some(coco.as_str());
+        assert!(same("d_fine_s.onnx", d_fine(), coco));
+        assert!(same("yolox_s.onnx", yolox(640), coco));
+        // Someone's own D-FINE may find anything.
+        assert!(!same("mine.onnx", d_fine(), coco));
+        assert!(!same("d_fine_s.onnx", d_fine(), Some("{0: 'deer'}")));
+        // Two files that say nothing agree on nothing.
+        assert!(!same("d_fine_s.onnx", d_fine(), None));
+        assert!(!same("other.onnx", picture_model(Some(640), None), None));
+    }
+
+    /// D-FINE's 0.5 is not YOLO-seg's 0.5, but a person's is what they asked for.
+    #[test]
+    fn only_a_confidence_someone_chose_goes_to_the_outlines_model() {
+        use super::onnx_info::fake::{d_fine, with_outputs};
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = PipelineConfig {
+            model_path: dir.path().join("d_fine_s.onnx"),
+            // For the model it stands next to.
+            detect_conf_threshold: Some(0.7),
+            ..Default::default()
+        };
+        std::fs::write(&cfg.model_path, d_fine()).unwrap();
+        let seg = with_outputs(Some(320), None, &[3, 4]);
+        std::fs::write(dir.path().join("seg.onnx"), seg).unwrap();
+        let models = Models::new(&cfg, vec![("seg".into(), "seg.onnx".into())]);
+        let confidence = |settings: Value| {
+            let found = outliner(&models, &cfg.model_path, settings.as_object().unwrap());
+            found.unwrap().conf_threshold
+        };
+        assert_eq!(confidence(json!({})), 0.35);
+        assert_eq!(confidence(json!({"conf_threshold": 0.6})), 0.6);
     }
 }

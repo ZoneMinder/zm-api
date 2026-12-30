@@ -436,7 +436,7 @@ fn synopsis_nodes(monitor_id: u32) -> [Value; 2] {
             "cfg": { "output_format": "gray" },
             "queue_depth": 4,
             "children": [{
-                "id": "plates",
+                "id": PLATES,
                 "kind": "motion_pixel_diff",
                 "cfg": { "monitor_id": monitor_id, "plate_export": true, "plate_refresh_secs": 120 },
                 "queue_depth": 4,
@@ -449,20 +449,33 @@ fn synopsis_nodes(monitor_id: u32) -> [Value; 2] {
 /// place of its detector: synopsis cuts objects out by their outlines, and
 /// `review_export` takes only what a `tracker` has given a number. One model does
 /// both, as in zm-next's `pipelines/synopsis_smoke.template.json`, since a second
-/// detector would double the work. A pipeline of any other shape is left alone.
+/// detector would double the work. It always runs on the processor, so it gets the
+/// gate of [`software_detector`] above it, which keeps it idle on a still picture.
+/// A pipeline of any other shape is left alone, and then this gives `false`.
 ///
 /// `model` is the model as `doc` takes it, a path or a `{"$model": name}`.
-pub fn outline_objects(doc: &mut Value, outliner: &super::detection::Outliner, model: Value) {
-    fn stages(nodes: &mut Vec<Value>, outliner: &super::detection::Outliner, model: Value) {
-        let Some(at) = nodes.iter().position(|n| n["kind"] == "decode_detect") else {
-            return;
+pub fn outline_objects(
+    doc: &mut Value,
+    outliner: &super::detection::Outliner,
+    model: Value,
+) -> bool {
+    fn stages(nodes: &mut Vec<Value>, outliner: &super::detection::Outliner, model: Value) -> bool {
+        let detects = |n: &Value| n["kind"] == "decode_detect" || is_detectors_decoder(n);
+        let Some(at) = nodes.iter().position(detects) else {
+            return false;
         };
         let Some(review) = nodes.iter().position(|n| {
             n["kind"] == "decode_ffmpeg" && n["children"][0]["kind"] == "review_export"
         }) else {
-            return;
+            return false;
         };
-        let detector = nodes[at].clone();
+        let own_stages = |n: &Value| n["kind"] == "detect_onnx";
+        let detector = first_node(&nodes[at], &own_stages).unwrap_or(&nodes[at]);
+        let gated = match first_node(&nodes[at], &is_detector_gate) {
+            Some(gate) => cfg_value(gate, "gate"),
+            None => cfg_value(detector, "roi_motion"),
+        };
+        let gated = gated.cloned().unwrap_or(json!(true));
         let mut cfg = json!({
             "model_path": model,
             // The mask rides in the detection event the tracker passes on.
@@ -470,7 +483,8 @@ pub fn outline_objects(doc: &mut Value, outliner: &super::detection::Outliner, m
             "emit_soft_mask": true,
             "soft_mask_max_edge": 64,
             // It runs on nothing else yet.
-            "ep": if cfg_value(&detector, "hw") == Some(&json!("coreml")) { "coreml" } else { "cpu" },
+            "ep": if cfg_value(detector, "hw") == Some(&json!("coreml")) { "coreml" } else { "cpu" },
+            "conf_threshold": outliner.conf_threshold,
         });
         if let Some(side) = outliner.info.input_size {
             cfg["input_size"] = json!(side);
@@ -478,30 +492,34 @@ pub fn outline_objects(doc: &mut Value, outliner: &super::detection::Outliner, m
         if let Some(names) = &outliner.info.class_names {
             cfg["class_names"] = json!(names);
         }
-        if let Some(least) = cfg_value(&detector, "conf_threshold") {
-            cfg["conf_threshold"] = least.clone();
-        }
-        if let Some(classes) =
-            cfg_value(&detector, "class_filter").filter(|_| outliner.same_classes)
+        if let Some(classes) = cfg_value(detector, "class_filter").filter(|_| outliner.same_classes)
         {
             cfg["class_filter"] = classes.clone();
         }
         let stage = json!({
-            "id": detector["id"],
-            "kind": "detect_seg",
-            "cfg": cfg,
+            "id": DETECTOR_GATE,
+            "kind": "motion_gate",
+            "cfg": { "gate": gated },
             "queue_depth": 2,
             "children": [{
-                "id": "track",
-                "kind": "tracker",
-                "cfg": { "iou_threshold": 0.3, "max_age": 30, "min_hits": 3 },
-                "queue_depth": 2,
+                "id": detector["id"],
+                "kind": "detect_seg",
+                "cfg": cfg,
+                "queue_depth": 1,
+                "children": [{
+                    "id": "track",
+                    "kind": "tracker",
+                    "cfg": { "iou_threshold": 0.3, "max_age": 30, "min_hits": 3 },
+                    "queue_depth": 2,
+                }],
             }],
         });
-        if let Some(children) = nodes[review]["children"].as_array_mut() {
-            children.insert(0, stage);
-            nodes.remove(at);
-        }
+        let Some(children) = nodes[review]["children"].as_array_mut() else {
+            return false;
+        };
+        children.insert(0, stage);
+        nodes.remove(at);
+        true
     }
 
     let capture = doc["plugins"][0]["kind"] == "capture_rtsp_multi";
@@ -510,9 +528,9 @@ pub fn outline_objects(doc: &mut Value, outliner: &super::detection::Outliner, m
     } else {
         doc.get_mut("plugins")
     };
-    if let Some(nodes) = nodes.and_then(Value::as_array_mut) {
-        stages(nodes, outliner, model);
-    }
+    nodes
+        .and_then(Value::as_array_mut)
+        .is_some_and(|nodes| stages(nodes, outliner, model))
 }
 
 /// Whether a monitor's zones keep any part of the picture from raising an
@@ -670,6 +688,14 @@ pub fn fill_monitor_frame(doc: &mut Value, monitor: &MonitorFrame) {
             let (width, height) = detector_picture(main, model_side(node));
             set_cfg(node, "scale", json!(format!("{width}x{height}")));
         }
+        // The synopsis stages do nothing without a size, and need to have the same.
+        if !own_size && main.is_none() && kind == "decode_ffmpeg" {
+            let own =
+                |n: &Value| n["kind"] == "review_export" || makes_plates(n) || is_detector_gate(n);
+            if any_node(node, &own) && cfg_value(node, "scale").is_none() {
+                set_cfg(node, "scale", json!("1920x1080"));
+            }
+        }
         // An encoder has to know the size beforehand, so its pictures are made that
         // size, whatever the camera sends.
         if !monitor.stored
@@ -785,7 +811,8 @@ pub fn monitor_processing_graph(
     }
     set_detection(&mut graph, &settings);
     if let Some(outliner) = &detection.outliner {
-        outline_objects(&mut graph, outliner, json!({ "$model": outliner.name }));
+        // Off when the monitor analyses nothing: then there is no detector either.
+        let _ = outline_objects(&mut graph, outliner, json!({ "$model": outliner.name }));
     }
     graph
 }
@@ -870,26 +897,43 @@ fn sound_triggers(cfg: &PipelineConfig) -> Vec<String> {
 /// knows that one again in a stored graph.
 const DETECTOR_GATE: &str = "detector_gate";
 
+/// The id of the stage that makes the synopsis's background plates.
+const PLATES: &str = "plates";
+
 fn is_detector_gate(node: &Value) -> bool {
     node["kind"] == "motion_gate" && node["id"] == DETECTOR_GATE
 }
 
-/// Whether `node`, or a stage below it, passes `test`.
-fn any_node(node: &Value, test: &dyn Fn(&Value) -> bool) -> bool {
-    let children = node["children"].as_array();
-    test(node) || children.is_some_and(|nodes| nodes.iter().any(|n| any_node(n, test)))
+/// The stage that makes the background plates of [`synopsis_nodes`].
+fn makes_plates(node: &Value) -> bool {
+    node["kind"] == "motion_pixel_diff" && node["id"] == PLATES
 }
 
-/// Whether nothing but the detector's own gate reports motion. It reports every
-/// movement it lets through, which is no reason to record.
-fn only_the_gate_moves(nodes: &[Value]) -> bool {
+/// The first of `node` and the stages below it that passes `test`.
+fn first_node<'a>(node: &'a Value, test: &dyn Fn(&Value) -> bool) -> Option<&'a Value> {
+    if test(node) {
+        return Some(node);
+    }
+    let children = node["children"].as_array().into_iter().flatten();
+    children.into_iter().find_map(|n| first_node(n, test))
+}
+
+/// Whether `node`, or a stage below it, passes `test`.
+fn any_node(node: &Value, test: &dyn Fn(&Value) -> bool) -> bool {
+    first_node(node, test).is_some()
+}
+
+/// Whether nothing reports motion but zm-api's own stages, for reasons of their
+/// own: the detector's gate for every picture it lets through, and the one that
+/// makes the synopsis's background plates. That is no reason to record.
+fn only_own_stages_move(nodes: &[Value]) -> bool {
+    let own = |node: &Value| is_detector_gate(node) || makes_plates(node);
     let reports = |node: &Value| {
         let kinds = ["motion_gate", "motion_pixel_diff", "motion_hybrid"];
-        kinds.iter().any(|kind| node["kind"] == *kind) && !is_detector_gate(node)
+        kinds.iter().any(|kind| node["kind"] == *kind) && !own(node)
             || cfg_value(node, "motion_events") == Some(&json!(true))
     };
-    nodes.iter().any(|n| any_node(n, &is_detector_gate))
-        && !nodes.iter().any(|n| any_node(n, &reports))
+    nodes.iter().any(|n| any_node(n, &own)) && !nodes.iter().any(|n| any_node(n, &reports))
 }
 
 /// Build the merged `store` recorder node for the monitor's recording mode.
@@ -919,7 +963,7 @@ fn build_store_node(
         } else {
             cfg.trigger_types.clone()
         };
-        if only_the_gate_moves(nodes) {
+        if only_own_stages_move(nodes) {
             types.retain(|kind| kind != "motion");
         }
         store_cfg["trigger_types"] = json!(types);
@@ -1368,6 +1412,21 @@ fn execution_provider(hw: &str, gpu_works: impl FnOnce() -> bool) -> &'static st
     }
 }
 
+/// Where zm-next's `detect_onnx` runs on this server, as its settings say it.
+pub fn detector_hardware(cfg: &PipelineConfig) -> Value {
+    let hw = match cfg.detect_hw.as_str() {
+        // The server doesn't have the GPU it names.
+        hw if cfg.software_detect && hw != "openvino" => "cpu",
+        hw => hw,
+    };
+    let gpu_works = || crate::configure::zmnext::nvidia_gpu_works(0);
+    let mut out = json!({ "ep": execution_provider(hw, gpu_works) });
+    if cfg.software_detect && hw == "openvino" {
+        out["openvino_device"] = json!("CPU");
+    }
+    out
+}
+
 /// The detector as stages of its own, where `decode_detect` can't be used:
 /// `decode_ffmpeg → (privacy_mask →) motion_gate → detect_onnx`. The gate keeps
 /// the detector idle on a still picture. While something moves, the detector
@@ -1377,19 +1436,8 @@ fn execution_provider(hw: &str, gpu_works: impl FnOnce() -> bool) -> &'static st
 /// limit it, so that is only for who asks for it with `detect_hw`.
 /// [`fill_monitor_frame`] sets the size of the pictures.
 fn software_detector(cfg: &PipelineConfig, privacy: Option<PrivacyMask>) -> Value {
-    let hw = match cfg.detect_hw.as_str() {
-        // The server doesn't have the GPU it names.
-        hw if cfg.software_detect && hw != "openvino" => "cpu",
-        hw => hw,
-    };
-    let gpu_works = || crate::configure::zmnext::nvidia_gpu_works(0);
-    let mut detect_cfg = json!({
-        "model_path": cfg.model_path.to_string_lossy(),
-        "ep": execution_provider(hw, gpu_works),
-    });
-    if cfg.software_detect && hw == "openvino" {
-        detect_cfg["openvino_device"] = json!("CPU");
-    }
+    let mut detect_cfg = detector_hardware(cfg);
+    detect_cfg["model_path"] = json!(cfg.model_path.to_string_lossy());
     let gate = json!({
         "id": DETECTOR_GATE,
         "kind": "motion_gate",
@@ -2480,63 +2528,129 @@ mod tests {
                 ..Default::default()
             },
             same_classes,
+            conf_threshold: json!(0.35),
         }
     }
 
-    /// Synopsis had no outlines and, with no tracker, no objects at all.
+    /// Synopsis had no outlines and, with no tracker, no objects at all. On a
+    /// server without a GPU the detector is another one, in stages of its own.
     #[test]
     fn the_outlines_stage_takes_the_detectors_place() {
-        let mut doc = generated(&[], StoreMode::Event, Analysis::Synopsis);
-        let settings = json!({"class_filter": [0, 2], "conf_threshold": 0.6});
-        set_detection(&mut doc, settings.as_object().unwrap());
-        let before = doc.clone();
-        outline_objects(&mut doc, &outliner(None, true), json!("/models/seg.onnx"));
-        fill_monitor_frame(&mut doc, &frame(1920, 1080, false));
+        for cfg in [test_cfg(), on_processor()] {
+            let mut doc = made(&cfg, &[], Analysis::Synopsis);
+            // 0.5 is what suits D-FINE.
+            let settings =
+                json!({"class_filter": [0, 2], "conf_threshold": 0.5, "roi_motion": false});
+            set_detection(&mut doc, settings.as_object().unwrap());
+            let before = doc.clone();
+            let seg = json!("/models/seg.onnx");
+            assert!(outline_objects(&mut doc, &outliner(None, true), seg));
+            fill_monitor_frame(&mut doc, &frame(1920, 1080, false));
 
-        let children = doc["plugins"][0]["children"].as_array().unwrap();
-        assert!(children.iter().all(|c| c["kind"] != "decode_detect"));
-        let decode = children
-            .iter()
-            .find(|c| c["cfg"]["output_format"] == "rgb24")
-            .unwrap();
-        let kinds: Vec<&Value> = decode["children"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|c| &c["kind"])
-            .collect();
-        assert_eq!(kinds, ["detect_seg", "review_export"]);
-        let seg = &decode["children"][0];
-        assert_eq!(seg["children"][0]["kind"], "tracker");
-        assert_eq!(
-            seg["cfg"],
-            json!({
-                "model_path": "/models/seg.onnx", "input_size": 320, "ep": "cpu",
-                "event_type": "detection", "emit_soft_mask": true, "soft_mask_max_edge": 64,
-                "conf_threshold": 0.6, "class_filter": [0, 2],
-                "frame_width": 1920, "frame_height": 1080,
-            })
-        );
+            let capture = &doc["plugins"][0];
+            assert!(find(capture, "decode_detect").is_none(), "{doc}");
+            assert!(find(capture, "detect_onnx").is_none(), "{doc}");
+            let children = capture["children"].as_array().unwrap();
+            let decoders: Vec<&Value> = children
+                .iter()
+                .filter(|c| c["kind"] == "decode_ffmpeg")
+                .map(|c| &c["cfg"])
+                .collect();
+            let formats = json!([{"output_format": "rgb24"}, {"output_format": "gray"}]);
+            assert_eq!(json!(decoders), formats, "one for objects, one for plates");
+            let decode = children
+                .iter()
+                .find(|c| c["cfg"]["output_format"] == "rgb24")
+                .unwrap();
+            let gate = &decode["children"][0];
+            assert!(is_detector_gate(gate), "{doc}");
+            assert_eq!(gate["cfg"]["gate"], false, "as was set for the detector");
+            assert_eq!(decode["children"][1]["kind"], "review_export");
+            let seg = &gate["children"][0];
+            assert_eq!(seg["kind"], "detect_seg");
+            assert_eq!(seg["children"][0]["kind"], "tracker");
+            assert_eq!(
+                seg["cfg"],
+                json!({
+                    "model_path": "/models/seg.onnx", "input_size": 320, "ep": "cpu",
+                    "event_type": "detection", "emit_soft_mask": true, "soft_mask_max_edge": 64,
+                    "conf_threshold": 0.35, "class_filter": [0, 2],
+                    "frame_width": 1920, "frame_height": 1080,
+                })
+            );
 
-        // Class 2 is something else in this one.
-        let mut other = before;
-        let names = Some(vec!["deer".to_string()]);
-        outline_objects(
-            &mut other,
-            &outliner(names, false),
-            json!("/models/seg.onnx"),
-        );
-        let cfg = other
-            .pointer("/plugins/0/children/1/children/0/cfg")
-            .unwrap();
-        assert_eq!(cfg["class_names"], json!(["deer"]));
-        assert_eq!(cfg.get("class_filter"), None);
+            // Class 2 is something else in this one.
+            let mut other = before;
+            let names = Some(vec!["deer".to_string()]);
+            let seg = json!("/models/seg.onnx");
+            assert!(outline_objects(&mut other, &outliner(names, false), seg));
+            let cfg = &find(&other["plugins"][0], "detect_seg").unwrap()["cfg"];
+            assert_eq!(cfg["class_names"], json!(["deer"]));
+            assert_eq!(cfg.get("class_filter"), None);
 
-        // Without the synopsis stages there is nothing to cut out.
-        let mut plain = generated(&[], StoreMode::Event, Analysis::Detect);
-        let as_it_was = plain.clone();
-        outline_objects(&mut plain, &outliner(None, true), json!("/models/seg.onnx"));
-        assert_eq!(plain, as_it_was);
+            // Without the synopsis stages there is nothing to cut out, and the
+            // caller learns that nothing was done.
+            let mut plain = made(&test_cfg(), &[], Analysis::Detect);
+            let as_it_was = plain.clone();
+            let seg = json!("/models/seg.onnx");
+            assert!(!outline_objects(&mut plain, &outliner(None, true), seg));
+            assert_eq!(plain, as_it_was);
+        }
+    }
+
+    /// The background plates are made from a stage that also reports movement.
+    /// That is no more reason to record with the synopsis on than with it off.
+    #[test]
+    fn a_synopsis_monitor_records_what_the_others_do() {
+        for cfg in [test_cfg(), on_processor()] {
+            let types = |analysis| {
+                let doc = made(&cfg, &[], analysis);
+                find(&doc["plugins"][0], "store").unwrap()["cfg"]["trigger_types"].clone()
+            };
+            let synopsis = types(Analysis::Synopsis);
+            assert!(!synopsis.as_array().unwrap().contains(&json!("motion")));
+            assert!(synopsis.as_array().unwrap().contains(&json!("detection")));
+        }
+        // Someone's own stage for movement still counts, and so does a plates
+        // stage that isn't zm-api's.
+        let theirs = json!({"plugins": [synopsis_nodes(3)[1].clone(),
+            {"kind": "decode_ffmpeg", "children": [{"kind": "motion_pixel_diff"}]}]});
+        let doc = compose_pipeline(
+            3,
+            "rtsp://c",
+            "",
+            "",
+            &theirs,
+            &[],
+            &test_cfg(),
+            StoreMode::Event,
+            Path::new("/e"),
+        )
+        .unwrap();
+        let types = &find(&doc["plugins"][0], "store").unwrap()["cfg"]["trigger_types"];
+        assert!(types.as_array().unwrap().contains(&json!("motion")));
+    }
+
+    /// zm-next's synopsis stages, and `detect_seg` with them, do nothing until
+    /// they know the size of their pictures.
+    #[test]
+    fn a_synopsis_monitor_of_unknown_size_still_finds_objects() {
+        for cfg in [test_cfg(), on_processor()] {
+            let mut doc = made(&cfg, &[], Analysis::Synopsis);
+            let seg = json!("/models/seg.onnx");
+            assert!(outline_objects(&mut doc, &outliner(None, true), seg));
+            fill_monitor_frame(&mut doc, &frame(0, 0, false));
+            for kind in ["detect_seg", "review_export", "motion_pixel_diff"] {
+                let cfg = &find(&doc["plugins"][0], kind).unwrap()["cfg"];
+                assert_eq!(cfg["frame_width"], 1920, "{kind}");
+                assert_eq!(cfg["frame_height"], 1080, "{kind}");
+            }
+            for node in doc["plugins"][0]["children"].as_array().unwrap() {
+                if node["kind"] == "decode_ffmpeg" {
+                    assert_eq!(node["cfg"]["scale"], "1920x1080");
+                }
+            }
+        }
     }
 
     #[test]
@@ -2547,7 +2661,7 @@ mod tests {
             &outliner(None, true),
             json!({ "$model": "yolo-seg" }),
         );
-        let seg = g.pointer("/plugins/0/children/0").unwrap();
+        let seg = g.pointer("/plugins/0/children/0/children/0").unwrap();
         assert_eq!(seg["kind"], "detect_seg", "{g}");
         assert_eq!(seg["cfg"]["model_path"], json!({ "$model": "yolo-seg" }));
         let checked = crate::service::zmnext::graph::validate_graph(&g);
