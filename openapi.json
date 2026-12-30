@@ -46203,12 +46203,26 @@
           "configured",
           "allow_data_collection",
           "has_key",
+          "cameras_on",
+          "cameras_on_hidden",
           "problems",
           "providers"
         ],
         "properties": {
           "allow_data_collection": {
             "type": "boolean"
+          },
+          "cameras_on": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Cameras on zm-next that have either switched on and take it from here.\nThey send their pictures to another provider as soon as it is saved.",
+            "minimum": 0
+          },
+          "cameras_on_hidden": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The same for cameras the caller may not see, which aren't in `cameras_on`.",
+            "minimum": 0
           },
           "configured": {
             "type": "boolean"

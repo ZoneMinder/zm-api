@@ -2086,7 +2086,8 @@ async fn a_stored_pipeline_is_left_as_it_is() {
         .await;
     assert_eq!(on["in_use"], false, "{on}");
     let other = json!({"provider": "local", "model": "other"});
-    rig.send(Method::PUT, PROVIDER, other).await;
+    let set = rig.send(Method::PUT, PROVIDER, other).await;
+    assert_eq!(set["cameras_on"], 0, "it doesn't use the setting");
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert!(given(rig.dir.path(), 2).is_none(), "restarted for nothing");
     rig.manager.restart_monitor(rig.monitor).await.unwrap();
@@ -2261,5 +2262,72 @@ async fn a_removed_provider_is_gone_from_a_worker_that_refuses_the_change() {
     let after = rig.pipeline(1).await;
     assert!(stage(&after, "describe_vlm").is_none(), "{after}");
     socket.task.abort();
+    rig.finish().await;
+}
+
+/// How many cameras would send their pictures to another provider at once. Ones
+/// the caller may not see are a number of their own.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn the_setting_says_how_many_cameras_use_it() {
+    use zm_api::util::authz::UserPermissions;
+    let _one = VISION.lock().await;
+    let rig = Rig::new("worker_vision_count", |_| {}).await;
+    let mut others = Vec::new();
+    for label in [
+        "vision_unseen",
+        "vision_zmc",
+        "vision_deleted",
+        "vision_off",
+    ] {
+        let id = insert_monitor(&rig.db, label).await.unwrap().id;
+        others.push((id, RowGuard::monitor(id)));
+    }
+    let [unseen, zmc, deleted, off] = [0, 1, 2, 3].map(|n: usize| others[n].0);
+    for id in [rig.monitor, unseen, zmc, deleted, off] {
+        let switches =
+            json!({"describe_events": id == unseen, "review_events": id != off && id != unseen});
+        rig.send(Method::PUT, &format!("/monitors/{id}/vision"), switches)
+            .await;
+        if id != zmc {
+            let now = zm_api::util::time::utc_now();
+            zm_api::repo::zmnext_monitor::set_enabled(&rig.db, id, true, now)
+                .await
+                .unwrap();
+        }
+    }
+    let gone = monitors::ActiveModel {
+        id: Set(deleted),
+        deleted: Set(1),
+        ..Default::default()
+    };
+    gone.update(&rig.db).await.unwrap();
+
+    let user = 990_732;
+    common::fixtures::insert_user_with_id(&rig.db, user, "VisionCounter")
+        .await
+        .unwrap();
+    let _user = RowGuard::user(user);
+    let none = zm_api::entity::sea_orm_active_enums::Permission::None;
+    common::fixtures::grant_monitor_permission(&rig.db, unseen, user, none)
+        .await
+        .unwrap();
+    let some = common::harness::token_for(user, UserPermissions::superuser());
+    let set = json!({"provider": "local", "model": "eye"});
+    // Before there is a provider too: that is when somebody asks.
+    for method in [Method::DELETE, Method::GET, Method::PUT, Method::GET] {
+        for (token, seen, hidden) in [(superuser_token(), 2, 0), (some.clone(), 1, 1)] {
+            let (code, body) = ask_as(&rig, &token, method.clone(), PROVIDER, set.clone()).await;
+            assert_eq!(code, StatusCode::OK, "{body}");
+            let counts = (&body["cameras_on"], &body["cameras_on_hidden"]);
+            assert_eq!(counts, (&json!(seen), &json!(hidden)), "{method}: {body}");
+        }
+    }
+    rig.send(Method::DELETE, PROVIDER, json!({})).await;
+    for (id, _) in &others {
+        let _ = zmnext_monitor::Entity::delete_by_id(*id)
+            .exec(&rig.db)
+            .await;
+    }
     rig.finish().await;
 }

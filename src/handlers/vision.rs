@@ -44,8 +44,9 @@ fn read(body: serde_json::Value) -> AppResult<VisionSettingsRequest> {
 )]
 pub async fn get_vision_settings(
     State(state): State<AppState>,
+    scope: MonitorScope,
 ) -> AppResult<Json<VisionSettingsResponse>> {
-    Ok(Json(service::get(&state).await?))
+    Ok(Json(service::get(&state, &scope).await?))
 }
 
 #[utoipa::path(
@@ -67,11 +68,12 @@ pub async fn get_vision_settings(
 )]
 pub async fn put_vision_settings(
     State(state): State<AppState>,
+    scope: MonitorScope,
     Json(body): Json<serde_json::Value>,
 ) -> AppResult<Json<VisionSettingsResponse>> {
     let request = read(body)?;
     info!("Replacing the vision provider.");
-    Ok(Json(service::replace(&state, request).await?))
+    Ok(Json(service::replace(&state, request, &scope).await?))
 }
 
 #[utoipa::path(
@@ -90,9 +92,10 @@ pub async fn put_vision_settings(
 )]
 pub async fn delete_vision_settings(
     State(state): State<AppState>,
+    scope: MonitorScope,
 ) -> AppResult<Json<VisionSettingsResponse>> {
     info!("Removing the vision provider.");
-    Ok(Json(service::delete(&state).await?))
+    Ok(Json(service::delete(&state, &scope).await?))
 }
 
 #[utoipa::path(

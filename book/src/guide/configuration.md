@@ -279,6 +279,10 @@ whether the pictures go outside: always to a company, and otherwise by the addre
 This machine and private addresses stay inside. A name that can't be looked up
 counts as outside.
 
+A change takes effect at once on every camera that uses the setting, so look at
+`cameras_on` before you choose a company. It says how many there are.
+`cameras_on_hidden` counts the ones you may not see.
+
 `POST /api/v3/zmnext/vision/test` sends a picture that zm-api draws, never one from
 a camera, and returns what the model says about it or what went wrong. It doesn't
 use a proxy.

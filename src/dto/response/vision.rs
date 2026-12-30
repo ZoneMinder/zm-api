@@ -18,6 +18,11 @@ pub struct VisionSettingsResponse {
     /// otherwise by the address. A name that can't be looked up counts as leaving.
     /// Null when nothing is set.
     pub pictures_leave_network: Option<bool>,
+    /// Cameras on zm-next that have either switched on and take it from here.
+    /// They send their pictures to another provider as soon as it is saved.
+    pub cameras_on: u32,
+    /// The same for cameras the caller may not see, which aren't in `cameras_on`.
+    pub cameras_on_hidden: u32,
     /// Why it doesn't work as it is, in words for the operator.
     pub problems: Vec<String>,
     pub providers: Vec<VisionProvider>,

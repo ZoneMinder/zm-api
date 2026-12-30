@@ -18,6 +18,7 @@ use crate::server::state::AppState;
 use crate::service::zmnext::control::PathError;
 use crate::service::zmnext::vision::{self, Choice, Setting, Wanted};
 use crate::service::zmnext::{installed, secrets, vision_test};
+use crate::util::authz::Level;
 
 fn key_file(state: &AppState) -> &std::path::Path {
     &state.config.zmnext.secrets.key_file
@@ -62,8 +63,27 @@ fn providers() -> Vec<VisionProvider> {
         .collect()
 }
 
+/// How many monitors take the setting from here: those `scope` may see, and the
+/// others.
+async fn cameras_on(state: &AppState, scope: &MonitorScope) -> AppResult<(u32, u32)> {
+    let switched = repo::monitors_using_it(state.db()).await?;
+    let (mut seen, mut hidden) = (0, 0);
+    for (monitor_id, _) in crate::repo::monitors::servers_of(state.db(), &switched).await? {
+        if in_use(state, monitor_id).await? {
+            let count = if scope.allows(monitor_id, Level::View) {
+                &mut seen
+            } else {
+                &mut hidden
+            };
+            *count += 1;
+        }
+    }
+    Ok((seen, hidden))
+}
+
 /// Who looks at the pictures.
-pub async fn get(state: &AppState) -> AppResult<VisionSettingsResponse> {
+pub async fn get(state: &AppState, scope: &MonitorScope) -> AppResult<VisionSettingsResponse> {
+    let (cameras_on, cameras_on_hidden) = cameras_on(state, scope).await?;
     let setting = Setting::load(state.db(), key_file(state)).await?;
     let Some(setting) = setting else {
         return Ok(VisionSettingsResponse {
@@ -74,6 +94,8 @@ pub async fn get(state: &AppState) -> AppResult<VisionSettingsResponse> {
             allow_data_collection: false,
             has_key: false,
             pictures_leave_network: None,
+            cameras_on,
+            cameras_on_hidden,
             problems: Vec::new(),
             providers: providers(),
         });
@@ -93,6 +115,8 @@ pub async fn get(state: &AppState) -> AppResult<VisionSettingsResponse> {
         server_url: choice.server_url,
         allow_data_collection: choice.allow_data_collection,
         has_key,
+        cameras_on,
+        cameras_on_hidden,
         problems,
         providers: providers(),
     })
@@ -151,6 +175,7 @@ fn read(
 pub async fn replace(
     state: &AppState,
     request: VisionSettingsRequest,
+    scope: &MonitorScope,
 ) -> AppResult<VisionSettingsResponse> {
     let stored = repo::provider(state.db()).await?;
     let old = stored
@@ -174,14 +199,14 @@ pub async fn replace(
     };
     repo::save_provider(state.db(), row).await?;
     tell_workers(state).await?;
-    get(state).await
+    get(state, scope).await
 }
 
 /// Remove who looks at the pictures, and the key.
-pub async fn delete(state: &AppState) -> AppResult<VisionSettingsResponse> {
+pub async fn delete(state: &AppState, scope: &MonitorScope) -> AppResult<VisionSettingsResponse> {
     repo::delete_provider(state.db()).await?;
     tell_workers(state).await?;
-    get(state).await
+    get(state, scope).await
 }
 
 /// Give the workers of this server the new setting, in the background. Another

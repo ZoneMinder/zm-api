@@ -353,7 +353,7 @@ mod tests {
             for (field, from) in rule.key {
                 assert!(kind.column(field).is_some(), "{rule:?}");
                 // A created object's key comes from the response.
-                if rule.op != Op::Create && rule.key != CALLER {
+                if rule.op != Op::Create && ![CALLER, ONLY_ROW].contains(&rule.key) {
                     assert!(rule.path.contains(&format!("{{{from}}}")), "{rule:?}");
                 }
             }
