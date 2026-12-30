@@ -343,7 +343,7 @@ pub fn generate_pipeline(
     }
     let synopsis = analysis == Analysis::Synopsis;
 
-    let mut detect_cfg = Value::Object(super::detection::defaults(cfg, None));
+    let mut detect_cfg = Value::Object(super::detection::defaults(cfg, None, Default::default()));
     detect_cfg["model_path"] = json!(cfg.model_path.to_string_lossy());
     let zone_specs = detect_zones(zones);
     if !zone_specs.is_empty() {
@@ -666,11 +666,39 @@ pub fn compose_pipeline(
     // The recorder is composed from the monitor's settings, never stored.
     // `StoreMode::None` records nothing — omit the store node.
     if mode.records() {
-        nodes.push(build_store_node(monitor_id, cfg, mode, events_root));
+        let mut store = build_store_node(monitor_id, cfg, mode, events_root);
+        if mode.records_events() && nodes.iter().any(names_every_sound) {
+            store["cfg"]["trigger_types"] = json!(sound_triggers(cfg));
+        }
+        nodes.push(store);
     }
 
     let capture = build_capture_node(source_url, username, password, &cfg.rtsp_transport, nodes);
     Some(pipeline_doc(monitor_id, capture))
+}
+
+/// Whether `node`, or a stage below it, listens for all of AudioSet's sounds.
+fn names_every_sound(node: &Value) -> bool {
+    let file = node["cfg"]["model_path"].as_str().map(Path::new);
+    let model = file.filter(|_| node["kind"] == "audio_detect");
+    model.is_some_and(|file| super::onnx_info::read(file).sound.is_some())
+        || node["children"]
+            .as_array()
+            .is_some_and(|nodes| nodes.iter().any(names_every_sound))
+}
+
+/// What the recorder records on beside a stage that names every sound. Such a
+/// stage always hears something, a passing car or a breeze, so the sounds don't
+/// count by themselves. An `analytics_rules` rule says which ones do. Unless
+/// the configuration says otherwise.
+fn sound_triggers(cfg: &PipelineConfig) -> Vec<String> {
+    let mut types = cfg.trigger_types.clone();
+    if types == PipelineConfig::default().trigger_types {
+        for kind in types.iter_mut().filter(|kind| *kind == "audio_event") {
+            *kind = "analytics".into();
+        }
+    }
+    types
 }
 
 /// Build the merged `store` recorder node for the monitor's recording mode.
@@ -1143,8 +1171,6 @@ fn build_privacy_transcode_pipeline(
         "cfg": {
             "model_path": cfg.model_path.to_string_lossy(),
             "ep": cfg.detect_hw,
-            "conf_threshold": cfg.detect_conf_threshold,
-            "input_size": cfg.detect_input_size,
         },
         "queue_depth": 2,
     });
@@ -1281,6 +1307,35 @@ mod tests {
         assert_eq!(
             detect["cfg"]["infer_endpoint"],
             "/run/zm/zm_infer_gpu0.sock"
+        );
+    }
+
+    /// A sound model that names everything would have the recorder run all day.
+    #[test]
+    fn a_model_of_every_sound_records_on_the_rules_and_not_on_each_sound() {
+        use super::super::onnx_info::fake;
+        let dir = tempfile::tempdir().unwrap();
+        for (name, bytes) in [("ced", fake::ced()), ("own", fake::yolox(640))] {
+            std::fs::write(dir.path().join(name), bytes).unwrap();
+        }
+        let triggers = |cfg: &PipelineConfig, model: &str, mode| {
+            let sound = json!({"kind": "audio_detect",
+                "cfg": {"model_path": dir.path().join(model)}});
+            let graph = json!({"plugins": [{"kind": "tracker", "children": [sound]}]});
+            let doc = compose_pipeline(1, "", "", "", &graph, &[], cfg, mode, Path::new("/e"));
+            doc.unwrap()["plugins"][0]["children"][1]["cfg"]["trigger_types"].clone()
+        };
+        let mut cfg = test_cfg();
+        let rules = json!(["detection", "motion", "analytics", "tracked_detection"]);
+        assert_eq!(triggers(&cfg, "ced", StoreMode::Event), rules);
+        assert_eq!(triggers(&cfg, "ced", StoreMode::Continuous), Value::Null);
+        // One that was made for a few sounds.
+        let usual = json!(cfg.trigger_types);
+        assert_eq!(triggers(&cfg, "own", StoreMode::Event), usual);
+        cfg.trigger_types = vec!["audio_event".into()];
+        assert_eq!(
+            triggers(&cfg, "ced", StoreMode::Event),
+            json!(["audio_event"])
         );
     }
 

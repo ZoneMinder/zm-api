@@ -196,17 +196,20 @@ pub struct PipelineConfig {
     /// Directory the generated `monitor_{id}.json` pipeline files are written
     /// to (and passed to the worker via `--pipeline`).
     pub dir: PathBuf,
-    /// Detection model the generated `decode_detect` stage points at.
+    /// The detector's model where a monitor names none. Empty (the default): one
+    /// of those installed, picked at startup
+    /// ([`crate::service::zmnext::models::choose_default`]).
     pub model_path: PathBuf,
     /// Directory holding every model a stored graph may use. Unset: the one
     /// `model_path` is in.
     pub models_dir: Option<PathBuf>,
     /// Hardware selector for the detect stage ("auto"/"cpu"/"cuda"/"metal").
     pub detect_hw: String,
-    /// Square detector input size in pixels.
-    pub detect_input_size: u32,
-    /// Default detector confidence threshold (0.0–1.0).
-    pub detect_conf_threshold: f32,
+    /// Square detector input size in pixels, for a model that takes any. Unset: 640.
+    pub detect_input_size: Option<u32>,
+    /// Detector confidence threshold (0.0–1.0) for the model above. Unset: what
+    /// suits that model.
+    pub detect_conf_threshold: Option<f32>,
     /// RTSP transport for the capture stage ("tcp"/"udp").
     pub rtsp_transport: String,
     /// Optional MQTT broker URL; when set, an `output_mqtt` stage is appended.
@@ -248,15 +251,28 @@ impl Default for WorkerConfig {
     }
 }
 
+/// Where models are looked for when the configuration doesn't say.
+pub const MODELS_DIR: &str = "/var/lib/zm-api/models";
+
 impl PipelineConfig {
     /// The directory a registered model's file has to be in.
     pub fn models_dir(&self) -> PathBuf {
-        self.models_dir.clone().unwrap_or_else(|| {
-            self.model_path
-                .parent()
-                .map(PathBuf::from)
-                .unwrap_or_default()
-        })
+        let beside = || self.model_path.parent().map(PathBuf::from);
+        self.models_dir
+            .clone()
+            .or_else(beside)
+            .unwrap_or_else(|| MODELS_DIR.into())
+    }
+
+    /// Whether a GPU does the detecting. `gpu_works` is only asked when the
+    /// hardware is left to zm-next. An Intel or AMD GPU it may find then counts as
+    /// none, because the model has to be fast enough without one.
+    pub fn detects_on_gpu(&self, gpu_works: impl FnOnce() -> bool) -> bool {
+        match self.detect_hw.as_str() {
+            "cpu" | "openvino" => false,
+            "auto" => cfg!(target_os = "macos") || gpu_works(),
+            _ => true,
+        }
     }
 }
 
@@ -264,11 +280,11 @@ impl Default for PipelineConfig {
     fn default() -> Self {
         Self {
             dir: PathBuf::from("/var/lib/zm-api/pipelines"),
-            model_path: PathBuf::from("/var/lib/zm-api/models/yolo26n.onnx"),
+            model_path: PathBuf::new(),
             models_dir: None,
             detect_hw: "auto".to_string(),
-            detect_input_size: 640,
-            detect_conf_threshold: 0.35,
+            detect_input_size: None,
+            detect_conf_threshold: None,
             rtsp_transport: "tcp".to_string(),
             mqtt_url: None,
             segment_max_secs: 300,
@@ -320,11 +336,25 @@ mod tests {
         assert_eq!(cfg.worker.binary, "zm-core");
         assert_eq!(cfg.ingest.channel_capacity, 256);
         assert_eq!(cfg.ingest.default_storage_id, None);
-        assert_eq!(cfg.pipeline.detect_input_size, 640);
+        assert_eq!(cfg.pipeline.models_dir(), PathBuf::from(MODELS_DIR));
         assert!(cfg.pipeline.mqtt_url.is_none());
         assert!(!cfg.share_inference.enabled);
         assert_eq!(cfg.share_inference.socket_name, "zm_infer_gpu{gpu}.sock");
         assert_eq!(cfg.setting, EnabledSetting::Auto);
+    }
+
+    #[test]
+    fn a_gpu_does_the_detecting_where_it_may() {
+        let on_gpu = |hw: &str, works| {
+            let cfg = PipelineConfig {
+                detect_hw: hw.into(),
+                ..Default::default()
+            };
+            cfg.detects_on_gpu(|| works)
+        };
+        assert!(on_gpu("auto", true) && on_gpu("cuda", false) && on_gpu("vaapi", false));
+        assert!(!on_gpu("cpu", true) && !on_gpu("openvino", true));
+        assert_eq!(on_gpu("auto", false), cfg!(target_os = "macos"));
     }
 
     #[test]

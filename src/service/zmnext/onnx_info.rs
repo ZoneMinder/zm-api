@@ -44,12 +44,12 @@ impl ModelInfo {
             out.insert("window_sec".into(), json!(2));
             out.insert("hop_sec".into(), json!(1));
         }
-        let Some(format) = self.format else {
-            return out;
-        };
         if let Some(side) = self.input_size {
             out.insert("input_size".into(), json!(side));
         }
+        let Some(format) = self.format else {
+            return out;
+        };
         let confidence = match format {
             "d_fine" => Some(0.5),
             "rf_detr" => Some(0.4),
@@ -598,7 +598,7 @@ mod tests {
     }
 
     #[test]
-    fn a_model_of_another_kind_brings_nothing() {
+    fn a_model_of_another_kind_brings_no_more_than_its_size() {
         let picture = ("images", FLOAT, &[1, 3, 640, 640][..]);
         let mel = ("mel", FLOAT, &[0, 1, 128, 0][..]);
         for (input, outputs) in [
@@ -616,7 +616,9 @@ mod tests {
         ] {
             let got = info(&fake::model(&[input], &outputs, &[]));
             assert_eq!(got.format, None, "{outputs:?}");
-            assert_eq!(got.settings(), Map::new(), "{outputs:?}");
+            let mut settings = got.settings();
+            settings.remove("input_size");
+            assert_eq!(settings, Map::new(), "{outputs:?}");
         }
         let efficient = fake::model(&[mel], &[("scores", FLOAT, &[0, 527])], &[]);
         assert_eq!(info(&efficient).sound, Some(Sound::Other));

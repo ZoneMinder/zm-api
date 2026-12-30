@@ -6,6 +6,7 @@ use serde_json::Value;
 use utoipa::ToSchema;
 
 use crate::service::zmnext::detection::Settings;
+use crate::service::zmnext::models::NoModel;
 
 /// Settings of a monitor's object detector, by zm-next's names for them. Each
 /// one is optional. Their limits and texts are in the `decode_detect` schema
@@ -14,10 +15,13 @@ use crate::service::zmnext::detection::Settings;
 pub struct DetectionSettings {
     /// A model by name, one of `GET /zmnext/models`. Never a path.
     pub model_path: Option<String>,
+    /// How zm-next reads the model's results. The model's file says, so leave it
+    /// out unless zm-next can't tell.
+    pub model_format: Option<String>,
     /// Side of the square picture the model gets. A model built for one size
     /// takes only that, and brings it along when it is chosen.
     pub input_size: Option<u32>,
-    /// 0 to 1.
+    /// 0 to 1. A model brings the one that suits it.
     pub conf_threshold: Option<f64>,
     /// Class ids to report: places in the model's `class_names`. Empty: all.
     pub class_filter: Option<Vec<u32>>,
@@ -83,6 +87,11 @@ pub struct ZmNextPlugin {
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct ZmNextModelsResponse {
     pub models: Vec<ZmNextModel>,
+    /// The name of the model a detector gets when it isn't given one. It isn't
+    /// in `models` when its file is missing.
+    pub default: String,
+    /// Set when the default model isn't installed.
+    pub no_model: Option<NoModel>,
 }
 
 /// A detection model on this server.
@@ -98,6 +107,12 @@ pub struct ZmNextModel {
     pub input_size: Option<u32>,
     /// A class's id is its place in the list. `null` when unknown.
     pub class_names: Option<Vec<String>>,
+    /// An SPDX name such as `Apache-2.0`, or `null` when unknown. Ask a person
+    /// who picks an `AGPL-3.0` model whether they can keep to it.
+    pub license: Option<String>,
+    /// The settings a stage gets with this model unless it is given others.
+    #[schema(value_type = Object)]
+    pub settings: Settings,
 }
 
 #[cfg(test)]

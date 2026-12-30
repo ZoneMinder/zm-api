@@ -24,6 +24,10 @@ pub struct MonitorPipelineResponse {
     /// and on a server that can't run zm-next.
     #[serde(default)]
     pub warnings: Vec<crate::service::zmnext::control::PathError>,
+    /// Set when `graph` detects with the server's default model and that isn't
+    /// installed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_model: Option<crate::service::zmnext::models::NoModel>,
     /// RFC 3339 timestamps.
     pub created_at: String,
     pub updated_at: String,
@@ -43,6 +47,7 @@ impl MonitorPipelineResponse {
             graph,
             stored: false,
             warnings: vec![],
+            no_model: None,
             created_at: now.clone(),
             updated_at: now,
         }
@@ -65,6 +70,7 @@ impl From<monitor_pipeline::Model> for MonitorPipelineResponse {
             graph,
             stored: true,
             warnings: vec![],
+            no_model: None,
             created_at: rfc3339(m.created_at),
             updated_at: rfc3339(m.updated_at),
         }

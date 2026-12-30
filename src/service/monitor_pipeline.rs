@@ -14,7 +14,8 @@ use crate::repo;
 use crate::server::state::AppState;
 use crate::service::monitor_acl::MonitorScope;
 use crate::service::zmnext::control::{validate_graph_with_schemas, PathError, SecretRule};
-use crate::service::zmnext::{detection::Detection, graph, installed, models::Models, pipeline};
+use crate::service::zmnext::models::{self, Models};
+use crate::service::zmnext::{detection::Detection, fit, graph, installed, pipeline};
 
 /// Kind to schema for each plugin, and where the schemas came from.
 type Schemas = (std::collections::BTreeMap<String, Value>, String);
@@ -59,7 +60,7 @@ async fn generated(state: &AppState, monitor_id: u32) -> AppResult<MonitorPipeli
     let cfg = &state.config.zmnext.pipeline;
     let worker = super::monitor_detection::worker(state);
     let detection = Detection::load(state.db(), cfg, worker.as_deref(), &monitor, synopsis).await?;
-    Ok(MonitorPipelineResponse::generated(
+    let mut response = MonitorPipelineResponse::generated(
         monitor_id,
         pipeline::monitor_processing_graph(
             cfg,
@@ -67,7 +68,19 @@ async fn generated(state: &AppState, monitor_id: u32) -> AppResult<MonitorPipeli
             &detection,
             pipeline::second_stream(&monitor).is_some(),
         ),
-    ))
+    );
+    response.no_model = no_model(state, &response.graph);
+    Ok(response)
+}
+
+/// What to say when a detector in `graph` needs the server's model and that
+/// isn't installed.
+fn no_model(state: &AppState, graph: &Value) -> Option<models::NoModel> {
+    available(state).ok()?;
+    let worker = super::monitor_detection::worker(state)?;
+    models::uses_default(graph)
+        .then(|| models::no_model(&state.config.zmnext.pipeline, &worker))
+        .flatten()
 }
 
 /// A stored graph as the API returns it: one saved when a model was a path
@@ -80,6 +93,7 @@ async fn stored_response(
     models(state).await?.name_paths(&mut response.graph);
     if available(state).is_ok() {
         response.warnings = misfits(state, &response.graph).await?;
+        response.no_model = no_model(state, &response.graph);
     }
     Ok(response)
 }
@@ -113,10 +127,19 @@ async fn problems(
     Ok(match (checked, schemas) {
         (Err(message), _) => vec![PathError::new("", message)],
         (Ok(_), None) => vec![],
-        (Ok(graph), Some((schemas, _))) => {
-            validate_graph_with_schemas(&graph, schemas, SecretRule::LiteralOrReference)
-        }
+        (Ok(graph), Some((schemas, _))) => schema_problems(&graph, schemas),
     })
+}
+
+/// What a worker with these schemas won't take in a graph that has its models'
+/// paths.
+fn schema_problems(
+    graph: &Value,
+    schemas: &std::collections::BTreeMap<String, Value>,
+) -> Vec<PathError> {
+    let mut found = validate_graph_with_schemas(graph, schemas, SecretRule::LiteralOrReference);
+    found.extend(fit::unreadable_models(graph, schemas));
+    found
 }
 
 pub(super) async fn models(state: &AppState) -> AppResult<Models> {
@@ -146,8 +169,7 @@ pub async fn replace(
         .await?
         .map_err(AppError::BadRequestError)?;
     if let Some((schemas, _)) = worker_schemas(state, monitor_id).await {
-        let errors =
-            validate_graph_with_schemas(&with_models, &schemas, SecretRule::LiteralOrReference);
+        let errors = schema_problems(&with_models, &schemas);
         if !errors.is_empty() {
             return Err(invalid_pipeline(
                 "the graph doesn't match the worker's plugin schemas",
@@ -526,7 +548,7 @@ pub(super) async fn apply_to_worker(state: &AppState, monitor_id: u32) -> Worker
         reload_worker(state, monitor_id).await;
         return WorkerApply::Restarted;
     };
-    let (pipeline, secrets) = match mgr.zmnext_configure_pipeline(monitor_id).await {
+    let (mut pipeline, secrets) = match mgr.zmnext_configure_pipeline(monitor_id).await {
         Ok(Some(p)) => p,
         Ok(None) => {
             reload_worker(state, monitor_id).await;
@@ -538,6 +560,11 @@ pub(super) async fn apply_to_worker(state: &AppState, monitor_id: u32) -> Worker
             return WorkerApply::Restarted;
         }
     };
+    if let Some((schemas, _)) = own_schemas(state, monitor_id).await {
+        for what in fit::leave_out_unknown(&mut pipeline, &schemas) {
+            tracing::warn!("monitor {monitor_id}: its zm-next doesn't have {what}; left out");
+        }
+    }
     let salt = match crate::service::zmnext::secrets::secrets_salt(
         &state.config.zmnext.secrets.key_file,
         monitor_id,

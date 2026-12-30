@@ -1150,6 +1150,45 @@ fn install_plugins(rig: &Rig) {
     .unwrap();
 }
 
+/// Give an installed plugin's schema another setting.
+fn add_setting(rig: &Rig, kind: &str, key: &str, rules: Value) {
+    let file = format!("plugins/{kind}/{kind}.schema.json");
+    let file = rig.dir.path().join(file);
+    let mut schema: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    schema["properties"][key] = rules;
+    std::fs::write(file, schema.to_string()).unwrap();
+}
+
+/// The parts of a D-FINE file that tell what it is: its inputs and outputs.
+fn d_fine() -> Vec<u8> {
+    fn msg(number: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![number << 3 | 2];
+        // A length of one or two bytes.
+        match body.len() {
+            n @ 0..=127 => out.push(n as u8),
+            n => out.extend([(n % 128) as u8 | 128, (n / 128) as u8]),
+        }
+        out.extend(body);
+        out
+    }
+    let port = |field: u8, name: &str, kind: u8, dims: &[u16]| {
+        let dims = dims
+            .iter()
+            .flat_map(|n| msg(1, &[8, (n % 128) as u8 | 128, (n / 128) as u8]));
+        let shape = msg(2, &dims.collect::<Vec<u8>>());
+        let tensor = msg(1, &[vec![8, kind], shape].concat());
+        msg(field, &[msg(1, name.as_bytes()), msg(2, &tensor)].concat())
+    };
+    let graph = [
+        port(11, "images", 1, &[1, 3, 640, 640]),
+        port(11, "orig_target_sizes", 7, &[1, 2]),
+        port(12, "labels", 7, &[1, 300]),
+        port(12, "boxes", 1, &[1, 300, 4]),
+        port(12, "scores", 1, &[1, 300]),
+    ];
+    msg(7, &graph.concat())
+}
+
 async fn put_detection(rig: &Rig, settings: Value) -> (StatusCode, Value) {
     let resp = rig
         .app
@@ -1541,8 +1580,11 @@ async fn the_installed_plugins_and_models_are_listed() {
     let find = |n: &str| list.iter().find(|m| m["name"] == n);
     assert_eq!(
         find(&name).unwrap(),
-        &json!({"name": name, "size": 5, "input_size": null, "class_names": null})
+        &json!({"name": name, "size": 5, "input_size": null, "class_names": null,
+                "license": null, "settings": {}})
     );
+    assert_eq!(body["default"], "default.onnx");
+    assert_eq!(body["no_model"], Value::Null);
     assert!(
         find("default.onnx").is_some() && find(&bad).is_none(),
         "{body}"
@@ -1571,5 +1613,117 @@ async fn the_installed_plugins_and_models_are_listed() {
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
     }
     forget_detection(&rig).await;
+    rig.finish().await;
+}
+
+/// A model's threshold, size and format follow from its file. A stored graph
+/// that names one gets them too, and keeps what a person chose.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn a_model_brings_its_settings_to_the_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let default = dir.path().canonicalize().unwrap().join("d_fine_s.onnx");
+    std::fs::write(&default, d_fine()).unwrap();
+    let rig = Rig::new("worker_presets", move |c| c.pipeline.model_path = default).await;
+    install_plugins(&rig);
+    add_setting(
+        &rig,
+        "decode_detect",
+        "model_format",
+        json!({"type": "string"}),
+    );
+
+    let body = rig.send(Method::GET, "/zmnext/models", json!({})).await;
+    let model = &body["models"].as_array().unwrap().last().unwrap();
+    assert_eq!(model["name"], "d_fine_s.onnx");
+    assert_eq!(model["license"], "Apache-2.0");
+    assert_eq!(model["class_names"][0], "person");
+    let brings = json!({"input_size": 640, "conf_threshold": 0.5, "model_format": "d_fine"});
+    assert_eq!(model["settings"], brings);
+
+    let threshold_and_format = |p: &Value| {
+        let cfg = &detector(p)["cfg"];
+        json!([cfg["conf_threshold"], cfg["model_format"]])
+    };
+    rig.enable().await;
+    let first = rig.pipeline(0).await;
+    assert_eq!(threshold_and_format(&first), json!([0.5, "d_fine"]));
+
+    let path = format!("/monitors/{}/pipeline", rig.monitor);
+    let graph = |cfg: Value| json!({"plugins": [{"kind": "decode_detect", "cfg": cfg}]});
+    let saved = rig.send(Method::PUT, &path, graph(json!({}))).await;
+    assert_eq!(saved["graph"], graph(json!({})), "stored as it was given");
+    let second = rig.pipeline(1).await;
+    assert_eq!(threshold_and_format(&second), json!([0.5, "d_fine"]));
+    rig.send(Method::PUT, &path, graph(json!({"conf_threshold": 0.25})))
+        .await;
+    let third = rig.pipeline(2).await;
+    assert_eq!(threshold_and_format(&third), json!([0.25, "d_fine"]));
+    rig.finish().await;
+}
+
+/// An older zm-next reads YOLO26 only, and has no `model_format` to be sent.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn an_older_zm_next_is_not_sent_what_it_lacks() {
+    let dir = tempfile::tempdir().unwrap();
+    let models = dir.path().canonicalize().unwrap();
+    std::fs::write(models.join("d_fine_s.onnx"), d_fine()).unwrap();
+    let default = models.join("yolo26n.onnx");
+    let rig = Rig::new("worker_older", move |c| c.pipeline.model_path = default).await;
+    install_plugins(&rig);
+    let name = common::fixtures::unique_name("dfine");
+    let _model = register_model(&rig, &name, "d_fine_s.onnx").await;
+
+    let (status, body) = put_detection(&rig, json!({ "model_path": name })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.to_string().contains("YOLO26"), "{body}");
+
+    let path = format!("/monitors/{}/pipeline", rig.monitor);
+    let graph = json!({"plugins": [
+        {"kind": "decode_detect", "cfg": {"model_path": {"$model": name}}}]});
+    let check = format!("{path}/validate");
+    let check = rig.send(Method::POST, &check, graph.clone()).await;
+    assert_eq!(check["errors"][0]["path"], "plugins[0].cfg.model_path");
+
+    // Saved while a newer one was installed.
+    let plugins = rig.dir.path().join("plugins");
+    let aside = rig.dir.path().join("aside");
+    std::fs::rename(&plugins, &aside).unwrap();
+    rig.send(Method::PUT, &path, graph).await;
+    std::fs::rename(&aside, &plugins).unwrap();
+    rig.enable().await;
+    let cfg = detector(&rig.pipeline(0).await)["cfg"].clone();
+    assert_eq!(cfg["conf_threshold"], 0.5);
+    assert!(cfg.get("model_format").is_none(), "{cfg}");
+    let now = rig.send(Method::GET, &path, json!({})).await;
+    assert_eq!(now["warnings"][0]["path"], "plugins[0].cfg.model_path");
+    rig.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn a_server_without_a_model_says_how_to_get_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("d_fine_s.onnx");
+    let rig = Rig::new("worker_no_model", move |c| c.pipeline.model_path = missing).await;
+    install_plugins(&rig);
+    add_setting(
+        &rig,
+        "decode_detect",
+        "model_format",
+        json!({"type": "string"}),
+    );
+    let list = rig.send(Method::GET, "/zmnext/models", json!({})).await;
+    let command = list["no_model"]["command"].as_str().unwrap();
+    assert!(command.ends_with(" d_fine_s"), "{command}");
+    assert!(!list.to_string().contains(dir.path().to_str().unwrap()));
+    // And to whoever switches a monitor over.
+    let enabled = rig.enable().await;
+    assert_eq!(enabled["no_model"], list["no_model"]);
+    std::fs::write(dir.path().join("d_fine_s.onnx"), d_fine()).unwrap();
+    let path = format!("/monitors/{}/pipeline", rig.monitor);
+    let now = rig.send(Method::GET, &path, json!({})).await;
+    assert!(now.get("no_model").is_none(), "{now}");
     rig.finish().await;
 }

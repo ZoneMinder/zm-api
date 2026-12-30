@@ -161,6 +161,26 @@ impl AppState {
         } else if let Err(e) = crate::client::database::migrate_database(db.as_ref()).await {
             tracing::warn!("zm-api owned-table migrations failed (features may degrade): {e}");
         }
+        let models = &mut config.zmnext.pipeline;
+        if config.zmnext.enabled && models.model_path.as_os_str().is_empty() {
+            let gpu = config.zmnext.share_inference.gpu_id;
+            let on_gpu = models.detects_on_gpu(|| crate::configure::zmnext::nvidia_gpu_works(gpu));
+            // Unknown: rather keep a model than change it.
+            let in_use = crate::repo::zmnext_monitor::ever_used(db.as_ref())
+                .await
+                .unwrap_or(true);
+            models.model_path =
+                crate::service::zmnext::models::choose_default(models, &worker, on_gpu, in_use);
+            tracing::info!(
+                "zm-next detects with {} unless a monitor has another model",
+                models.model_path.display()
+            );
+        }
+        if config.zmnext.enabled {
+            if let Some(none) = crate::service::zmnext::models::no_model(models, &worker) {
+                tracing::error!("{} {}", none.message, none.command.unwrap_or_default());
+            }
+        }
         // Stored zm-next graphs saved before secrets were split out still hold
         // them in plain text; move them into the encrypted store now.
         crate::service::zmnext::secrets::migrate_stored_graphs(
@@ -448,6 +468,11 @@ impl AppState {
         // fallback give themselves a fake `zmpkg.pl` in a temporary bin_path.
         config.daemon.systemctl = TEST_NO_SUCH_BINARY.into();
         config.daemon.bin_path = TEST_NO_SUCH_BINARY.into();
+        // `new` settles this at startup.
+        if config.zmnext.pipeline.model_path.as_os_str().is_empty() {
+            config.zmnext.pipeline.model_path =
+                std::path::Path::new(configure::zmnext::MODELS_DIR).join("yolo26n.onnx");
+        }
         let http = crate::client::http::HttpClient::builder()
             .no_proxy()
             .build()
