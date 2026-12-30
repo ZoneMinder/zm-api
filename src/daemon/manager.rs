@@ -2762,17 +2762,6 @@ impl DaemonManager {
             None => default(),
         };
 
-        if own_graph {
-            let stages = pipeline::beside_the_mask(&value);
-            if !stages.is_empty() {
-                problems.push(Problem::minor(format!(
-                    "This monitor's own pipeline has stages that don't get its privacy zones: {}. \
-                     Put them below a privacy_mask stage.",
-                    stages.join(", ")
-                )));
-            }
-        }
-
         let encoder_has =
             |key| crate::service::zmnext::installed::encoder_has(&self.zmcore_binary(rt), key);
         if !encoder_has("output_stream_id")
@@ -2884,6 +2873,15 @@ impl DaemonManager {
                 record_audio: monitor.record_audio != 0,
             },
         );
+
+        if own_graph && !pipeline::hide_what_the_graph_hides(&mut value, width, height) {
+            problems.push(Problem::minor(
+                "The recording and the live view don't have all areas that this monitor's own \
+                 pipeline hides, because the size of the picture isn't known. Set the monitor's \
+                 width and height, or give those areas in percent."
+                    .to_string(),
+            ));
+        }
 
         if pipeline::encodes_sound(&value) && !encoder_has("output_audio") {
             let what = if mode.records() {

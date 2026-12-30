@@ -258,8 +258,9 @@ there is one, so what is said above about zones and limits goes for them too.
   those. When a camera sends H.265, viewers are disconnected at the first zone and
   connect again.
 - A stored pipeline gets the monitor's privacy zones for its recording, its live
-  view and its stages that keep or send pictures. `problems` names a stage that
-  can't get them. Put that one below a `privacy_mask` stage of your own.
+  view and its stages that keep or send pictures. A `privacy_mask` stage of its own
+  keeps its areas, and with a privacy zone the recording and the live view hide those
+  too. They don't hide what such a stage finds by itself, such as people.
 - zm-next records a turned monitor as the camera sends it, not turned. zm-api puts
   the zones in the right place for that.
 
