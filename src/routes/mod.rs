@@ -54,6 +54,7 @@ pub mod montage_layouts; // Montage Layouts
 pub mod notifications; // push token registrations (#175)
 pub mod object_types; // Object Types
 pub mod ptz; // PTZ control
+pub mod redactions; // Redacted copies of recordings
 pub mod reports; // Reports
 pub mod results; // what zm-next's analysis stages found
 pub mod roles; // Roles (ZoneMinder 1.39)
@@ -770,6 +771,12 @@ pub fn create_router_app(state: AppState) -> Router {
         .merge(protect(
             media_jobs::add_event_video_routes(Router::new(), state.clone()),
             Feature::Events,
+        ))
+        .merge(crate::util::authz::protect_at(
+            redactions::add_event_redaction_routes(Router::new(), state.clone()),
+            Feature::Events,
+            crate::util::authz::Level::View,
+            state.clone(),
         ))
         .merge(crate::util::authz::protect_at(
             events_playback::add_event_export_route(Router::new()),

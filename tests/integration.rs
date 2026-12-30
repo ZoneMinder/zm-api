@@ -91,6 +91,7 @@ mod it_ptz;
 mod it_ptz_bridge;
 mod it_ptz_light_audio;
 mod it_real_users;
+mod it_redactions;
 mod it_reports;
 mod it_retention;
 mod it_roles;

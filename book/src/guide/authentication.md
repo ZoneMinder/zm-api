@@ -107,7 +107,7 @@ POST /api/v3/auth/media-token     {}
 
 It lasts 15 minutes by default (`ttl_seconds`, 60 to 3600), so mint another
 before `expires_at`. It works on `<img>`, `<video>` and `<audio>` URLs,
-`EventSource`, the WebRTC WebSocket and downloads of generated videos. It can
+`EventSource`, the WebRTC WebSocket and downloads of generated videos and redacted copies. It can
 only read, and JSON routes such as `/monitors` refuse it. Every request is
 checked against what the user may see at that moment, and logging out ends it.
 

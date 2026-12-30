@@ -246,6 +246,27 @@ mask_feather_px = 1
 # tracker + review_export + plate_export). Empty = none; other cameras pay nothing.
 enabled_monitors = []
 
+# Copies of recordings with people, faces, plates or vehicles covered. zm-next's
+# zm-redact makes them.
+[redact]
+dir = "/var/lib/zm-api/redacted"
+# Days a finished copy is kept.
+keep_days = 7
+# Processor threads for detection and decoding.
+threads = 4
+# A larger detection model than the workers' misses fewer people. Unset: the one
+# in [zmnext.pipeline].
+# model_path = "/var/lib/zm-api/models/larger.onnx"
+# Look at parts of the picture as well as the whole: 2 for four parts, 1 for
+# none. Unset: 2 for a large picture. 1 is about five times as fast and misses more
+# small people.
+# tiles = 1
+# With a plate finder, "plates" covers the plate instead of the whole vehicle.
+# The keys are those of zm-next's lpr plugin.
+# [redact.plate]
+# detector_model_path = "/var/lib/zm-api/models/plate-detector.onnx"
+# ocr_model_path = "/var/lib/zm-api/models/plate-ocr.onnx"
+
 # Event search in plain words. Off by default. It needs MariaDB 11.8 or newer and
 # a local server for the models, chosen by URL. See the guide's "Event search".
 [search]

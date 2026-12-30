@@ -251,11 +251,13 @@ impl JobStore {
         }
     }
 
-    /// Store a job's result (status, output or error, finish time).
+    /// Store a job's result: status, output or error, finish time, and the
+    /// parameters, which a job may add what it did to.
     pub async fn finish(&self, db: &DatabaseConnection, job: Model) -> AppResult<()> {
         match self {
             JobStore::Table => {
                 let mut am: media_jobs::ActiveModel = job.clone().into();
+                am.params = Set(job.params);
                 am.status = Set(job.status);
                 am.output = Set(job.output);
                 am.error = Set(job.error);
@@ -265,7 +267,11 @@ impl JobStore {
             }
             JobStore::File(f) => f
                 .update(job.id, |j| {
-                    *j = job.clone();
+                    j.params = job.params;
+                    j.status = job.status;
+                    j.output = job.output;
+                    j.error = job.error;
+                    j.finished_at = job.finished_at;
                     Some(())
                 })
                 .await
@@ -631,8 +637,13 @@ mod tests {
         done.status = "done".into();
         done.output = Some("Event-2.mp4".into());
         done.finished_at = Some(from_ms(10));
+        done.params = r#"{"result":1}"#.into();
+        // The worker holds the job as it was before it was claimed.
+        done.started_at = None;
         store.finish(&db, done).await.unwrap();
         let got = store.get(&db, b.id).await.unwrap().unwrap();
+        assert_eq!(got.params, r#"{"result":1}"#);
+        assert_eq!(got.started_at, Some(from_ms(9)));
         assert_eq!(got.output.as_deref(), Some("Event-2.mp4"));
         store.delete(&db, a.id).await.unwrap();
         assert!(store.get(&db, a.id).await.unwrap().is_none());
