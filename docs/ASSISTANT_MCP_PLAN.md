@@ -8,7 +8,7 @@ Status: **partly built.** Written 2026-09-13, updated 2026-12-30.
 | MCP server at `/mcp` | Built, off by default (`[mcp]`) |
 | Chat endpoint, its loop, streaming and grounding checks | Not built |
 | Image policy for chat models | Not built. `/mcp` has the switch `send_pictures`, off by default |
-| Write tools, approvals and the audit log | Not built |
+| Write tools and approvals | Not built |
 
 What a user needs to know is in the guide, `book/src/guide/assistants.md`. This
 file is for whoever works on the code.
@@ -75,21 +75,37 @@ There is nothing to build at startup.
 1. Checks the caller's permission, the same `Feature` and `Level` as the REST
    route with that data.
 2. Takes a slot: 4 calls at a time for one user, 16 in all.
-3. Resolves `MonitorScope` afresh, so a permission change applies to the next
+3. Gives the call a database connection of its own, on which the database stops
+   every query after `call_timeout_seconds`. That covers the queries of the
+   search index and of SeaORM too, and a slow question can't use up the
+   connections the REST API needs.
+4. Resolves `MonitorScope` afresh, so a permission change applies to the next
    call.
-4. Stops the tool after `call_timeout_seconds` (10 by default).
-5. Logs the user, the tool, the outcome and the time it took, without the
+5. Answers after `call_timeout_seconds` (10 by default) at the latest. The slot is
+   free when the last query has ended.
+6. Logs the user, the tool, the outcome and the time it took, without the
    arguments, which can hold a name or a plate.
 
-**An audit log belongs at the end of `call`.** The user, tool, outcome and time
-are known there, and every way in goes through it.
+The caller of `call` writes the audit log (`McpServer::record`), because only it
+knows the client's address.
+
+Never drop the future of a query on that connection (`tokio::time::timeout`,
+`select!`). The database works on, and sqlx 0.9 then can't always close the
+connection. `ToolCtx::in_time` gives one part of an answer a shorter limit, in the
+database.
 
 Rules for a new tool:
 
 - A monitor or event the caller may not see gets the same answer as one that
   doesn't exist. `no_tool_shows_a_hidden_monitor` in `tests/it_mcp.rs` runs every
   tool in `TOOLS` as a restricted user, and fails for a tool it has no arguments
-  for.
+  for. `a_hidden_monitor_changes_no_number` compares every answer with and
+  without the rows of the hidden monitor.
+- An error the caller sees is in the tool's own words. The text of an `AppError`
+  goes to the log only: it can hold a server's address or what a model said.
+- Counts take the events that began in the window (`Take::Began`), lists those
+  with any part in it (`Take::Overlap`, the rule of `GET /events`).
+- Whether an event is still being recorded has one rule, `tools::recording`.
 - A number comes from SQL (`total`, `total_events`), never from the length of a
   list. A list has at most 50 rows and one call covers at most 31 days. When
   something was cut off, `caveats` says so.
@@ -112,7 +128,7 @@ Rules for a new tool:
 | `get_event_picture` | the picture `GET /api/v3/events/{id}/thumbnail` serves; only with `send_pictures` | Events |
 | `find_similar` | `SearchService::similar`; only with event search | Events |
 | `find_plates`, `list_speeds`, `list_faces`, `list_reviews` | the `zmnext_*` tables, through the filters of `/plates` and the others | Events |
-| `disk_space` | `service::storage` | System |
+| `disk_space` | `repo::storage`, and the disks themselves on a thread that may wait | System |
 
 `recap` stays deterministic on purpose. The model summarises rows it was given;
 it never gets to pick which rows exist. Time words ("last night") can go into
@@ -222,8 +238,8 @@ Stateless, so it survives a restart and needs no session table:
   changed the arguments, the token doesn't match and the call is refused.
 - Approval covers that single call. A second write in the same turn needs its
   own approval.
-- Every executed write tool logs an audit line: user, tool, arguments, result.
-  The place for it is the end of `assistant::call`.
+- Every executed write tool gets its own entry in the audit log, not one now and
+  then as the read-only tools do.
 
 ## MCP server (built)
 
@@ -303,7 +319,7 @@ On failure: one corrective retry, then the fallback of joined tool summaries.
    NDJSON streaming. The tools may need a one-line summary for the UI and a list
    of the event ids they gave, for the grounding checks.
 2. Image policy and vision handling, with tests for each policy and host type.
-3. Write tools, approval tokens and audit, behind the config switches.
+3. Write tools and approval tokens, behind the config switches.
 
 ## Open questions
 
