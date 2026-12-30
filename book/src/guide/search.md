@@ -72,7 +72,14 @@ with a pause after each batch. After a restart it goes on where it was.
 `GET /api/v3/search/index` shows how far it is and needs the System view
 permission. To leave old events out, set `backfill = false`.
 
-It looks once an hour for events from the last day that got their text late.
+It looks once an hour at the last day again, for events that got their text late.
+
+## New events
+
+A new event waits its turn to be indexed, so a slow model server never holds up a
+recording. An event that can't be indexed when its turn comes is in the log, and
+so is one that finds 1,000 others waiting. The hourly look picks both up. With
+`backfill = false` there is no such look, and they stay out of the index.
 
 ## What it understands
 
@@ -85,7 +92,9 @@ in the request win over the words.
 "How many" counts events, not objects: one event with three cars counts once. A
 count is in `count` only when it follows every word that matters. "How many red
 cars" has a word the rules don't know, so the number of events with any car is in
-`approximate_count` instead, with `red` under `ignored`.
+`approximate_count` instead, with `red` under `ignored`. A count of objects is
+also there, with `indexing` true, when an event of that time and those cameras has
+text or detections and is not in the index.
 
 An answer from the language model can still be wrong. zm-api drops any sentence
 whose events were not in the results.
@@ -94,6 +103,5 @@ whose events were not in the results.
 
 Vectors of two models can't be compared, so index everything again after you
 change the model or `embed_dim`. Stop zm-api, drop the table
-`zmnext_event_vectors` and start zm-api. The new index gets its objects from
-notes and tags, so an event that had only zm-next's labels is not found by its
-objects afterwards.
+`zmnext_event_vectors` and start zm-api. Leave `zmnext_event_labels`: the new
+index gets what zm-next detected from there.

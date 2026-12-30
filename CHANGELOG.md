@@ -31,9 +31,11 @@ recognisable path forward.
 ### Changed
 - `count` in a search response follows the question. When a word can't be counted
   by, as in "how many red cars", `count` is null and `approximate_count` has the
-  number and the words it leaves out.
+  number and the words it leaves out. The same goes for a count of objects while
+  events it would cover are not in the index.
 
 ### Fixed
+- A slow model server for event search held up the recordings of every camera.
 - Dropping deleted events from the search index held up ZoneMinder's updates of
   events once an hour.
 - The search index takes any text on a database made with latin1. An index that

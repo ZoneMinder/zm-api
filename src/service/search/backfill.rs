@@ -1,8 +1,10 @@
 //! Indexing the events that were there before search was.
 //!
-//! Ingest indexes an event as it happens. This walks the older ones, newest
-//! first, and indexes those that have text and no row. What is left to do is
-//! read from the database each time, so a restart goes on where it stopped.
+//! [`super::index`] does an event as it happens. This walks the older ones, newest
+//! first, and indexes those that have text or labels and no row. What is left to
+//! do is read from the database each time, so a restart goes on where it stopped.
+//! It also finds what the other had to leave out: once an hour it looks at the
+//! last day again.
 //!
 //! It gives way to everything else: small batches, one at a time, with a rest
 //! after each at least as long as the batch took. The model server is then free
@@ -15,9 +17,10 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use utoipa::ToSchema;
 
+use super::index::IndexQueue;
 use super::provider::EmbeddingProvider;
 use super::store::{EmbedKind, EventText, UpsertItem, VectorStore};
-use super::{understand, SearchError, SearchResult};
+use super::{SearchError, SearchResult};
 use crate::util::time::unix_now;
 
 /// Events embedded in one request.
@@ -66,7 +69,7 @@ pub enum BackfillState {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct BackfillProgress {
     pub state: BackfillState,
-    /// Finished events that have text.
+    /// Finished events that have text or something detected in them.
     pub total: u64,
     /// How many of those are in the index.
     pub indexed: u64,
@@ -87,20 +90,12 @@ pub struct BackfillProgress {
     pub problem: Option<String>,
 }
 
-impl BackfillProgress {
-    /// Whether the events from `from` on are indexed, all of them for `None`.
-    pub fn covers(&self, from: Option<i64>) -> bool {
-        self.state == BackfillState::Off
-            || self.complete
-            || matches!((from, self.back_to), (Some(from), Some(back_to)) if from >= back_to)
-    }
-}
-
 pub struct Backfill {
     store: Arc<dyn VectorStore>,
     embed: Arc<dyn EmbeddingProvider>,
     pace: Pace,
     progress: Arc<Mutex<BackfillProgress>>,
+    queue: Option<IndexQueue>,
 }
 
 impl Backfill {
@@ -115,15 +110,28 @@ impl Backfill {
             embed,
             pace,
             progress,
+            queue: None,
+        }
+    }
+
+    /// Send the events whose text has changed to `queue`. This only adds rows: it
+    /// could otherwise replace a newer one.
+    pub fn with_queue(self, queue: IndexQueue) -> Self {
+        Self {
+            queue: Some(queue),
+            ..self
         }
     }
 
     pub async fn run_forever(self) {
         let mut since = None;
         loop {
+            // From before this walk began: it can take days, waiting for a server
+            // or for a long list, and events it is past already get left out then.
+            let next = unix_now() - LATE_TEXT_SECS;
             self.run(since).await;
-            since = Some(unix_now() - LATE_TEXT_SECS);
             tokio::time::sleep(self.pace.again).await;
+            since = Some(next);
         }
     }
 
@@ -135,6 +143,9 @@ impl Backfill {
             p.started_at.get_or_insert_with(unix_now);
         });
         self.recount().await;
+        if let Some(since) = since {
+            self.queue_outdated(since).await;
+        }
         let mut before = u64::MAX;
         loop {
             match self.step(before, since).await {
@@ -172,24 +183,32 @@ impl Backfill {
         );
     }
 
+    async fn queue_outdated(&self, since: i64) {
+        let Some(queue) = &self.queue else {
+            return;
+        };
+        match self.store.outdated(since).await {
+            // The rest have another turn in an hour.
+            Ok(events) => {
+                events.into_iter().take_while(|id| queue.send(*id)).count();
+            }
+            Err(e) => warn!("event search: could not look for events with a new text: {e}"),
+        }
+    }
+
     /// Index one page of events, and say where the next begins.
     async fn step(&self, before: u64, since: Option<i64>) -> SearchResult<Option<u64>> {
         let page = self.store.unindexed(before, since).await?;
         for batch in page.events.chunks(BATCH) {
             let started = Instant::now();
-            let done = match self.index(batch).await {
-                Ok(()) => batch.len(),
-                // One bad text fails the whole request, so find it. A write that
-                // fails is never the text's fault.
-                Err(SearchError::Provider(_)) => {
-                    let mut done = 0;
-                    for event in batch {
-                        done += usize::from(self.index_or_skip(event).await?);
-                    }
-                    done
+            let mut done = batch.len();
+            // One bad text fails all of them, so find it.
+            if self.index(batch).await.is_err() {
+                done = 0;
+                for event in batch {
+                    done += usize::from(self.index_or_skip(event).await?);
                 }
-                Err(e) => return Err(e),
-            };
+            }
             self.note(|p| {
                 p.indexed += done as u64;
                 p.total = p.total.max(p.indexed);
@@ -201,14 +220,17 @@ impl Backfill {
     }
 
     /// Index one event, or skip it when the fault is its own: the model server
-    /// works without it.
+    /// and the database work without it, and still not with it.
     async fn index_or_skip(&self, event: &EventText) -> SearchResult<bool> {
-        let e = match self.index(std::slice::from_ref(event)).await {
-            Ok(()) => return Ok(true),
-            Err(e @ SearchError::Provider(_)) => e,
-            Err(e) => return Err(e),
-        };
+        let event_alone = std::slice::from_ref(event);
+        if self.index(event_alone).await.is_ok() {
+            return Ok(true);
+        }
         self.embed.embed(&["a car".to_string()]).await?;
+        self.store.check_writes().await?;
+        let Err(e) = self.index(event_alone).await else {
+            return Ok(true);
+        };
         warn!(
             "event search: event {} could not be indexed and is skipped: {e}",
             event.event_id
@@ -223,9 +245,9 @@ impl Backfill {
         let places: Vec<usize> = events
             .iter()
             .map(|e| {
-                let text = e.text.trim();
-                texts.iter().position(|t| t == text).unwrap_or_else(|| {
-                    texts.push(text.to_string());
+                let text = e.words();
+                texts.iter().position(|t| *t == text).unwrap_or_else(|| {
+                    texts.push(text);
                     texts.len() - 1
                 })
             })
@@ -237,25 +259,17 @@ impl Backfill {
         let items: Vec<UpsertItem> = events
             .iter()
             .zip(places)
-            .map(|(e, place)| {
-                let mut classes = e.tags.clone();
-                for class in understand::classes_in(&e.text) {
-                    if !classes.contains(&class) {
-                        classes.push(class);
-                    }
-                }
-                UpsertItem {
-                    event_id: e.event_id,
-                    monitor_id: e.monitor_id,
-                    ts: e.ts,
-                    kind: EmbedKind::Text,
-                    vec: vectors[place].clone(),
-                    classes,
-                    text: texts[place].clone(),
-                }
+            .map(|(e, place)| UpsertItem {
+                event_id: e.event_id,
+                monitor_id: e.monitor_id,
+                ts: e.ts,
+                kind: EmbedKind::Text,
+                vec: vectors[place].clone(),
+                classes: e.classes(),
+                text: texts[place].clone(),
             })
             .collect();
-        self.store.upsert(&items).await
+        self.store.insert_new(&items).await
     }
 
     async fn recount(&self) {
@@ -309,15 +323,29 @@ mod tests {
         async fn ensure_schema(&self) -> SearchResult<()> {
             Ok(())
         }
-        async fn upsert(&self, items: &[UpsertItem]) -> SearchResult<()> {
-            if self
+        async fn upsert(&self, _: &[UpsertItem]) -> SearchResult<()> {
+            unreachable!("the backfill replaces no row")
+        }
+        async fn check_writes(&self) -> SearchResult<()> {
+            let full = self
                 .full
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                .is_ok()
-            {
-                return Err(SearchError::Store("the disk is full".into()));
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+            match full {
+                Ok(_) => Err(SearchError::Store("the disk is full".into())),
+                Err(_) => Ok(()),
             }
-            self.rows.lock().unwrap().extend_from_slice(items);
+        }
+        async fn insert_new(&self, items: &[UpsertItem]) -> SearchResult<()> {
+            self.check_writes().await?;
+            for item in items {
+                if item.text == "unwritable" {
+                    return Err(SearchError::Store("Incorrect string value".into()));
+                }
+                let mut rows = self.rows.lock().unwrap();
+                if !rows.iter().any(|r| r.event_id == item.event_id) {
+                    rows.push(item.clone());
+                }
+            }
             Ok(())
         }
         async fn search(&self, _: &Embedding, _: &Filter, _: usize) -> SearchResult<Vec<Hit>> {
@@ -388,7 +416,7 @@ mod tests {
             monitor_id: 1,
             ts: 1_700_000_000 + id as i64,
             text: text.into(),
-            tags: vec![],
+            ..Default::default()
         }
     }
 
@@ -451,21 +479,29 @@ mod tests {
         );
     }
 
-    #[test]
-    fn what_is_indexed_so_far() {
-        let at = |state, complete, back_to| BackfillProgress {
-            state,
-            complete,
-            back_to,
-            ..Default::default()
-        };
-        let running = at(BackfillState::Running, false, Some(500));
-        assert!(running.covers(Some(500)));
-        assert!(!running.covers(Some(499)));
-        assert!(!running.covers(None));
-        assert!(!at(BackfillState::Waiting, false, None).covers(Some(500)));
-        assert!(at(BackfillState::Running, true, Some(500)).covers(None));
-        assert!(at(BackfillState::Off, false, None).covers(None));
+    /// One event the database will not take, and nothing else left to do. It was
+    /// tried for ever, and no event before it was indexed.
+    #[tokio::test]
+    async fn an_event_the_database_refuses_is_skipped() {
+        for ids in [1..=20, 7..=7] {
+            let all: Vec<EventText> = ids
+                .map(|i| event(i, if i == 7 { "unwritable" } else { "a car" }))
+                .collect();
+            let good = all.len() as u64 - 1;
+            let store = Arc::new(Events {
+                all,
+                ..Default::default()
+            });
+            let b = quick(&store, &Arc::new(Model::default()));
+            tokio::time::timeout(Duration::from_secs(5), b.run(None))
+                .await
+                .expect("it goes on");
+            let p = b.progress.lock().unwrap().clone();
+            assert_eq!(
+                (p.state, p.indexed, p.skipped),
+                (BackfillState::Done, good, 1)
+            );
+        }
     }
 
     /// The database can be read and takes nothing: none of the events is to

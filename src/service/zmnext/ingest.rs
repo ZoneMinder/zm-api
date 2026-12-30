@@ -162,7 +162,7 @@ pub struct EventIngestor {
     config: IngestConfig,
     /// Synopsis config — used for the `review_assets` retention window.
     synopsis: SynopsisConfig,
-    /// Optional NL/semantic search service for embed-at-ingest. `None` (or a
+    /// Optional NL/semantic search service to index events with. `None` (or a
     /// disabled service) makes indexing a no-op.
     search: Option<Arc<SearchService>>,
     open: HashMap<u32, OpenEvent>,
@@ -301,7 +301,7 @@ impl EventIngestor {
         if let Some(clip) = &open.clip {
             self.record_disk_space(open.event_id, clip).await;
         }
-        self.index_labels(open);
+        self.index_labels(open).await;
         Ok(())
     }
 
@@ -449,61 +449,33 @@ impl EventIngestor {
         .update(&*self.db)
         .await?;
 
-        // Embed-at-ingest: index the description text into the search backend so
-        // it is queryable. We embed the existing analysis text (no re-decode /
-        // re-detect) and tag it with the labels accumulated from detections.
-        self.index_for_search(monitor_id, event_id, when, text)
-            .await;
+        if !text.is_empty() {
+            let labels = self.open.get(&monitor_id).map(|o| &o.labels);
+            self.index_for_search(event_id, labels).await;
+        }
         Ok(())
     }
 
-    /// Push an event's description text to the NL/semantic search index. No-op
-    /// when search is disabled or the text is empty. Indexing failures are
-    /// logged and swallowed — they must never break event ingest.
-    async fn index_for_search(
-        &self,
-        monitor_id: u32,
-        event_id: u64,
-        when: Timestamp,
-        text: String,
-    ) {
-        let Some(search) = self.search.as_ref() else {
+    /// Have search index an event that has something new, which it reads from the
+    /// database. Never waits for the model server: every camera's recordings
+    /// wait for this task. No-op when search is off.
+    async fn index_for_search(&self, event_id: u64, labels: Option<&BTreeSet<String>>) {
+        let Some(search) = &self.search else {
             return;
         };
-        if !search.enabled() || text.is_empty() {
-            return;
+        let labels: Vec<String> = labels.into_iter().flatten().cloned().collect();
+        if let Err(e) = search.save_labels(event_id, &labels).await {
+            warn!("zm-next ingest: event {event_id}'s labels are not kept for search: {e}");
         }
-        let classes: Vec<String> = self
-            .open
-            .get(&monitor_id)
-            .map(|o| o.labels.iter().cloned().collect())
-            .unwrap_or_default();
-        let ts = when.as_second();
-        if let Err(e) = search
-            .index_text(event_id, monitor_id, ts, classes, text)
-            .await
-        {
-            warn!("zm-next ingest: search index failed for event {event_id}: {e}");
-        }
+        search.queue_event(event_id);
     }
 
-    /// Tell search what was detected in an event that is over. It waits on the
-    /// model server, so not in the way of the next worker event.
-    fn index_labels(&self, open: &OpenEvent) {
-        let Some(search) = self.search.clone() else {
-            return;
-        };
-        if !search.enabled() || open.labels.is_empty() {
-            return;
+    /// Tell search what was detected in an event that is over.
+    async fn index_labels(&self, open: &OpenEvent) {
+        if !open.labels.is_empty() {
+            self.index_for_search(open.event_id, Some(&open.labels))
+                .await;
         }
-        let (event_id, monitor_id) = (open.event_id, open.monitor_id);
-        let ts = open.start.as_second();
-        let labels = open.labels.iter().cloned().collect();
-        tokio::spawn(async move {
-            if let Err(e) = search.index_classes(event_id, monitor_id, ts, labels).await {
-                warn!("zm-next ingest: search index failed for event {event_id}: {e}");
-            }
-        });
     }
 
     /// store_event opened a recording segment: allocate (or adopt) the event
@@ -664,7 +636,7 @@ impl EventIngestor {
             .is_some_and(|o| o.event_id == event_id)
         {
             if let Some(open) = self.open.remove(&monitor_id) {
-                self.index_labels(&open);
+                self.index_labels(&open).await;
             }
         }
         Ok(())

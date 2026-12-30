@@ -35,8 +35,9 @@ Built (all green; lib tests + `tests/it_search.rs` verified on real MariaDB 11.8
   truncation to `embed_dim`. `src/service/search/provider.rs`.
 - **Orchestration** — `SearchService`: embed-query → ANN + FTS → RRF fuse (`fusion.rs`) → cross-encoder
   rerank → grounded strict-citation answer; `understand::is_count` → SQL count tool (never an LLM tally).
-- **Embed-at-ingest** — `EventIngestor` embeds the zm-next description text and tags it with the
-  accumulated detection labels (class pre-filter); failures are logged, never break ingest.
+- **Index as it happens.** `EventIngestor` keeps an event's labels in `zmnext_event_labels` and queues
+  its id. One task (`index.rs`) reads the event's text, tags and labels when its turn comes, so ingest
+  never waits for the model server. What it drops, `backfill.rs` finds within the hour.
 - **HTTP API** — `GET /api/v3/search` + `GET /api/v3/events/{id}/similar`, JWT + `Feature::Events` +
   row-level `MonitorScope` ACL (a monitor outside scope → empty, never a leak). OpenAPI registered.
 - **Backfill.** `backfill.rs` indexes finished events that have text and no row, newest first.

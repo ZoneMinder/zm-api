@@ -106,7 +106,8 @@ pub struct SearchApproximateCount {
     /// The words of the query it leaves out.
     #[schema(example = json!(["red"]))]
     pub ignored: Vec<String>,
-    /// Whether older events that it would cover are still being indexed.
+    /// Whether some events that it would cover are not in the index: they are not
+    /// indexed yet, or were left out.
     pub indexing: bool,
 }
 
