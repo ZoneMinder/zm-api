@@ -107,7 +107,7 @@ impl StoreMode {
     }
 
     /// Whether this mode emits a `store` node at all.
-    fn records(self) -> bool {
+    pub fn records(self) -> bool {
         !matches!(self, StoreMode::None)
     }
 
@@ -1797,6 +1797,36 @@ fn encoded_video(stream: u64, privacy: Vec<Value>, store: Option<Value>) -> Valu
         "queue_depth": 8,
         "children": [build_privacy_mask_node(privacy, vec![encode])],
     })
+}
+
+/// Whether [`encoded_video`] is to have the camera's sound.
+pub fn encodes_sound(doc: &Value) -> bool {
+    any_node(&doc["plugins"][0], &|n| {
+        is_own_encoder(n) && n["cfg"]["output_audio"] == true
+    })
+}
+
+/// Take [`encoded_video`] out of a pipeline for a worker that can't give it a stream
+/// of its own. With `record` the recorder gets the camera's stream instead. `false`
+/// when the pipeline has none.
+pub fn leave_out_encoded_video(doc: &mut Value, record: bool) -> bool {
+    let Some(capture) = doc.pointer_mut("/plugins/0").and_then(Value::as_object_mut) else {
+        return false;
+    };
+    let Some(children) = capture.get_mut("children").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let Some(at) = children.iter().position(|n| any_node(n, &is_own_encoder)) else {
+        return false;
+    };
+    let mut branch = children.remove(at);
+    let store = branch.pointer_mut("/children/0/children/0/children/0");
+    if let (Some(store), true) = (store, record) {
+        store["cfg"]["stream_filter"] = json!([MAIN_STREAM]);
+        children.push(store.take());
+    }
+    capture.remove("worker_stream");
+    true
 }
 
 /// Parse ZoneMinder's `Coords` string ("x1,y1 x2,y2 ...") into `[[x,y], ...]`.

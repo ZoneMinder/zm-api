@@ -55,6 +55,15 @@ pub fn has_setting(worker: &Path, kind: &str, key: &str) -> bool {
     schema(worker, kind).is_some_and(|schema| schema["properties"].get(key).is_some())
 }
 
+/// Whether the encoder beside `worker` has the setting `key`. Without
+/// `output_stream_id`, in early builds that call themselves 0.1.0, nothing can be told
+/// to take the encoded video. A worker with no plugins beside it is taken for a
+/// current one.
+pub fn encoder_has(worker: &Path, key: &str) -> bool {
+    let dir = worker.with_file_name("plugins").join("encode_ffmpeg");
+    has_setting(worker, "encode_ffmpeg", key) || !dir.exists()
+}
+
 /// Every plugin beside `worker`, in the manifest's order. Empty for a zm-next
 /// that has no manifest.
 pub fn plugins(worker: &Path) -> Vec<Plugin> {

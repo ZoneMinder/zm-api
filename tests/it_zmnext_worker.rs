@@ -2389,3 +2389,75 @@ async fn the_consoles_commands_for_zmc_reach_the_worker() {
     server.abort();
     rig.finish().await;
 }
+
+/// A zm-next whose encoder has no stream of its own can't record what comes out of
+/// it. A stored pipeline goes on recording as it did, one zm-api makes never did, and
+/// either way `problem_details` says what is missing.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn a_zm_next_without_encoded_streams_says_what_is_missing() {
+    let rig = Rig::new("worker_old_encoder", |_| {}).await;
+    let plugin = rig.dir.path().join("plugins/encode_ffmpeg");
+    std::fs::create_dir_all(&plugin).unwrap();
+    let schema = json!({"type": "object", "additionalProperties": false,
+        "properties": {"codec": {}, "hwaccel": {}, "gop": {}}});
+    std::fs::write(plugin.join("encode_ffmpeg.schema.json"), schema.to_string()).unwrap();
+    monitors::ActiveModel {
+        id: Set(rig.monitor),
+        recording: Set(zm_api::entity::sea_orm_active_enums::Recording::Always),
+        record_audio: Set(1),
+        ..Default::default()
+    }
+    .update(&rig.db)
+    .await
+    .unwrap();
+    rig.add_zone("Privacy", "0,0 50,0 50,50 0,50").await;
+    rig.enable().await;
+    let kinds = |p: &Value| {
+        let children = p["plugins"][0]["children"].as_array().unwrap().clone();
+        let kinds = children
+            .iter()
+            .map(|c| c["kind"].as_str().unwrap().to_string());
+        kinds.collect::<Vec<_>>()
+    };
+    let zmnext = format!("/monitors/{}/zmnext", rig.monitor);
+    let details = async || {
+        let said = rig.send(Method::GET, &zmnext, json!({})).await;
+        said["problem_details"].clone()
+    };
+
+    let made = rig.pipeline(0).await;
+    assert!(!kinds(&made).contains(&"store".to_string()), "{made}");
+    assert!(!made.to_string().contains("encode_ffmpeg"), "{made}");
+    let said = details().await;
+    assert_eq!(said[0]["stops_recording"], true, "{said}");
+    assert!(said.to_string().contains("0.2.0"), "{said}");
+
+    let graph = json!({"plugins": [{"kind": "decode_detect", "cfg": {}}]});
+    let path = format!("/monitors/{}/pipeline", rig.monitor);
+    rig.send(Method::PUT, &path, graph).await;
+    let stored = rig.pipeline(1).await;
+    assert_eq!(kinds(&stored), ["decode_detect", "store"], "{stored}");
+    let capture = &stored["plugins"][0];
+    assert!(capture.get("worker_stream").is_none(), "{stored}");
+    let filter = &capture["children"][1]["cfg"]["stream_filter"];
+    assert_eq!(filter, &json!([0]), "{stored}");
+    let said = details().await;
+    assert_eq!(said[0]["stops_recording"], false, "{said}");
+    assert!(
+        said[0]["text"].as_str().unwrap().contains("0.2.0"),
+        "{said}"
+    );
+
+    // One that has the stream, and can't put the sound in it.
+    let schema = json!({"type": "object", "additionalProperties": false, "properties":
+        {"codec": {}, "hwaccel": {}, "gop": {}, "output_stream_id": {}}});
+    std::fs::write(plugin.join("encode_ffmpeg.schema.json"), schema.to_string()).unwrap();
+    rig.manager.restart_monitor(rig.monitor).await.unwrap();
+    let silent = rig.pipeline(2).await;
+    assert_eq!(silent["plugins"][0]["worker_stream"], 100, "{silent}");
+    let said = details().await;
+    assert_eq!(said.as_array().unwrap().len(), 1, "{said}");
+    assert!(said.to_string().contains("no sound"), "{said}");
+    rig.finish().await;
+}

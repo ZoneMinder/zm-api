@@ -2644,6 +2644,26 @@ impl DaemonManager {
             }
         }
 
+        let encoder_has =
+            |key| crate::service::zmnext::installed::encoder_has(&self.zmcore_binary(rt), key);
+        if !encoder_has("output_stream_id")
+            && pipeline::leave_out_encoded_video(&mut value, own_graph)
+        {
+            let stops_recording = mode.records() && !own_graph;
+            let what = match (mode.records(), own_graph) {
+                (true, true) => "The recording and the live view don't have",
+                (true, false) => "Nothing is recorded, and the live view doesn't have",
+                (false, _) => "The live view doesn't have",
+            };
+            problems.push(Problem {
+                text: format!(
+                    "{what} this monitor's privacy zones, because the installed zm-next is too \
+                     old. Update it to 0.2.0 or newer."
+                ),
+                stops_recording,
+            });
+        }
+
         if let Some(why) = self.no_gpu.read().await.get(&monitor_id) {
             let hw = &rt.config.pipeline.detect_hw;
             let text = if own_graph {
@@ -2735,6 +2755,18 @@ impl DaemonManager {
                 record_audio: monitor.record_audio != 0,
             },
         );
+
+        if pipeline::encodes_sound(&value) && !encoder_has("output_audio") {
+            let what = if mode.records() {
+                "The recording and the live view have"
+            } else {
+                "The live view has"
+            };
+            problems.push(Problem::minor(format!(
+                "{what} no sound, because the installed zm-next is too old. Update it to 0.2.0 \
+                 or newer."
+            )));
+        }
 
         // Shared inference (Phase 1): when enabled, route detection to the per-GPU
         // zm-infer daemon by injecting `infer_endpoint`/`gpu_id` into each detect

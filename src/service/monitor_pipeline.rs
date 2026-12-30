@@ -580,8 +580,17 @@ pub(super) async fn apply_to_worker(state: &AppState, monitor_id: u32) -> Worker
         }
     };
     if let Some((schemas, _)) = own_schemas(state, monitor_id).await {
-        for what in fit::leave_out_unknown(&mut pipeline, &schemas) {
+        let left_out = fit::leave_out_unknown(&mut pipeline, &schemas);
+        for what in &left_out {
             tracing::warn!("monitor {monitor_id}: its zm-next doesn't have {what}; left out");
+        }
+        // Started before an update. The pipeline is for the zm-next installed now.
+        if left_out
+            .iter()
+            .any(|what| what.contains("`output_stream_id`"))
+        {
+            reload_worker(state, monitor_id).await;
+            return WorkerApply::Restarted;
         }
     }
     crate::service::zmnext::pipeline::let_rules_pick_sounds(
