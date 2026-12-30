@@ -623,7 +623,7 @@ pub async fn run_pending(state: &AppState) -> usize {
         }
         // Claim it; another instance may have.
         if !store
-            .claim(state.db(), job.id, now())
+            .claim(state.db(), &job, state.cluster.this_server(), now())
             .await
             .unwrap_or(false)
         {
@@ -657,8 +657,10 @@ pub async fn run_pending(state: &AppState) -> usize {
                 finished.error = Some(e);
             }
         }
-        if let Err(e) = store.finish(state.db(), finished).await {
-            warn!("media job {}: recording the result: {e}", job.id);
+        match store.finish(state.db(), finished).await {
+            Ok(true) => {}
+            Ok(false) => info!("media job {}: it was cancelled meanwhile", job.id),
+            Err(e) => warn!("media job {}: recording the result: {e}", job.id),
         }
         ran += 1;
     }
@@ -770,7 +772,12 @@ pub(crate) async fn render(
 /// The queue's worker: re-queues jobs a restart interrupted, then runs jobs
 /// as they arrive.
 pub async fn worker(state: AppState) {
-    if let Err(e) = jobs(&state).await.requeue_running(state.db()).await {
+    let this_server = state.cluster.this_server();
+    if let Err(e) = jobs(&state)
+        .await
+        .requeue_running(state.db(), this_server)
+        .await
+    {
         warn!("media jobs: re-queueing interrupted jobs: {e}");
     }
     loop {

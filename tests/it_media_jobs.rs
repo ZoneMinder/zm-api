@@ -377,3 +377,49 @@ async fn requests_sent_together_share_the_limit() {
         .count();
     assert_eq!(queued, zm_api::service::media_jobs::MAX_WAITING_PER_USER);
 }
+
+/// A server that starts leaves the jobs other servers are running, and one that
+/// finishes a job nobody waits for any more does not bring it back.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn a_restart_queues_only_its_own_jobs_again() {
+    use zm_api::service::media_job_store::JobStore;
+    let iso = common::isolated::IsolatedDb::create().await;
+    let db = iso.connect().await;
+    common::test_db::migrate_test_db(&db).await;
+    let store = JobStore::Table;
+    let now = zm_api::util::time::db_utc_now();
+    let mut ids = Vec::new();
+    for server in [Some(1), Some(2), None] {
+        let job = store
+            .insert(
+                &db,
+                zm_api::service::media_job_store::NewJob {
+                    kind: "video".into(),
+                    event_id: 1,
+                    monitor_id: 1,
+                    params: "{}".into(),
+                    created_by: Some(1),
+                    created_at: now,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(store.claim(&db, &job, server, now).await.unwrap());
+        ids.push(job.id);
+    }
+    let status = |id: u32| {
+        let (store, db) = (&store, &db);
+        async move { store.get(db, id).await.unwrap().unwrap().status }
+    };
+    store.requeue_running(&db, Some(1)).await.unwrap();
+    assert_eq!(status(ids[0]).await, "queued");
+    assert_eq!(status(ids[1]).await, "running");
+    assert_eq!(status(ids[2]).await, "queued", "nobody else says it is theirs");
+
+    let mut job = store.get(&db, ids[0]).await.unwrap().unwrap();
+    assert!(store.cancel_queued(&db, job.id, now).await.unwrap());
+    job.status = "done".into();
+    assert!(!store.finish(&db, job).await.unwrap());
+    assert_eq!(status(ids[0]).await, "cancelled");
+}

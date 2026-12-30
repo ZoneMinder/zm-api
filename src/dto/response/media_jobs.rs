@@ -52,6 +52,9 @@ fn utc(t: sea_orm::prelude::DateTime) -> DateTimeWrapper {
 impl From<&Model> for MediaJobResponse {
     fn from(m: &Model) -> Self {
         let mut params = serde_json::from_str(&m.params).unwrap_or(serde_json::Value::Null);
+        if let Some(params) = params.as_object_mut() {
+            params.remove(crate::service::media_job_store::SERVER);
+        }
         let result = if m.kind == crate::service::redact::KIND_COPY {
             params
                 .as_object_mut()
