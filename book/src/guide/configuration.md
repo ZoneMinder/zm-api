@@ -150,7 +150,8 @@ must move, before it raises an alarm or starts a recording. A person who only st
 there counts after 3 seconds. Recordings begin 5 seconds before the alarm, and live
 view shows a box at once. Set `confirm_looks` to ask for more pictures, or to 1 to let
 everything count at once. It needs a zm-next whose detectors
-have it: `applies` in the answer of the `GET` lists it then.
+have it: `applies` in the answer of the `GET` lists it then. The default of 3 is also
+used for the cameras you had before the upgrade.
 
 #### Detection models
 

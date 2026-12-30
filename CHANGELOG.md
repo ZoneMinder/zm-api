@@ -20,8 +20,11 @@ recognisable path forward.
 - **`confirm_looks` in a monitor's detection settings** says in how many pictures
   something must be found before it raises an alarm or starts a recording. The
   default is 3, so one wrong find opens no event. A person who only stands there
-  counts after 3 seconds. It needs a zm-next that has it. zm-api opens no event for an object that zm-next marks
-  `tentative`.
+  counts after 3 seconds. This also applies to the cameras you have already, so a
+  visit so short that the detector sees it in fewer than 3 pictures makes no event.
+  In our test, D-FINE S missed none of 55 visits and YOLOX S missed 4 of 56. Set `confirm_looks` to 1 for a camera to get the old behaviour back. It
+  needs a zm-next that has the setting. zm-api opens no event for an object that
+  zm-next marks `tentative`.
 - `GET /api/v3/monitors/{id}/zmnext` has `problem_details`, which says of each of its
   `problems` whether it stops the recording.
 - **An audit log of who did what.** zm-api now records sign-ins, failed
