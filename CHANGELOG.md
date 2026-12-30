@@ -476,7 +476,7 @@ daemons.
   shared memory four times a second and events from the `Events` table, and
   runs only while someone is subscribed. Heartbeat every 15 s; the stream
   ends at token expiry or loss of access.
-- **WHEP for live WebRTC** (RFC 9725): `POST /api/v3/live/{monitor_id}/webrtc/whep`
+- **WHEP for live WebRTC** (an IETF draft): `POST /api/v3/live/{monitor_id}/webrtc/whep`
   takes the viewer's SDP offer and answers `201` with the SDP answer
   (zm-api's candidates included) and the session in `Location`;
   `PATCH` it with trickled candidates, `DELETE` it to stop. Clients whose

@@ -245,7 +245,7 @@ async fn snapshot_without_token_is_unauthorized() {
     );
 }
 
-// ---- WHEP (RFC 9725) -------------------------------------------------------
+// ---- WHEP -------------------------------------------------------
 
 const OFFER: &str =
     "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n";

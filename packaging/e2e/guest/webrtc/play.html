@@ -11,7 +11,7 @@
   exchange {type:"icecandidate"} (sdpMid / sdpMLineIndex camelCase), and wait
   for decoded frames. Mirrors zm-web's webrtcManager.ts.
   mode=whep: we make a receive-only offer, gather our candidates, POST it to
-  /live/{mid}/webrtc/whep (RFC 9725) and play the answer, as Home Assistant's
+  /live/{mid}/webrtc/whep and play the answer, as Home Assistant's
   camera WebRTC does. Needs the page's origin allowed by CORS, or chromium
   run with --disable-web-security.
 -->

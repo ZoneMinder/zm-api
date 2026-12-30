@@ -37,7 +37,7 @@ pub fn routes() -> Router<AppState> {
         .route("/hls/{segment}", get(live::get_live_segment))
         // WebRTC endpoints (WebSocket signaling)
         .route("/webrtc/ws", get(live::webrtc_websocket_handler))
-        // WHEP (RFC 9725): the viewer sends the offer. Header token only.
+        // WHEP (draft-ietf-wish-whep): the viewer sends the offer. Header token only.
         .route(
             "/webrtc/whep",
             post(crate::handlers::whep::whep_offer)
