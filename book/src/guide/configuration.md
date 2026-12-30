@@ -243,11 +243,22 @@ there is one, so what is said above about zones and limits goes for them too.
   first, and then they lose next to none. That doesn't work under a processor quota
   such as `docker run --cpus 4`. Use `--cpuset-cpus` to limit a container.
 - A zone in pixels, from ZoneMinder before 1.37, can't be placed without the width
-  and height. Nothing is recorded or detected until they are set. The log and
-  `problems` in `GET /api/v3/monitors/{id}/zmnext` say so.
+  and height. Nothing is recorded, detected or shown live until they are set. The
+  log and `problems` in `GET /api/v3/monitors/{id}/zmnext` say so.
+- The live view is the same encoded H.264 video, also when the camera sends H.265
+  and when the monitor records nothing. So a camera that only shows live video
+  needs that processor time too, for as long as it runs.
 - The recording has sound when the monitor's `record_audio` is on. ZoneMinder has
   that off for a new monitor. It needs a zm-next whose `encode_ffmpeg` has
-  `output_audio`.
+  `output_audio`. A camera that records without sound has none in the live view
+  either. One that only shows live video always has its sound.
+- Add, move or remove a privacy zone while the camera runs, and the live view
+  follows after about 4 seconds, HLS after about 6. The picture stops for some 3 of
+  those. When a camera sends H.265, viewers are disconnected at the first zone and
+  connect again.
+- A stored pipeline gets the monitor's privacy zones for its recording, its live
+  view and its stages that keep or send pictures. `problems` names a stage that
+  can't get them. Put that one below a `privacy_mask` stage of your own.
 - zm-next records a turned monitor as the camera sends it, not turned. zm-api puts
   the zones in the right place for that.
 

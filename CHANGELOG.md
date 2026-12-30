@@ -114,8 +114,18 @@ recognisable path forward.
   address an older zm-next used, a server on the same machine. Nothing goes to
   OpenAI unless you say so.
 - An older zm-next is not sent settings it doesn't have.
+- zm-next pipelines with an encoder name the encoded stream for live viewers. Such
+  a camera is shown as H.264, with sound when its recording has sound or when
+  nothing is recorded. It needs the processor time to encode also when it only
+  shows live video.
+- Adding, editing or deleting a zone goes to the server that runs the monitor, and
+  fails when that server doesn't answer.
 
 ### Fixed
+- A stored pipeline that keeps or sends single pictures takes zone changes while it
+  runs. It needed a restart for each.
+- HLS goes on when a camera's video parameters change. WebRTC and RTSP viewers are
+  disconnected when its codec changes, and can connect again.
 - A zone edit reaches a zm-next worker that refuses the change while it runs. zm-api
   now restarts such a worker. Before, it went on with the old zones.
 - A slow model server for event search held up the recordings of every camera.
