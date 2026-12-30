@@ -67,9 +67,12 @@ into the picture stays, unless a privacy zone covers it.
 ## If something goes wrong
 
 The job fails and there is no copy. That includes a missing model, a recording
-with a damaged part, a recording in which nothing to cover was found, a copy in which
-the detector still finds someone, too little disk space, and a job that takes too long. `error` says which. A frame the detector could
-not look at is covered whole.
+with a damaged part, a recording in which nothing to cover was found, too little disk
+space, and a job that takes too long. `error` says which. A frame the detector could not
+look at is covered whole.
+
+The detector looks at the finished copy once more. Someone it still finds is covered too,
+and the copy is made again. If it finds people in many places, the job fails.
 
 A few recordings are refused for now:
 
