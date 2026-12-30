@@ -111,6 +111,8 @@ recognisable path forward.
 - An older zm-next is not sent settings it doesn't have.
 
 ### Fixed
+- A zone edit reaches a zm-next worker that refuses the change while it runs. zm-api
+  now restarts such a worker. Before, it went on with the old zones.
 - A slow model server for event search held up the recordings of every camera.
 - Dropping deleted events from the search index held up ZoneMinder's updates of
   events once an hour.
