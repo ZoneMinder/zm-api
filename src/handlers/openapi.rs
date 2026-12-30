@@ -656,6 +656,7 @@ use crate::util::claim::UserClaims;
             crate::dto::request::redactions::Cover,
             crate::dto::request::redactions::CoverStyle,
             crate::dto::request::redactions::RedactionRequest,
+            crate::dto::response::redactions::RedactionKept,
             crate::dto::response::redactions::RedactionModel,
             crate::dto::response::redactions::RedactionResult,
             crate::dto::response::redactions::RedactionBox,

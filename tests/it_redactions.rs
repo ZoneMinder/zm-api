@@ -47,7 +47,7 @@ if grep -q '"task":"preview"' "$here/job.json"; then
     echo '{"event":"done","result":{"frames":[{"file":"frame-1.jpg","seconds":1.5,"width":640,"height":360,"tracks":[{"number":1,"box":[10,20,5.5,30]}]}],"tracks":[{"number":1,"kind":"person","from_seconds":0.5,"to_seconds":4,"frames":["frame-1.jpg"]}],"seconds":10,"unchecked_frames":0,"models":{"objects":{"file":"m.onnx","sha256":"ab"}}}}'
 else
     printf 'the redacted copy' > "$out/redacted.mp4"
-    echo '{"event":"done","result":{"file":"redacted.mp4","bytes":17,"frames":250,"seconds":10,"frames_covered_in_part":100,"frames_covered_whole":2,"unchecked_frames":2,"plates_covered_by":null,"occupants_covered":true,"sound":false,"models":{"objects":{"file":"m.onnx","sha256":"ab"}}}}'
+    echo '{"event":"done","result":{"file":"redacted.mp4","bytes":17,"frames":250,"seconds":10,"frames_covered_in_part":100,"frames_covered_whole":2,"unchecked_frames":2,"kept":[{"number":1,"shown":0.93}],"plates_covered_by":null,"occupants_covered":true,"sound":false,"models":{"objects":{"file":"m.onnx","sha256":"ab"}}}}'
 fi
 "##;
 
@@ -266,6 +266,7 @@ async fn preview_then_copy(table: bool) {
     }
     assert_eq!(job["result"]["models"]["objects"]["sha256"], "ab");
     assert_eq!(job["result"]["frames_covered_whole"], 2);
+    assert_eq!(job["result"]["kept"], json!([{"number": 1, "shown": 0.93}]));
     assert_eq!(job["result"]["privacy_zones"], 1);
     let notice = job["result"]["notice"].as_str().unwrap();
     assert!(

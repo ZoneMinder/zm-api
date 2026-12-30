@@ -37410,6 +37410,26 @@
           }
         }
       },
+      "RedactionKept": {
+        "type": "object",
+        "description": "A person or vehicle left visible in a copy.",
+        "required": [
+          "number",
+          "shown"
+        ],
+        "properties": {
+          "number": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "shown": {
+            "type": "number",
+            "format": "double",
+            "description": "How much of them shows where the detector saw them, 0 to 1. It is low when\nothers who must be hidden are in the way."
+          }
+        }
+      },
       "RedactionModel": {
         "type": "object",
         "description": "A detection model a copy was made with.",
@@ -37535,6 +37555,13 @@
             "format": "int64",
             "description": "Frames covered whole, because no detector could look at them.",
             "minimum": 0
+          },
+          "kept": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RedactionKept"
+            },
+            "description": "The people and vehicles left visible."
           },
           "models": {
             "type": "object",

@@ -41,6 +41,12 @@ monitor itself can be captured by ZoneMinder or by zm-next.
 
 Without anyone to keep visible you can skip the preview.
 
+The finished job says in `result.kept` how much of each kept person shows, from 0 to
+1. Someone close to the camera shows. Someone small among other people mostly stays
+hidden, because the others may be in the same place. When you watch the copy, look
+closely at the kept person. Two people who walk side by side can count as one, and
+then both show.
+
 | Option | Meaning |
 | --- | --- |
 | `cover` | Any of `people`, `faces`, `plates`, `vehicles` |

@@ -13,6 +13,15 @@ pub struct RedactionModel {
     pub sha256: String,
 }
 
+/// A person or vehicle left visible in a copy.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct RedactionKept {
+    pub number: u32,
+    /// How much of them shows where the detector saw them, 0 to 1. It is low when
+    /// others who must be hidden are in the way.
+    pub shown: f64,
+}
+
 /// What was done to make a redacted copy. The job keeps it after the copy
 /// itself is gone.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -27,6 +36,9 @@ pub struct RedactionResult {
     pub frames_covered_in_part: u64,
     /// Frames covered whole, because no detector could look at them.
     pub frames_covered_whole: u64,
+    /// The people and vehicles left visible.
+    #[serde(default)]
+    pub kept: Vec<RedactionKept>,
     /// `plate` or `vehicle` when plates were asked for.
     pub plates_covered_by: Option<String>,
     /// Whether the windows of moving vehicles and the space above cycles were
