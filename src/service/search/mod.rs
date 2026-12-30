@@ -14,6 +14,7 @@ pub mod fusion;
 pub mod mariadb;
 pub mod provider;
 pub mod store;
+pub mod understand;
 
 use std::sync::Arc;
 
