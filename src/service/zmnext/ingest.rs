@@ -301,6 +301,7 @@ impl EventIngestor {
         if let Some(clip) = &open.clip {
             self.record_disk_space(open.event_id, clip).await;
         }
+        self.index_labels(open);
         Ok(())
     }
 
@@ -486,6 +487,25 @@ impl EventIngestor {
         }
     }
 
+    /// Tell search what was detected in an event that is over. It waits on the
+    /// model server, so not in the way of the next worker event.
+    fn index_labels(&self, open: &OpenEvent) {
+        let Some(search) = self.search.clone() else {
+            return;
+        };
+        if !search.enabled() || open.labels.is_empty() {
+            return;
+        }
+        let (event_id, monitor_id) = (open.event_id, open.monitor_id);
+        let ts = open.start.as_second();
+        let labels = open.labels.iter().cloned().collect();
+        tokio::spawn(async move {
+            if let Err(e) = search.index_classes(event_id, monitor_id, ts, labels).await {
+                warn!("zm-next ingest: search index failed for event {event_id}: {e}");
+            }
+        });
+    }
+
     /// store_event opened a recording segment: allocate (or adopt) the event
     /// row, set its Medium-scheme video name, and reply with the event id +
     /// target directory so store_event writes the clip where ZoneMinder will
@@ -643,7 +663,9 @@ impl EventIngestor {
             .get(&monitor_id)
             .is_some_and(|o| o.event_id == event_id)
         {
-            self.open.remove(&monitor_id);
+            if let Some(open) = self.open.remove(&monitor_id) {
+                self.index_labels(&open);
+            }
         }
         Ok(())
     }

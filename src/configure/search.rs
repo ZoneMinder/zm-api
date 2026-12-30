@@ -48,6 +48,8 @@ pub struct SearchConfig {
     pub backend: BackendPref,
     /// Embedding width; Matryoshka-truncate to 256–384.
     pub embed_dim: u32,
+    /// Index the events that were there before search was turned on.
+    pub backfill: bool,
     /// Vector-index sqlite file. Not used: there is no sqlite backend.
     pub sqlite_path: PathBuf,
     /// Cross-encoder rerank of the fused top-M (highest-ROI RAG lever).
@@ -78,6 +80,7 @@ impl Default for SearchConfig {
             enabled: SearchEnabled::Off,
             backend: BackendPref::Auto,
             embed_dim: 384,
+            backfill: true,
             sqlite_path: PathBuf::from("/var/lib/zm-api/search.db"),
             rerank: true,
             embed_url: "http://127.0.0.1:8090/embed".to_string(),

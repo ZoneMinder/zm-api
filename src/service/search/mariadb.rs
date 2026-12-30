@@ -11,9 +11,9 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement, Value};
+use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, QueryResult, Statement, Value};
 
-use super::store::{Embedding, Filter, Hit, UpsertItem, VectorStore};
+use super::store::{Embedding, EventPage, EventText, Filter, Hit, UpsertItem, VectorStore};
 use super::{SearchError, SearchResult};
 
 /// The zm-api-owned vector index table (additive — never touches ZM's tables).
@@ -24,8 +24,40 @@ const TABLE: &str = "zmnext_event_vectors";
 /// afterwards.
 const OVERSAMPLE: usize = 8;
 
+/// Up to this many rows are compared one by one. The vector index can't apply a
+/// filter: asked for the cars of yesterday, it finds the nearest rows of all
+/// time, and few or none of those are from yesterday. For more rows the index is
+/// asked first, and they are compared one by one when it finds too few.
+const EXACT_ROWS: u64 = 20_000;
+
+/// Events [`VectorStore::unindexed`] looks at in one step.
+const EVENT_PAGE: u64 = 500;
+
 /// Rows [`VectorStore::prune`] deletes in one statement.
 const PRUNE_BATCH: u64 = 1000;
+
+/// The condition that event `e` is over and has text.
+const HAS_TEXT: &str = "e.EndDateTime IS NOT NULL AND e.StartDateTime IS NOT NULL \
+     AND e.Notes RLIKE '[^[:space:]]'";
+
+/// The labels as the `classes` column holds them: "person,hot dog,". The comma
+/// at the end tells a row written this way from the older "person dog".
+fn class_list(classes: &[String]) -> String {
+    classes.iter().map(|c| format!("{c},")).collect()
+}
+
+/// The condition that the `classes` column holds a label, whole: "dog" is not
+/// in "hot dog". Takes the label twice.
+fn has_class(col: &str) -> String {
+    format!(
+        "(FIND_IN_SET(?, {col}) > 0 OR ({col} NOT LIKE '%,%' \
+         AND LOCATE(CONCAT(' ', ?, ' '), CONCAT(' ', {col}, ' ')) > 0))"
+    )
+}
+
+fn store_err(e: sea_orm::DbErr) -> SearchError {
+    SearchError::Store(e.to_string())
+}
 
 /// The condition that the event of row `alias` still exists. ZoneMinder's
 /// filters, its web page and zm-api all delete events, and only
@@ -38,11 +70,24 @@ pub struct MariaDbVectorStore {
     db: Arc<DatabaseConnection>,
     /// Fixed embedding width; the `VECTOR(dim)` column is created with this.
     dim: u32,
+    exact_rows: u64,
 }
 
 impl MariaDbVectorStore {
     pub fn new(db: Arc<DatabaseConnection>, dim: u32) -> Self {
-        Self { db, dim }
+        Self {
+            db,
+            dim,
+            exact_rows: EXACT_ROWS,
+        }
+    }
+
+    /// Compare up to `rows` rows one by one before asking the vector index.
+    pub fn with_exact_rows(self, rows: u64) -> Self {
+        Self {
+            exact_rows: rows,
+            ..self
+        }
     }
 
     fn st(&self, sql: impl Into<String>, values: Vec<Value>) -> Statement {
@@ -90,12 +135,105 @@ impl MariaDbVectorStore {
             clause.push_str(&format!(" AND {} <= ?", col("ts")));
             params.push(Value::from(to));
         }
+        let mut any = |classes: &[String]| {
+            let one = has_class(&col("classes"));
+            let either = vec![one; classes.len()].join(" OR ");
+            clause.push_str(&format!(" AND ({either})"));
+            for class in classes {
+                params.extend([Value::from(class.as_str()), Value::from(class.as_str())]);
+            }
+        };
         for class in &f.classes {
-            clause.push_str(&format!(" AND {} LIKE ?", col("classes")));
-            params.push(Value::from(format!("%{class}%")));
+            any(std::slice::from_ref(class));
+        }
+        for group in f.any_of.iter().filter(|g| !g.is_empty()) {
+            any(group);
         }
         (clause, params)
     }
+
+    async fn rows(&self, sql: String, params: Vec<Value>) -> SearchResult<Vec<QueryResult>> {
+        self.db
+            .query_all_raw(self.st(sql, params))
+            .await
+            .map_err(store_err)
+    }
+
+    /// One row's number `n`.
+    async fn number(&self, sql: String, params: Vec<Value>) -> SearchResult<u64> {
+        let rows = self.rows(sql, params).await?;
+        let n: Option<i64> = rows.first().and_then(|r| r.try_get("", "n").ok());
+        Ok(n.unwrap_or(0).max(0) as u64)
+    }
+
+    /// The rows nearest to `target`, an SQL vector taking `params`, leaving out
+    /// the event it came from.
+    async fn nearest(
+        &self,
+        target: &str,
+        mut params: Vec<Value>,
+        not: Option<u64>,
+        f: &Filter,
+        k: usize,
+    ) -> SearchResult<Vec<Hit>> {
+        let exists = event_exists("t");
+        let (mut clause, mut fparams) = Self::filter_clause("t", f);
+        if let Some(event_id) = not {
+            clause.push_str(" AND t.event_id <> ?");
+            fparams.push(Value::from(event_id));
+        }
+        let few = !f.is_empty() && {
+            let sql = format!(
+                "SELECT COUNT(*) AS n FROM (SELECT 1 FROM {TABLE} t WHERE TRUE{clause} \
+                 LIMIT {}) few",
+                self.exact_rows + 1
+            );
+            self.number(sql, fparams.clone()).await? <= self.exact_rows
+        };
+        params.append(&mut fparams);
+        let distance = format!("VEC_DISTANCE_COSINE(vec, {target})");
+        if !few {
+            // The HNSW index is used only for `ORDER BY VEC_DISTANCE_COSINE … LIMIT`,
+            // so over-fetch the nearest set, then apply the metadata filter +
+            // final LIMIT in the outer query.
+            let inner_k = k * OVERSAMPLE + usize::from(not.is_some());
+            let sql = format!(
+                "SELECT event_id, monitor_id, ts, snippet, 1 - dist AS score FROM (
+                   SELECT event_id, monitor_id, ts, classes, `text` AS snippet, {distance} AS dist
+                   FROM {TABLE} ORDER BY dist LIMIT {inner_k}
+                 ) t WHERE {exists}{clause} ORDER BY t.dist LIMIT {k}"
+            );
+            let found = hits(self.rows(sql, params.clone()).await?);
+            // `k` that match among the nearest are the nearest that match. Fewer
+            // means more can lie farther out.
+            if found.len() == k || f.is_empty() {
+                return Ok(found);
+            }
+        }
+        let sql = format!(
+            "SELECT event_id, monitor_id, ts, `text` AS snippet, 1 - {distance} AS score
+                 FROM {TABLE} t IGNORE INDEX (vec)
+                 WHERE {exists}{clause} ORDER BY score DESC LIMIT {k}"
+        );
+        Ok(hits(self.rows(sql, params).await?))
+    }
+}
+
+/// Rows of `event_id`, `monitor_id`, `ts`, `snippet` and `score`. A row without a score has
+/// nothing to do with the query.
+fn hits(rows: Vec<QueryResult>) -> Vec<Hit> {
+    rows.into_iter()
+        .filter_map(|r| {
+            let score: f64 = r.try_get("", "score").ok()?;
+            Some(Hit {
+                event_id: r.try_get("", "event_id").ok()?,
+                monitor_id: r.try_get("", "monitor_id").ok()?,
+                score: score as f32,
+                ts: r.try_get("", "ts").ok()?,
+                snippet: r.try_get("", "snippet").unwrap_or_default(),
+            })
+        })
+        .collect()
 }
 
 #[async_trait]
@@ -126,28 +264,32 @@ impl VectorStore for MariaDbVectorStore {
         self.db
             .execute_raw(self.st(sql, vec![]))
             .await
-            .map_err(|e| SearchError::Store(e.to_string()))?;
+            .map_err(store_err)?;
+        // One that was there keeps the width it has, "vector(384)".
+        let sql = "SELECT CAST(REGEXP_SUBSTR(COLUMN_TYPE, '[0-9]+') AS SIGNED) AS n \
+                   FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() \
+                   AND TABLE_NAME = ? AND COLUMN_NAME = 'vec'";
+        let found = self
+            .number(sql.to_string(), vec![Value::from(TABLE)])
+            .await?;
+        if found != u64::from(self.dim) {
+            return Err(SearchError::Width {
+                found,
+                wanted: self.dim,
+            });
+        }
         Ok(())
     }
 
     async fn upsert(&self, items: &[UpsertItem]) -> SearchResult<()> {
         for item in items {
-            // Replace any existing row for this (event_id, kind) — keeps one row
-            // per event/kind without relying on VALUES() semantics over VECTOR.
-            if item.event_id != 0 {
-                self.db
-                    .execute_raw(self.st(
-                        format!("DELETE FROM {TABLE} WHERE event_id = ? AND kind = ?"),
-                        vec![Value::from(item.event_id), Value::from(item.kind.as_str())],
-                    ))
-                    .await
-                    .map_err(|e| SearchError::Store(e.to_string()))?;
-            }
+            // One statement, so that two writers of the same event (its ingest and
+            // the backfill, or two servers) can't collide on the unique key.
             let event_id = (item.event_id != 0).then_some(item.event_id);
             self.db
                 .execute_raw(self.st(
                     format!(
-                        "INSERT INTO {TABLE} \
+                        "REPLACE INTO {TABLE} \
                          (event_id, monitor_id, ts, kind, classes, vec, `text`, created_at) \
                          VALUES (?, ?, ?, ?, ?, VEC_FromText(?), ?, UTC_TIMESTAMP())"
                     ),
@@ -156,64 +298,27 @@ impl VectorStore for MariaDbVectorStore {
                         Value::from(item.monitor_id),
                         Value::from(item.ts),
                         Value::from(item.kind.as_str()),
-                        Value::from(item.classes.join(" ")),
+                        Value::from(class_list(&item.classes)),
                         Value::from(Self::vec_text(&item.vec)),
                         Value::from(item.text.clone()),
                     ],
                 ))
                 .await
-                .map_err(|e| SearchError::Store(e.to_string()))?;
+                .map_err(store_err)?;
         }
         Ok(())
     }
 
     async fn search(&self, q: &Embedding, f: &Filter, k: usize) -> SearchResult<Vec<Hit>> {
-        // The HNSW index is used only for `ORDER BY VEC_DISTANCE_COSINE … LIMIT`,
-        // and it post-filters, so over-fetch the nearest set then apply the
-        // metadata filter + final LIMIT in the outer query.
-        let inner_k = k * OVERSAMPLE;
-        let exists = event_exists("t");
-        let (clause, mut fparams) = Self::filter_clause("t", f);
-
-        let sql = format!(
-            "SELECT event_id, ts, snippet, dist FROM (
-               SELECT event_id, monitor_id, ts, classes, `text` AS snippet,
-                      VEC_DISTANCE_COSINE(vec, VEC_FromText(?)) AS dist
-               FROM {TABLE} ORDER BY dist LIMIT {inner_k}
-             ) t WHERE {exists}{clause} ORDER BY t.dist LIMIT {k}"
-        );
-        let mut params = vec![Value::from(Self::vec_text(q))];
-        params.append(&mut fparams);
-
-        let rows = self
-            .db
-            .query_all_raw(self.st(sql, params))
-            .await
-            .map_err(|e| SearchError::Store(e.to_string()))?;
-
-        Ok(rows
-            .into_iter()
-            .filter_map(|r| {
-                let event_id: u64 = r.try_get("", "event_id").ok()?;
-                let ts: i64 = r.try_get("", "ts").ok()?;
-                let dist: f64 = r.try_get("", "dist").ok()?;
-                let snippet: String = r.try_get("", "snippet").unwrap_or_default();
-                Some(Hit {
-                    event_id,
-                    // Cosine distance → similarity score (1 = identical).
-                    score: (1.0 - dist) as f32,
-                    ts,
-                    snippet,
-                })
-            })
-            .collect())
+        let target = vec![Value::from(Self::vec_text(q))];
+        self.nearest("VEC_FromText(?)", target, None, f, k).await
     }
 
     async fn fts(&self, query: &str, f: &Filter, k: usize) -> SearchResult<Vec<Hit>> {
         let (clause, mut fparams) = Self::filter_clause("", f);
         let exists = event_exists(TABLE);
         let sql = format!(
-            "SELECT event_id, ts, `text` AS snippet,
+            "SELECT event_id, monitor_id, ts, `text` AS snippet,
                     MATCH(`text`) AGAINST(? IN NATURAL LANGUAGE MODE) AS score
              FROM {TABLE}
              WHERE {exists}
@@ -222,83 +327,127 @@ impl VectorStore for MariaDbVectorStore {
         );
         let mut params = vec![Value::from(query), Value::from(query)];
         params.append(&mut fparams);
-
-        let rows = self
-            .db
-            .query_all_raw(self.st(sql, params))
-            .await
-            .map_err(|e| SearchError::Store(e.to_string()))?;
-
-        Ok(rows
-            .into_iter()
-            .filter_map(|r| {
-                let event_id: u64 = r.try_get("", "event_id").ok()?;
-                let ts: i64 = r.try_get("", "ts").ok()?;
-                let score: f64 = r.try_get("", "score").unwrap_or(0.0);
-                let snippet: String = r.try_get("", "snippet").unwrap_or_default();
-                Some(Hit {
-                    event_id,
-                    score: score as f32,
-                    ts,
-                    snippet,
-                })
-            })
-            .collect())
+        Ok(hits(self.rows(sql, params).await?))
     }
 
     async fn similar(&self, event_id: u64, f: &Filter, k: usize) -> SearchResult<Vec<Hit>> {
-        // ANN against the stored vector of `event_id`, excluding itself. The
-        // index needs ORDER BY VEC_DISTANCE … LIMIT, so over-fetch then filter.
-        let inner_k = k * OVERSAMPLE + 1; // +1 for self
-        let exists = event_exists("t");
-        let (clause, mut fparams) = Self::filter_clause("t", f);
+        let target = format!("(SELECT vec FROM {TABLE} WHERE event_id = ? LIMIT 1)");
+        let params = vec![Value::from(event_id)];
+        self.nearest(&target, params, Some(event_id), f, k).await
+    }
 
+    async fn recent(&self, f: &Filter, k: usize) -> SearchResult<Vec<Hit>> {
+        let (clause, params) = Self::filter_clause("", f);
+        let exists = event_exists(TABLE);
         let sql = format!(
-            "SELECT event_id, ts, snippet, dist FROM (
-               SELECT event_id, monitor_id, ts, classes, `text` AS snippet,
-                      VEC_DISTANCE_COSINE(vec, (SELECT vec FROM {TABLE} WHERE event_id = ? LIMIT 1)) AS dist
-               FROM {TABLE} ORDER BY dist LIMIT {inner_k}
-             ) t WHERE {exists} AND t.event_id <> ?{clause}
-             ORDER BY t.dist LIMIT {k}"
+            "SELECT event_id, monitor_id, ts, `text` AS snippet, 1E0 AS score FROM {TABLE}
+             WHERE {exists}{clause} ORDER BY ts DESC, event_id DESC LIMIT {k}"
         );
-        let mut params = vec![Value::from(event_id), Value::from(event_id)];
-        params.append(&mut fparams);
-
-        let rows = self
-            .db
-            .query_all_raw(self.st(sql, params))
-            .await
-            .map_err(|e| SearchError::Store(e.to_string()))?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|r| {
-                let event_id: u64 = r.try_get("", "event_id").ok()?;
-                let ts: i64 = r.try_get("", "ts").ok()?;
-                let dist: f64 = r.try_get("", "dist").ok()?;
-                let snippet: String = r.try_get("", "snippet").unwrap_or_default();
-                Some(Hit {
-                    event_id,
-                    score: (1.0 - dist) as f32,
-                    ts,
-                    snippet,
-                })
-            })
-            .collect())
+        Ok(hits(self.rows(sql, params).await?))
     }
 
     async fn count(&self, f: &Filter) -> SearchResult<u64> {
+        if !f.has_classes() {
+            // Only events with text or detections have a row, and all are asked for.
+            let mut clause = String::new();
+            let mut params = Vec::new();
+            if !f.monitor_ids.is_empty() {
+                let places = vec!["?"; f.monitor_ids.len()].join(",");
+                clause.push_str(&format!(" AND MonitorId IN ({places})"));
+                params.extend(f.monitor_ids.iter().map(|id| Value::from(*id)));
+            }
+            for (bound, op) in [(f.from, ">="), (f.to, "<=")] {
+                if let Some(at) = bound.and_then(|s| jiff::Timestamp::from_second(s).ok()) {
+                    clause.push_str(&format!(" AND StartDateTime {op} ?"));
+                    params.push(Value::from(crate::util::utc_to_datetime(at)));
+                }
+            }
+            let sql = format!("SELECT COUNT(*) AS n FROM Events WHERE TRUE{clause}");
+            return self.number(sql, params).await;
+        }
         let (clause, params) = Self::filter_clause("", f);
         let exists = event_exists(TABLE);
         let sql =
-            format!("SELECT COUNT(DISTINCT event_id) AS c FROM {TABLE} WHERE {exists}{clause}");
-        let row = self
-            .db
-            .query_one_raw(self.st(sql, params))
+            format!("SELECT COUNT(DISTINCT event_id) AS n FROM {TABLE} WHERE {exists}{clause}");
+        self.number(sql, params).await
+    }
+
+    async fn set_classes(&self, event_id: u64, classes: &[String]) -> SearchResult<bool> {
+        let sql = format!("SELECT COUNT(*) AS n FROM {TABLE} WHERE event_id = ?");
+        if self.number(sql, vec![Value::from(event_id)]).await? == 0 {
+            return Ok(false);
+        }
+        self.db
+            .execute_raw(self.st(
+                format!("UPDATE {TABLE} SET classes = ? WHERE event_id = ?"),
+                vec![Value::from(class_list(classes)), Value::from(event_id)],
+            ))
             .await
-            .map_err(|e| SearchError::Store(e.to_string()))?
-            .ok_or_else(|| SearchError::Store("count returned no row".into()))?;
-        let c: i64 = row.try_get("", "c").unwrap_or(0);
-        Ok(c.max(0) as u64)
+            .map_err(store_err)?;
+        Ok(true)
+    }
+
+    async fn unindexed(&self, before: u64, since: Option<i64>) -> SearchResult<EventPage> {
+        let mut clause = String::new();
+        let mut params = vec![Value::from(before)];
+        if let Some(since) = since.and_then(|s| jiff::Timestamp::from_second(s).ok()) {
+            clause.push_str(" AND StartDateTime >= ?");
+            params.push(Value::from(crate::util::utc_to_datetime(since)));
+        }
+        let page = format!(
+            "SELECT CAST(COALESCE(MIN(Id), 0) AS SIGNED) AS n FROM \
+             (SELECT Id FROM Events WHERE Id < ?{clause} ORDER BY Id DESC LIMIT {EVENT_PAGE}) page"
+        );
+        let oldest = self.number(page, params).await?;
+        if oldest == 0 {
+            return Ok(EventPage::default());
+        }
+        let sql = format!(
+            "SELECT e.Id AS event_id, e.MonitorId AS monitor_id, e.StartDateTime AS start, \
+                    e.Notes AS notes, \
+                    (SELECT GROUP_CONCAT(g.Name SEPARATOR '\n') FROM Events_Tags et \
+                     JOIN Tags g ON g.Id = et.TagId WHERE et.EventId = e.Id) AS tags \
+             FROM Events e \
+             WHERE e.Id >= ? AND e.Id < ? AND {HAS_TEXT} \
+               AND NOT EXISTS (SELECT 1 FROM {TABLE} v WHERE v.event_id = e.Id) \
+             ORDER BY e.Id DESC"
+        );
+        let rows = self
+            .rows(sql, vec![Value::from(oldest), Value::from(before)])
+            .await?;
+        let events = rows
+            .into_iter()
+            .map(|r| {
+                let start: sea_orm::prelude::DateTime = r.try_get("", "start")?;
+                let tags: Option<String> = r.try_get("", "tags")?;
+                Ok(EventText {
+                    event_id: r.try_get("", "event_id")?,
+                    monitor_id: r.try_get("", "monitor_id")?,
+                    ts: crate::util::datetime_to_utc(start).as_second(),
+                    text: r.try_get("", "notes")?,
+                    tags: tags
+                        .unwrap_or_default()
+                        .lines()
+                        .map(|t| t.trim().to_lowercase())
+                        .filter(|t| !t.is_empty())
+                        .collect(),
+                })
+            })
+            .collect::<Result<_, sea_orm::DbErr>>()
+            .map_err(store_err)?;
+        Ok(EventPage {
+            events,
+            next: Some(oldest),
+        })
+    }
+
+    async fn coverage(&self) -> SearchResult<(u64, u64)> {
+        let sql = format!("SELECT COUNT(*) AS n FROM Events e WHERE {HAS_TEXT}");
+        let indexed = format!("{sql} AND EXISTS (SELECT 1 FROM {TABLE} v WHERE v.event_id = e.Id)");
+        Ok((
+            self.number(sql, vec![]).await?,
+            self.number(indexed, vec![]).await?,
+        ))
     }
 
     async fn prune(&self) -> SearchResult<u64> {
@@ -312,20 +461,13 @@ impl VectorStore for MariaDbVectorStore {
                 .db
                 .execute_raw(self.st(sql.as_str(), vec![]))
                 .await
-                .map_err(|e| SearchError::Store(e.to_string()))?
+                .map_err(store_err)?
                 .rows_affected();
             total += deleted;
             if deleted < PRUNE_BATCH {
                 return Ok(total);
             }
         }
-    }
-
-    async fn rebuild(&self) -> SearchResult<()> {
-        // Re-embedding from Events/descriptions needs the embedding provider,
-        // wired in the embed-at-ingest phase. The schema is created here; rebuild
-        // is a no-op until then.
-        self.ensure_schema().await
     }
 
     fn backend(&self) -> &'static str {
@@ -351,14 +493,16 @@ mod tests {
             from: Some(100),
             to: Some(200),
             classes: vec!["person".into()],
+            any_of: vec![vec!["car".into(), "truck".into()]],
         };
         let (clause, params) = MariaDbVectorStore::filter_clause("t", &f);
         assert!(clause.contains("t.monitor_id IN (?,?)"));
         assert!(clause.contains("t.ts >= ?"));
         assert!(clause.contains("t.ts <= ?"));
-        assert!(clause.contains("t.classes LIKE ?"));
-        // 2 monitors + from + to + 1 class = 5 params.
-        assert_eq!(params.len(), 5);
+        assert_eq!(clause.matches("FIND_IN_SET(?, t.classes)").count(), 3);
+        // 2 monitors + from + to + 3 classes, each twice.
+        assert_eq!(params.len(), 10);
+        assert_eq!(clause.matches('?').count(), params.len());
     }
 
     #[test]

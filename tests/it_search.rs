@@ -1,27 +1,35 @@
-//! Integration tests for NL/semantic event search (Phase 0).
+//! Event search against a real database.
 //!
-//! Verifies the *functional* vector-capability probe against the real DB: on a
-//! server without native `VECTOR` (the box is MySQL 8.0), `auto` must resolve to
-//! the sqlite floor and a strict `mariadb` request must disable search.
+//! The index needs MariaDB 11.8. On another server (CI has MySQL 8.0) search
+//! must be off and say why, and the tests of the index skip themselves.
 //!
 //! Requires the test database — run with:
-//!   APP_PROFILE=test-db cargo test --test it_search -- --include-ignored
+//!   APP_PROFILE=test-db cargo test --test integration it_search:: -- --include-ignored
 
 use crate::common;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
-use common::test_db::get_test_db;
+use common::fixtures::{insert_monitor, RowGuard};
+use common::test_db::{get_test_db, migrate_test_db};
 use sea_orm::{ConnectionTrait, Statement};
 use zm_api::configure::search::{BackendPref, SearchConfig, SearchEnabled};
+use zm_api::service::search::backfill::{Backfill, BackfillProgress, BackfillState, Pace};
 use zm_api::service::search::mariadb::MariaDbVectorStore;
 use zm_api::service::search::provider::{ChatProvider, EmbeddingProvider, RerankProvider};
 use zm_api::service::search::store::{
-    detect_backend, probe_mariadb_vector, Backend, EmbedKind, Embedding, Filter, UpsertItem,
+    detect_backend, probe_mariadb_vector, Backend, EmbedKind, Embedding, Filter, Hit, UpsertItem,
     VectorStore,
 };
 use zm_api::service::search::{SearchResult, SearchService};
+use zm_api::service::zmnext::EventIngestor;
+use zm_api::streaming::source::protocol::{
+    EVENT_DETECTION, EVENT_RECORDING_OPENING, EVENT_RECORDING_SAVED,
+};
+use zm_api::streaming::source::router::ControlReply;
+use zm_api::streaming::source::{MonitorEvent, MonitorEventEnvelope};
 
 #[tokio::test]
 #[ignore = "requires the test database (APP_PROFILE=test-db)"]
@@ -33,36 +41,46 @@ async fn capability_probe_resolves_backend() {
     // 8.0, so this is false.
     let native = probe_mariadb_vector(&db).await;
 
-    if native {
-        assert_eq!(
-            detect_backend(&db, BackendPref::Auto).await,
-            Backend::Mariadb
-        );
-        assert_eq!(
-            detect_backend(&db, BackendPref::Mariadb).await,
-            Backend::Mariadb
-        );
-    } else {
-        // auto falls to the universal sqlite floor; strict mariadb disables.
-        assert_eq!(
-            detect_backend(&db, BackendPref::Auto).await,
-            Backend::Sqlite
-        );
-        assert_eq!(
-            detect_backend(&db, BackendPref::Mariadb).await,
-            Backend::None
-        );
+    for pref in [BackendPref::Auto, BackendPref::Mariadb] {
+        let found = detect_backend(&db, pref).await;
+        if native {
+            assert_eq!(found, Ok(Backend::Mariadb));
+        } else {
+            let why = found.unwrap_err();
+            assert!(why.contains("MariaDB 11.8"), "{why}");
+        }
     }
-
-    // Explicit preferences never probe.
-    assert_eq!(
-        detect_backend(&db, BackendPref::Sqlite).await,
-        Backend::Sqlite
-    );
-    assert_eq!(detect_backend(&db, BackendPref::None).await, Backend::None);
+    // These never probe, and there is nothing behind them.
+    for pref in [
+        BackendPref::Sqlite,
+        BackendPref::Postgres,
+        BackendPref::None,
+    ] {
+        assert!(detect_backend(&db, pref).await.is_err());
+    }
 }
 
-/// Serializes the two tests that mutate the shared `zmnext_event_vectors` table.
+/// `auto` on a server without vectors had search on, and every search empty.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn search_is_off_with_a_reason_without_vectors() {
+    let db = Arc::new(get_test_db().await.expect("test db"));
+    let config = SearchConfig {
+        enabled: SearchEnabled::Auto,
+        backfill: false,
+        ..Default::default()
+    };
+    if probe_mariadb_vector(&db).await {
+        eprintln!("skipping: this server has vectors");
+        return;
+    }
+    let svc = SearchService::new(reqwest::Client::new(), db, config).await;
+    assert!(!svc.enabled());
+    let why = svc.off().expect("a reason");
+    assert!(why.contains("MariaDB 11.8"), "{why}");
+}
+
+/// Serializes the tests that mutate the shared `zmnext_event_vectors` table.
 /// They run in one binary (so concurrently by default) and both write/replace
 /// rows + maintain the vector index; concurrent writers can InnoDB-deadlock, so
 /// we take this lock for the duration of each.
@@ -459,4 +477,458 @@ async fn search_service_round_trip() {
 
     delete_events(&db, &SVC_EVENT_IDS).await;
     cleanup_svc_vectors(&db).await;
+}
+
+/// A store of its own tests' width, or `None` where there are no vectors.
+async fn vector_store(db: &sea_orm::DatabaseConnection) -> Option<Arc<MariaDbVectorStore>> {
+    if !probe_mariadb_vector(db).await {
+        eprintln!("skipping: the database lacks native VECTOR (need MariaDB 11.8+)");
+        return None;
+    }
+    let store = MariaDbVectorStore::new(Arc::new(get_test_db().await.unwrap()), 4);
+    store.ensure_schema().await.expect("ensure_schema");
+    Some(Arc::new(store))
+}
+
+/// Another `embed_dim`, or another model. Writes to the table would all fail.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn an_index_of_another_width_turns_search_off_with_a_reason() {
+    let _guard = TABLE_LOCK.lock().await;
+    let db = get_test_db().await.expect("test db");
+    if vector_store(&db).await.is_none() {
+        return;
+    }
+    let config = SearchConfig {
+        enabled: SearchEnabled::On,
+        embed_dim: 8,
+        backfill: false,
+        ..Default::default()
+    };
+    let svc = SearchService::new(reqwest::Client::new(), Arc::new(db), config).await;
+    let why = svc.off().expect("a reason");
+    assert!(why.contains("zmnext_event_vectors"), "{why}");
+}
+
+async fn drop_rows(db: &sea_orm::DatabaseConnection, first: u64, last: u64) {
+    for sql in [
+        format!("DELETE FROM zmnext_event_vectors WHERE event_id BETWEEN {first} AND {last}"),
+        format!("DELETE FROM Events_Tags WHERE EventId BETWEEN {first} AND {last}"),
+        format!("DELETE FROM Events WHERE Id BETWEEN {first} AND {last}"),
+    ] {
+        db.execute_unprepared(&sql).await.expect("clean up");
+    }
+}
+
+fn event_ids(hits: &[Hit]) -> Vec<u64> {
+    hits.iter().map(|h| h.event_id).collect()
+}
+
+/// The vector index knows nothing of a filter: it gave the nearest rows of all
+/// time, and the filter then left none of them.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn a_filter_finds_events_that_are_not_the_nearest_of_all() {
+    let _guard = TABLE_LOCK.lock().await;
+    let db = get_test_db().await.expect("test db");
+    let Some(store) = vector_store(&db).await else {
+        return;
+    };
+    let (first, last) = (993_001, 993_400);
+    drop_rows(&db, first, last).await;
+    let ids: Vec<u64> = (first..=last).collect();
+    insert_events(&db, &ids, 7).await;
+    // Nearly all are just what is asked for. The three of the day asked about
+    // are not as near.
+    let wanted = [993_010, 993_020, 993_030];
+    let items: Vec<UpsertItem> = ids
+        .iter()
+        .map(|id| {
+            let mut it = item(*id, vec![1.0, 0.001 * (id % 97) as f32, 0.0, 0.0], &[], "x");
+            it.monitor_id = 7;
+            it.ts = 1_000;
+            if wanted.contains(id) {
+                it.vec = Embedding(vec![0.2, 1.0, 0.0, 0.0]);
+                it.ts = 5_000;
+            }
+            it
+        })
+        .collect();
+    store.upsert(&items).await.unwrap();
+
+    let day = Filter {
+        from: Some(4_000),
+        to: Some(6_000),
+        ..Default::default()
+    };
+    // As it is, and as when more rows match than are compared outright.
+    let db2 = Arc::new(get_test_db().await.unwrap());
+    let index_first = MariaDbVectorStore::new(db2, 4).with_exact_rows(1);
+    for store in [&*store, &index_first] {
+        let hits = store
+            .search(&Embedding(vec![1.0, 0.0, 0.0, 0.0]), &day, 10)
+            .await
+            .unwrap();
+        let mut found = event_ids(&hits);
+        found.sort_unstable();
+        assert_eq!(found, wanted);
+        assert!(hits.iter().all(|h| h.monitor_id == 7));
+        let near = store.similar(993_010, &day, 10).await.unwrap();
+        assert_eq!(near.len(), 2, "{near:?}");
+    }
+    drop_rows(&db, first, last).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn a_class_is_matched_whole() {
+    let _guard = TABLE_LOCK.lock().await;
+    let db = get_test_db().await.expect("test db");
+    let Some(store) = vector_store(&db).await else {
+        return;
+    };
+    let (first, last) = (994_001, 994_003);
+    drop_rows(&db, first, last).await;
+    insert_events(&db, &[994_001, 994_002, 994_003], 8).await;
+    let v = || vec![1.0, 0.0, 0.0, 0.0];
+    let mut items = [
+        item(994_001, v(), &["dog", "person"], "a"),
+        item(994_002, v(), &["hot dog"], "b"),
+        item(994_003, v(), &["dog"], "c"),
+    ];
+    items.iter_mut().for_each(|i| i.monitor_id = 8);
+    store.upsert(&items).await.unwrap();
+    // As zm-api wrote it before.
+    db.execute_unprepared(
+        "UPDATE zmnext_event_vectors SET classes = 'car dog' WHERE event_id = 994003",
+    )
+    .await
+    .unwrap();
+
+    let with = |any_of: Vec<Vec<&str>>| Filter {
+        monitor_ids: vec![8],
+        any_of: any_of
+            .into_iter()
+            .map(|g| g.into_iter().map(String::from).collect())
+            .collect(),
+        ..Default::default()
+    };
+    for (any_of, expected) in [
+        (vec![vec!["dog"]], vec![994_003, 994_001]),
+        (vec![vec!["hot dog"]], vec![994_002]),
+        (vec![vec!["car", "person"]], vec![994_003, 994_001]),
+        (vec![vec!["dog"], vec!["person"]], vec![994_001]),
+        (vec![vec!["cat"]], vec![]),
+    ] {
+        let f = with(any_of);
+        let found = store.recent(&f, 10).await.unwrap();
+        assert_eq!(event_ids(&found), expected, "newest first, {f:?}");
+        assert_eq!(store.count(&f).await.unwrap(), expected.len() as u64);
+    }
+
+    assert!(store.set_classes(994_002, &["cat".into()]).await.unwrap());
+    assert!(!store.set_classes(994_999, &["cat".into()]).await.unwrap());
+    let cats = store.recent(&with(vec![vec!["cat"]]), 10).await.unwrap();
+    assert_eq!(event_ids(&cats), [994_002]);
+    drop_rows(&db, first, last).await;
+}
+
+fn quick_backfill(store: Arc<MariaDbVectorStore>) -> (Backfill, Arc<Mutex<BackfillProgress>>) {
+    let progress: Arc<Mutex<BackfillProgress>> = Default::default();
+    let pace = Pace {
+        rest: Duration::ZERO,
+        retry: Duration::from_millis(10),
+        again: Duration::from_secs(3600),
+    };
+    let embed = Arc::new(TestEmbed { dim: 4 });
+    (
+        Backfill::new(store, embed, pace, progress.clone()),
+        progress,
+    )
+}
+
+/// The question of the brief: events from before search was on, some with a car
+/// and some from yesterday, and "how many cars yesterday".
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn older_events_are_indexed_and_the_cars_of_yesterday_counted() {
+    let _guard = TABLE_LOCK.lock().await;
+    let db = get_test_db().await.expect("test db");
+    let Some(store) = vector_store(&db).await else {
+        return;
+    };
+    let (first, last) = (995_001, 995_020);
+    drop_rows(&db, first, last).await;
+
+    let now = jiff::Zoned::now();
+    let days_ago = |days: i64, hour: i8| {
+        now.date()
+            .checked_sub(jiff::Span::new().days(days))
+            .unwrap()
+            .at(hour, 30, 0, 0)
+            .strftime("%F %T")
+            .to_string()
+    };
+    let ended = |start: &str| format!("'{start}' + INTERVAL 10 SECOND");
+    let events: Vec<(u64, String, String, Option<&str>)> = [
+        (995_001, days_ago(1, 8), Some("A red car stops at the gate")),
+        (995_002, days_ago(1, 23), Some("Two cars pass")),
+        (995_003, days_ago(1, 9), Some("a man walks his dog")),
+        (995_004, days_ago(2, 9), Some("a car")),
+        (995_005, days_ago(1, 10), Some("  \n")),
+        (995_006, days_ago(1, 11), None),
+        (995_007, days_ago(1, 12), Some("Motion: Driveway")),
+    ]
+    .into_iter()
+    .map(|(id, start, notes)| {
+        let end = ended(&start);
+        (id, start, end, notes)
+    })
+    // Not over yet.
+    .chain([(
+        995_008,
+        days_ago(1, 13),
+        "NULL".into(),
+        Some("a car arrives"),
+    )])
+    .collect();
+    for (id, start, end, notes) in &events {
+        let notes = notes.map_or("NULL".into(), |n| format!("'{n}'"));
+        db.execute_unprepared(&format!(
+            "REPLACE INTO Events (Id, MonitorId, Name, Cause, StateId, StartDateTime, \
+             EndDateTime, Notes) VALUES ({id}, 9, 'search', 'test', 1, '{start}', {end}, {notes})"
+        ))
+        .await
+        .expect("insert event");
+    }
+    // A detector tagged this one, and wrote no more than where.
+    db.execute_unprepared("INSERT IGNORE INTO Tags (Name) VALUES ('Car')")
+        .await
+        .unwrap();
+    db.execute_unprepared(
+        "INSERT INTO Events_Tags (TagId, EventId) \
+         SELECT MIN(Id), 995007 FROM Tags WHERE Name = 'Car'",
+    )
+    .await
+    .unwrap();
+
+    let todo = store.unindexed(last + 1, None).await.unwrap();
+    let mine: Vec<u64> = todo
+        .events
+        .iter()
+        .map(|e| e.event_id)
+        .filter(|id| *id >= first)
+        .collect();
+    assert_eq!(mine, [995_007, 995_004, 995_003, 995_002, 995_001]);
+
+    // One is done already, as after a restart in the middle.
+    let before = store.coverage().await.unwrap();
+    store
+        .upsert(&[item(995_003, vec![1.0; 4], &["person"], "already here")])
+        .await
+        .unwrap();
+    assert_eq!(store.coverage().await.unwrap(), (before.0, before.1 + 1));
+
+    let (backfill, progress) = quick_backfill(store.clone());
+    backfill.run(None).await;
+    let p = progress.lock().unwrap().clone();
+    assert_eq!(p.state, BackfillState::Done, "{p:?}");
+    assert!(p.total >= 5 && p.indexed >= 5, "{p:?}");
+    let left = store.unindexed(last + 1, None).await.unwrap();
+    assert!(
+        left.events.iter().all(|e| e.event_id < first),
+        "{:?}",
+        left.events
+    );
+
+    let mine = Filter {
+        monitor_ids: vec![9],
+        ..Default::default()
+    };
+    let cfg = SearchConfig {
+        enabled: SearchEnabled::On,
+        embed_dim: 4,
+        ..Default::default()
+    };
+    let svc = SearchService::with_components(
+        cfg,
+        Backend::Mariadb,
+        store.clone(),
+        Arc::new(TestEmbed { dim: 4 }),
+        Arc::new(TestRerank),
+        Arc::new(TestChat),
+    );
+    let out = svc
+        .answer("how many cars yesterday", &mine, 10)
+        .await
+        .unwrap();
+    assert_eq!(event_ids(&out.citations), [995_002, 995_007, 995_001]);
+    assert_eq!(out.count, Some(3));
+    assert_eq!(out.understood.unwrap().summary, "cars, yesterday");
+    // Also those with no words, which the index doesn't have.
+    let out = svc
+        .answer("how many events yesterday", &mine, 10)
+        .await
+        .unwrap();
+    assert_eq!(out.count, Some(7));
+    let kept = svc.answer("how many dogs", &mine, 10).await.unwrap();
+    assert_eq!(kept.count, Some(0), "the row that was there was left alone");
+    drop_rows(&db, first, last).await;
+}
+
+/// Nothing described this event, but the detector knew what was in it.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn an_event_without_a_description_is_found_by_its_objects() {
+    let _guard = TABLE_LOCK.lock().await;
+    let db = get_test_db().await.expect("test db");
+    let Some(store) = vector_store(&db).await else {
+        return;
+    };
+    drop_rows(&db, 996_001, 996_002).await;
+    insert_events(&db, &[996_001, 996_002], 10).await;
+    let cfg = SearchConfig {
+        enabled: SearchEnabled::On,
+        embed_dim: 4,
+        ..Default::default()
+    };
+    let svc = SearchService::with_components(
+        cfg,
+        Backend::Mariadb,
+        store,
+        Arc::new(TestEmbed { dim: 4 }),
+        Arc::new(TestRerank),
+        Arc::new(TestChat),
+    );
+    let labels = || vec!["car".to_string(), "person".to_string()];
+    svc.index_classes(996_001, 10, 1_000, labels())
+        .await
+        .unwrap();
+    // This one was described when only the person was seen.
+    svc.index_text(996_002, 10, 2_000, vec!["person".into()], "a man".into())
+        .await
+        .unwrap();
+    svc.index_classes(996_002, 10, 2_000, labels())
+        .await
+        .unwrap();
+    let mine = Filter {
+        monitor_ids: vec![10],
+        ..Default::default()
+    };
+    let out = svc.answer("how many cars", &mine, 10).await.unwrap();
+    assert_eq!(out.count, Some(2));
+    let snippets: Vec<&str> = out.citations.iter().map(|h| h.snippet.as_str()).collect();
+    assert_eq!(snippets, ["a man", "car, person"]);
+    drop_rows(&db, 996_001, 996_002).await;
+}
+
+/// Keeps what is indexed, on any database.
+#[derive(Default)]
+struct Indexed(Mutex<Vec<UpsertItem>>);
+
+#[async_trait]
+impl VectorStore for Indexed {
+    async fn ensure_schema(&self) -> SearchResult<()> {
+        Ok(())
+    }
+    async fn upsert(&self, items: &[UpsertItem]) -> SearchResult<()> {
+        self.0.lock().unwrap().extend_from_slice(items);
+        Ok(())
+    }
+    async fn search(&self, _: &Embedding, _: &Filter, _: usize) -> SearchResult<Vec<Hit>> {
+        Ok(vec![])
+    }
+    async fn fts(&self, _: &str, _: &Filter, _: usize) -> SearchResult<Vec<Hit>> {
+        Ok(vec![])
+    }
+    async fn similar(&self, _: u64, _: &Filter, _: usize) -> SearchResult<Vec<Hit>> {
+        Ok(vec![])
+    }
+    async fn count(&self, _: &Filter) -> SearchResult<u64> {
+        Ok(0)
+    }
+    fn backend(&self) -> &'static str {
+        "memory"
+    }
+}
+
+/// A recording ends and no model ever described it.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn a_recording_that_ends_is_indexed_by_what_was_detected() {
+    let db = get_test_db().await.expect("test db");
+    migrate_test_db(&db).await;
+    let monitor = insert_monitor(&db, "search_labels").await.unwrap().id;
+    let _guard = RowGuard::monitor(monitor);
+    db.execute_unprepared(&format!(
+        "UPDATE Monitors SET Recording = 'Always' WHERE Id = {monitor}"
+    ))
+    .await
+    .unwrap();
+    let store = Arc::new(Indexed::default());
+    let cfg = SearchConfig {
+        enabled: SearchEnabled::On,
+        embed_dim: 4,
+        ..Default::default()
+    };
+    let svc = SearchService::with_components(
+        cfg,
+        Backend::Mariadb,
+        store.clone(),
+        Arc::new(TestEmbed { dim: 4 }),
+        Arc::new(TestRerank),
+        Arc::new(TestChat),
+    );
+    let ingestor = EventIngestor::new(
+        Arc::new(db.clone()),
+        Default::default(),
+        Default::default(),
+        Some(Arc::new(svc)),
+    );
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    let task = tokio::spawn(ingestor.run(rx));
+    let start = jiff::Timestamp::now().as_second() - 60;
+    for (code, after, detail) in [
+        (EVENT_RECORDING_OPENING, 0, r#"{"clip_token":"s1"}"#),
+        (
+            EVENT_DETECTION,
+            5,
+            r#"{"objects":[{"label":"Car","confidence":0.9,"x":1,"y":1,"w":9,"h":9}]}"#,
+        ),
+        (
+            EVENT_RECORDING_SAVED,
+            20,
+            r#"{"clip_token":"s1","path":"/nowhere/s1.mp4","duration":20}"#,
+        ),
+    ] {
+        tx.send(MonitorEventEnvelope {
+            monitor_id: monitor,
+            event: MonitorEvent {
+                code,
+                wall_clock_us: Some((start + after) as u64 * 1_000_000),
+                json_detail: Some(detail.into()),
+                ..Default::default()
+            },
+            reply: ControlReply::detached(),
+        })
+        .await
+        .unwrap();
+    }
+    drop(tx);
+    task.await.unwrap();
+    for _ in 0..100 {
+        if !store.0.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let rows = store.0.lock().unwrap().clone();
+    db.execute_unprepared(&format!("DELETE FROM Events WHERE MonitorId = {monitor}"))
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].monitor_id, monitor);
+    assert_eq!(rows[0].ts, start);
+    assert_eq!(rows[0].classes, ["car"]);
+    assert_eq!(rows[0].text, "car");
 }

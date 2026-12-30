@@ -3,8 +3,8 @@
 //! One trait, several engine-specific impls (each hides its non-portable vector
 //! SQL). The backend is chosen at startup by a **functional capability probe**
 //! (not a version string), so a fork/patched server is detected correctly.
-//! Today the box is MySQL 8.0 (no native `VECTOR`), so `auto` resolves to
-//! sqlite-vec; MariaDB-native / pgvector are future backends behind the trait.
+//! MariaDB's native `VECTOR` is the only one built. On another database search
+//! is off, with a reason to show.
 
 use async_trait::async_trait;
 use sea_orm::{ConnectionTrait, DatabaseConnection, Statement};
@@ -55,16 +55,53 @@ pub struct Filter {
     pub monitor_ids: Vec<u32>,
     pub from: Option<i64>,
     pub to: Option<i64>,
+    /// An event needs all of these.
     pub classes: Vec<String>,
+    /// And at least one of each group here.
+    pub any_of: Vec<Vec<String>>,
+}
+
+impl Filter {
+    pub fn is_empty(&self) -> bool {
+        self.monitor_ids.is_empty()
+            && self.from.is_none()
+            && self.to.is_none()
+            && !self.has_classes()
+    }
+
+    pub fn has_classes(&self) -> bool {
+        !self.classes.is_empty() || !self.any_of.is_empty()
+    }
 }
 
 /// One retrieved event.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hit {
     pub event_id: u64,
+    pub monitor_id: u32,
     pub score: f32,
     pub ts: i64,
     pub snippet: String,
+}
+
+/// An event with text that is not in the index.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EventText {
+    pub event_id: u64,
+    pub monitor_id: u32,
+    /// When it started, epoch seconds.
+    pub ts: i64,
+    pub text: String,
+    /// The names of its tags.
+    pub tags: Vec<String>,
+}
+
+/// One step of a walk over the events, newest first.
+#[derive(Debug, Clone, Default)]
+pub struct EventPage {
+    pub events: Vec<EventText>,
+    /// Where the next step starts, or `None` after the oldest event.
+    pub next: Option<u64>,
 }
 
 /// A pluggable vector index. Impls keep all engine-specific SQL internal.
@@ -82,16 +119,31 @@ pub trait VectorStore: Send + Sync {
     /// itself), so the vector never round-trips through the app.
     async fn similar(&self, event_id: u64, f: &Filter, k: usize) -> SearchResult<Vec<Hit>>;
     /// Count of distinct events matching the metadata filter (the count tool —
-    /// never let the LLM tally).
+    /// never let the LLM tally). When it names no class, that is every event,
+    /// indexed or not.
     async fn count(&self, f: &Filter) -> SearchResult<u64>;
+    /// The newest events matching the filter, for a query that says nothing else.
+    async fn recent(&self, _f: &Filter, _k: usize) -> SearchResult<Vec<Hit>> {
+        Ok(Vec::new())
+    }
+    /// Replace the classes of an event's row. `false` when it has none.
+    async fn set_classes(&self, _event_id: u64, _classes: &[String]) -> SearchResult<bool> {
+        Ok(false)
+    }
+    /// The finished events that have text and no row, among the next few older
+    /// than `before` and started at `since` or later.
+    async fn unindexed(&self, _before: u64, _since: Option<i64>) -> SearchResult<EventPage> {
+        Ok(EventPage::default())
+    }
+    /// How many finished events have text, and how many of those have a row.
+    async fn coverage(&self) -> SearchResult<(u64, u64)> {
+        Ok((0, 0))
+    }
     /// Drop the rows of events that are gone, and say how many. Searches skip
     /// them already.
     async fn prune(&self) -> SearchResult<u64> {
         Ok(0)
     }
-    /// Re-embed from `Events`/descriptions (used after a backend switch — the
-    /// index is derived, so switching backends is a rebuild, not a migration).
-    async fn rebuild(&self) -> SearchResult<()>;
     /// Backend name for logs / `/search` diagnostics.
     fn backend(&self) -> &'static str;
 }
@@ -117,36 +169,35 @@ impl Backend {
     }
 }
 
-/// Pure backend decision given the configured preference and probe results.
-/// Separated from the async probe so it is unit-testable without a DB.
-pub fn choose_backend(pref: BackendPref, mariadb_native: bool) -> Backend {
+/// Why search is off, in words for whoever looks at the search page.
+pub const OFF_BY_SETTING: &str = "Event search is switched off. An administrator can turn it on \
+     with enabled = \"auto\" in the [search] section of zm-api's settings.";
+const OFF_NO_VECTORS: &str = "Event search needs MariaDB 11.8 or newer. This server's database \
+     can't store the vectors it searches by.";
+const OFF_NOT_BUILT: &str = "Event search is set to a backend zm-api doesn't have. Set backend = \
+     \"auto\" in the [search] section of its settings, with MariaDB 11.8 or newer.";
+pub const OFF_NO_INDEX: &str = "Event search is off because its index could not be created in the \
+     database. zm-api's log says why.";
+pub const OFF_OTHER_WIDTH: &str = "Event search is off because its index was made for another \
+     embed_dim than the one in the [search] section of zm-api's settings. Set that back, or drop \
+     the table zmnext_event_vectors and restart zm-api to index the events again.";
+
+/// Pure backend decision given the configured preference and probe results, or
+/// why there is none. Separated from the async probe so it is unit-testable
+/// without a DB.
+pub fn choose_backend(pref: BackendPref, mariadb_native: bool) -> Result<Backend, &'static str> {
     match pref {
-        BackendPref::None => Backend::None,
-        BackendPref::Sqlite => Backend::Sqlite,
-        // Strict requests disable search when the capability is absent.
-        BackendPref::Mariadb => {
-            if mariadb_native {
-                Backend::Mariadb
-            } else {
-                Backend::None
-            }
-        }
-        // Postgres is a future backend; treat a strict request as not-yet-usable.
-        BackendPref::Postgres => Backend::None,
-        // Auto: prefer native MariaDB `VECTOR`, else the universal sqlite floor.
-        BackendPref::Auto => {
-            if mariadb_native {
-                Backend::Mariadb
-            } else {
-                Backend::Sqlite
-            }
-        }
+        BackendPref::None => Err(OFF_BY_SETTING),
+        BackendPref::Auto | BackendPref::Mariadb if mariadb_native => Ok(Backend::Mariadb),
+        BackendPref::Auto | BackendPref::Mariadb => Err(OFF_NO_VECTORS),
+        // Future backends. Taking one for usable had search on and always empty.
+        BackendPref::Sqlite | BackendPref::Postgres => Err(OFF_NOT_BUILT),
     }
 }
 
 /// Functionally probe the already-connected DB for native `VECTOR` support
-/// (MariaDB 11.8+ / MySQL 9+). Tests the native vector **functions** with a
-/// self-contained `SELECT` rather than a version string (so forks/distro patches
+/// (MariaDB 11.8+; MySQL 9 has the type but not the functions). Tests the
+/// native vector **functions** with a self-contained `SELECT` rather than a version string (so forks/distro patches
 /// are detected) — and rather than a temp table, which is unreliable here because
 /// sea-orm's `DatabaseConnection` is a *pool*: `CREATE`/`DROP` can land on
 /// different connections, leaving a lingering connection-scoped table that breaks
@@ -162,7 +213,10 @@ pub async fn probe_mariadb_vector(db: &DatabaseConnection) -> bool {
 
 /// Resolve the backend: probe the DB (when `auto`/`mariadb`) and apply
 /// [`choose_backend`].
-pub async fn detect_backend(db: &DatabaseConnection, pref: BackendPref) -> Backend {
+pub async fn detect_backend(
+    db: &DatabaseConnection,
+    pref: BackendPref,
+) -> Result<Backend, &'static str> {
     let needs_probe = matches!(pref, BackendPref::Auto | BackendPref::Mariadb);
     let mariadb_native = needs_probe && probe_mariadb_vector(db).await;
     choose_backend(pref, mariadb_native)
@@ -192,9 +246,6 @@ impl VectorStore for NullVectorStore {
     async fn count(&self, _f: &Filter) -> SearchResult<u64> {
         Ok(0)
     }
-    async fn rebuild(&self) -> SearchResult<()> {
-        Ok(())
-    }
     fn backend(&self) -> &'static str {
         "none"
     }
@@ -206,17 +257,29 @@ mod tests {
 
     #[test]
     fn choose_backend_honours_preference() {
-        // Auto prefers native MariaDB, else falls to the sqlite floor.
-        assert_eq!(choose_backend(BackendPref::Auto, true), Backend::Mariadb);
-        assert_eq!(choose_backend(BackendPref::Auto, false), Backend::Sqlite);
-        // Strict requests disable search when the capability is absent.
-        assert_eq!(choose_backend(BackendPref::Mariadb, true), Backend::Mariadb);
-        assert_eq!(choose_backend(BackendPref::Mariadb, false), Backend::None);
-        // Sqlite is always available; None is explicit off.
-        assert_eq!(choose_backend(BackendPref::Sqlite, false), Backend::Sqlite);
-        assert_eq!(choose_backend(BackendPref::None, true), Backend::None);
-        // Postgres is a future backend.
-        assert_eq!(choose_backend(BackendPref::Postgres, true), Backend::None);
+        assert_eq!(
+            choose_backend(BackendPref::Auto, true),
+            Ok(Backend::Mariadb)
+        );
+        assert_eq!(
+            choose_backend(BackendPref::Mariadb, true),
+            Ok(Backend::Mariadb)
+        );
+        assert_eq!(choose_backend(BackendPref::None, true), Err(OFF_BY_SETTING));
+    }
+
+    /// `auto` used to fall back to sqlite, which isn't built: search was on and
+    /// found nothing.
+    #[test]
+    fn without_a_backend_that_is_built_search_is_off_and_says_why() {
+        for pref in [BackendPref::Auto, BackendPref::Mariadb] {
+            assert_eq!(choose_backend(pref, false), Err(OFF_NO_VECTORS));
+        }
+        for pref in [BackendPref::Sqlite, BackendPref::Postgres] {
+            for native in [true, false] {
+                assert_eq!(choose_backend(pref, native), Err(OFF_NOT_BUILT));
+            }
+        }
     }
 
     #[tokio::test]

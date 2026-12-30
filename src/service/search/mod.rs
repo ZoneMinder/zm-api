@@ -2,14 +2,15 @@
 //!
 //! zm-next emits the analysis (descriptions, detections); zm-api **owns
 //! persistence + retrieval + the HTTP API**. Per-event embeddings are indexed
-//! into a runtime-selected [`store::VectorStore`] (sqlite-vec today, MariaDB
-//! native `VECTOR` / pgvector later behind the same trait). All model inference
-//! is **external local HTTP** — embeddings, rerank, and the query-router LLM are
-//! chosen by URL, never in-process ONNX.
+//! into a [`store::VectorStore`], which is MariaDB's native `VECTOR` today.
+//! Without it search is off, and [`SearchService::off`] says why. All model
+//! inference is **external local HTTP** — embeddings, rerank, and the LLM that
+//! words the answer are chosen by URL, never in-process ONNX.
 //!
-//! Phase 0 wires the abstraction, the capability probe, config and the disabled
-//! [`NullVectorStore`]; the concrete backends + providers land in later phases.
+//! What a query says about time and objects is read by rules
+//! ([`understand`]), and the events of before are indexed by [`backfill`].
 
+pub mod backfill;
 pub mod cite;
 pub mod fusion;
 pub mod mariadb;
@@ -17,15 +18,18 @@ pub mod provider;
 pub mod store;
 pub mod understand;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use jiff::Zoned;
 use sea_orm::DatabaseConnection;
 use tracing::{info, warn};
 
 use crate::configure::search::SearchConfig;
+use backfill::{Backfill, BackfillProgress, Pace};
 use mariadb::MariaDbVectorStore;
 use provider::{ChatProvider, EmbeddingProvider, HttpInference, RerankProvider};
 use store::{Backend, EmbedKind, Embedding, Filter, Hit, NullVectorStore, UpsertItem, VectorStore};
+use understand::{Reading, Understood};
 
 /// Errors surfaced by the search subsystem. The HTTP layer maps these to
 /// `AppError`.
@@ -40,6 +44,9 @@ pub enum SearchError {
     /// The vector backend failed.
     #[error("vector store error: {0}")]
     Store(String),
+    /// The index was made for vectors of another width.
+    #[error("the index holds vectors of {found} numbers, and embed_dim is {wanted}")]
+    Width { found: u64, wanted: u32 },
     #[error(transparent)]
     Db(#[from] sea_orm::error::DbErr),
     #[error(transparent)]
@@ -53,8 +60,40 @@ const PRUNE_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
 
 pub type SearchResult<T> = std::result::Result<T, SearchError>;
 
+/// A count that doesn't answer the question as asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApproximateCount {
+    pub count: u64,
+    /// The words it leaves out of account.
+    pub ignored: Vec<String>,
+    /// Older events that it would cover are not indexed yet.
+    pub indexing: bool,
+}
+
+impl ApproximateCount {
+    /// The answer to the question, which a model would give as if it were exact.
+    fn answer(&self, understood: Option<&str>) -> String {
+        let mut why = Vec::new();
+        if !self.ignored.is_empty() {
+            let words = self.ignored.join("\", \"");
+            why.push(format!(
+                "it leaves out what was not understood: \"{words}\""
+            ));
+        }
+        if self.indexing {
+            why.push("older events are still being indexed".to_string());
+        }
+        let what = understood.map_or(String::new(), |u| format!(" for \"{u}\""));
+        format!(
+            "The count{what} is {}. This is not exact, because {}.",
+            self.count,
+            why.join(", and ")
+        )
+    }
+}
+
 /// The grounded result of a `/search` query.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SearchOutcome {
     /// A grounded NL answer when the router LLM is reachable; else `None` and the
     /// caller shows the citations directly.
@@ -63,6 +102,10 @@ pub struct SearchOutcome {
     pub citations: Vec<Hit>,
     /// Exact count from the SQL count tool, for "how many …" queries.
     pub count: Option<u64>,
+    /// The count when it can't be exact, in place of `count`.
+    pub approximate: Option<ApproximateCount>,
+    /// The time and objects read from the query's words, if any.
+    pub understood: Option<Understood>,
 }
 
 /// Holds the resolved vector backend, config, and the inference providers.
@@ -74,6 +117,9 @@ pub struct SearchService {
     embed: Arc<dyn EmbeddingProvider>,
     rerank: Arc<dyn RerankProvider>,
     chat: Arc<dyn ChatProvider>,
+    /// Why there is no backend.
+    off: &'static str,
+    backfill: Arc<Mutex<BackfillProgress>>,
 }
 
 impl SearchService {
@@ -94,6 +140,8 @@ impl SearchService {
             embed,
             rerank,
             chat,
+            off: store::OFF_BY_SETTING,
+            backfill: Default::default(),
         }
     }
 
@@ -107,49 +155,58 @@ impl SearchService {
         db: Arc<DatabaseConnection>,
         config: SearchConfig,
     ) -> Self {
-        let backend = if config.is_enabled() {
-            store::detect_backend(&db, config.backend).await
-        } else {
-            Backend::None
-        };
-
-        let store: Arc<dyn VectorStore> = match backend {
-            Backend::Mariadb => Arc::new(MariaDbVectorStore::new(db.clone(), config.embed_dim)),
-            // sqlite-vec / pgvector are future backends; None = disabled.
-            _ => Arc::new(NullVectorStore),
-        };
-
-        let backend = if !matches!(backend, Backend::None) {
-            match store.ensure_schema().await {
-                Ok(()) => backend,
-                Err(e) => {
-                    warn!(
-                        "event search: ensure_schema failed on {} backend ({e}); disabling",
-                        backend.as_str()
-                    );
-                    Backend::None
+        let http = Arc::new(HttpInference::new(client, &config));
+        let mut off = store::OFF_BY_SETTING;
+        let mut backend = Backend::None;
+        let mut store: Arc<dyn VectorStore> = Arc::new(NullVectorStore);
+        if config.is_enabled() {
+            match store::detect_backend(&db, config.backend).await {
+                Ok(found) => {
+                    let index = MariaDbVectorStore::new(db.clone(), config.embed_dim);
+                    match index.ensure_schema().await {
+                        Ok(()) => {
+                            backend = found;
+                            store = Arc::new(index);
+                        }
+                        Err(e) => {
+                            warn!("event search is off: {e}");
+                            off = match e {
+                                SearchError::Width { .. } => store::OFF_OTHER_WIDTH,
+                                _ => store::OFF_NO_INDEX,
+                            };
+                        }
+                    }
+                }
+                Err(why) => {
+                    warn!("event search is off: {why}");
+                    off = why;
                 }
             }
-        } else {
-            backend
-        };
-        let store: Arc<dyn VectorStore> = if matches!(backend, Backend::None) {
-            Arc::new(NullVectorStore)
-        } else {
-            store
-        };
-
-        if !matches!(backend, Backend::None) {
-            tokio::spawn(prune_forever(store.clone()));
         }
-
-        let http = Arc::new(HttpInference::new(client, &config));
         info!(
             "event search: enabled={:?} → backend={}",
             config.enabled,
             backend.as_str()
         );
-        Self::with_components(config, backend, store, http.clone(), http.clone(), http)
+
+        let backfill: Arc<Mutex<BackfillProgress>> = Default::default();
+        if backend != Backend::None {
+            tokio::spawn(prune_forever(store.clone()));
+            if config.backfill {
+                let work = Backfill::new(
+                    store.clone(),
+                    http.clone(),
+                    Pace::default(),
+                    backfill.clone(),
+                );
+                tokio::spawn(work.run_forever());
+            }
+        }
+        Self {
+            off,
+            backfill,
+            ..Self::with_components(config, backend, store, http.clone(), http.clone(), http)
+        }
     }
 
     /// Build a disabled service synchronously (no DB probe) — for tests and the
@@ -178,6 +235,16 @@ impl SearchService {
         self.config.is_enabled() && self.backend != Backend::None
     }
 
+    /// Why search is off, for whoever wants to use it. `None` when it is on.
+    pub fn off(&self) -> Option<&'static str> {
+        (!self.enabled()).then_some(self.off)
+    }
+
+    /// How far the indexing of older events is.
+    pub fn backfill(&self) -> BackfillProgress {
+        self.backfill.lock().unwrap().clone()
+    }
+
     pub fn backend(&self) -> Backend {
         self.backend
     }
@@ -191,7 +258,8 @@ impl SearchService {
     }
 
     /// Embed an event's text and upsert it into the index (embed-at-ingest).
-    /// No-op when disabled or the text is empty.
+    /// No-op when disabled or the text is empty. An event nothing was detected
+    /// in gets the classes its text mentions.
     pub async fn index_text(
         &self,
         event_id: u64,
@@ -203,6 +271,11 @@ impl SearchService {
         if !self.enabled() || text.trim().is_empty() {
             return Ok(());
         }
+        let classes = if classes.is_empty() {
+            understand::classes_in(&text)
+        } else {
+            classes
+        };
         let vec = self
             .embed
             .embed(std::slice::from_ref(&text))
@@ -221,6 +294,39 @@ impl SearchService {
                 text,
             }])
             .await
+    }
+
+    /// Record what was detected in an event that is over, so that it is found and
+    /// counted by its objects: on the row its description has, or on one of its
+    /// own when nothing described it.
+    pub async fn index_classes(
+        &self,
+        event_id: u64,
+        monitor_id: u32,
+        ts: i64,
+        classes: Vec<String>,
+    ) -> SearchResult<()> {
+        if !self.enabled()
+            || classes.is_empty()
+            || self.store.set_classes(event_id, &classes).await?
+        {
+            return Ok(());
+        }
+        let text = classes.join(", ");
+        self.index_text(event_id, monitor_id, ts, classes, text)
+            .await
+    }
+
+    /// Read the time and object words of a query, and add them to `filter`.
+    pub fn read(&self, query: &str, filter: &Filter) -> (Reading, Filter) {
+        let reading = understand::read(query, filter, &Zoned::now());
+        let mut filter = filter.clone();
+        if let Some(u) = &reading.understood {
+            filter.from = filter.from.or(u.from);
+            filter.to = filter.to.or(u.to);
+            filter.any_of.extend(u.objects.iter().cloned());
+        }
+        (reading, filter)
     }
 
     /// Hybrid retrieval: embed the query, run vector ANN + lexical FTS over the
@@ -268,23 +374,58 @@ impl SearchService {
         self.store.similar(event_id, filter, k).await
     }
 
-    /// Answer a query: hybrid retrieval for citations, the SQL count tool for
-    /// "how many …" intents, and (when the router LLM is reachable) a grounded
-    /// NL answer over the citations. Degrades gracefully without the LLM.
+    /// Answer a query: its time and object words narrow the events, hybrid
+    /// retrieval ranks them for citations, the SQL count tool answers "how
+    /// many …" intents, and (when the router LLM is reachable) a grounded NL
+    /// answer is worded over the citations. Degrades gracefully without the LLM.
     pub async fn answer(
         &self,
         query: &str,
         filter: &Filter,
         k: usize,
     ) -> SearchResult<SearchOutcome> {
-        let citations = self.search(query, filter, k).await?;
-        let count = if is_count_query(query) {
-            Some(self.store.count(filter).await?)
-        } else {
-            None
+        if !self.enabled() {
+            return Err(SearchError::Disabled);
+        }
+        let (reading, filter) = self.read(query, filter);
+        let citations = match &reading.text {
+            Some(text) => self.search(text, &filter, k).await?,
+            // "cars yesterday" says all there is to say: list them.
+            None => self.store.recent(&filter, k).await?,
         };
-        let answer = if self.chat.available() && !citations.is_empty() {
-            self.grounded_answer(query, &citations, count).await.ok()
+        let mut count = None;
+        let mut approximate = None;
+        if understand::is_count(query) {
+            let found = self.store.count(&filter).await?;
+            let indexing = filter.has_classes() && !self.backfill().covers(filter.from);
+            if reading.ignored.is_empty() && !indexing {
+                count = Some(found);
+            } else {
+                approximate = Some(ApproximateCount {
+                    count: found,
+                    ignored: reading.ignored,
+                    indexing,
+                });
+            }
+        }
+        let told = reading.understood.as_ref().map(|u| u.summary.as_str());
+        let answer = if let Some(approximate) = &approximate {
+            Some(approximate.answer(told))
+        } else if self.chat.available() && !citations.is_empty() {
+            match self.grounded_answer(query, &citations, count, told).await {
+                Ok(answer) => {
+                    let known: Vec<u64> = citations.iter().map(|h| h.event_id).collect();
+                    let checked = cite::check(&answer, &known);
+                    if checked.as_deref() != Some(answer.trim()) {
+                        warn!("event search: the answer cited events that were not in the results; dropped");
+                    }
+                    checked
+                }
+                Err(e) => {
+                    warn!("event search: no worded answer: {e}");
+                    None
+                }
+            }
         } else {
             None
         };
@@ -292,6 +433,8 @@ impl SearchService {
             answer,
             citations,
             count,
+            approximate,
+            understood: reading.understood,
         })
     }
 
@@ -310,18 +453,30 @@ impl SearchService {
         query: &str,
         citations: &[Hit],
         count: Option<u64>,
+        understood: Option<&str>,
     ) -> SearchResult<String> {
-        let system = "You answer surveillance-event questions ONLY from the EVENTS provided. \
+        let system = "You answer surveillance-event questions ONLY from the EVENTS provided, in \
+             one to three plain sentences that say what was seen and when. \
              Cite the event id (e.g. [event 512]) for every claim. If the events don't answer \
              the question, say so. For 'how many' questions use the COUNT provided verbatim — \
              never tally the events yourself.";
-        let mut ctx = String::new();
+        let now = Zoned::now();
+        let show = "%A %d %B %Y %H:%M";
+        let mut ctx = format!("NOW: {}\n", now.strftime(show));
         if let Some(c) = count {
-            ctx.push_str(&format!("COUNT: {c}\n"));
+            let of = understood.map_or(String::new(), |u| format!(" ({u})"));
+            ctx.push_str(&format!("COUNT: {c} events{of}\n"));
         }
         ctx.push_str("EVENTS:\n");
         for h in citations {
-            ctx.push_str(&format!("[event {}] {}\n", h.event_id, h.snippet));
+            let when = jiff::Timestamp::from_second(h.ts)
+                .map(|t| {
+                    t.to_zoned(now.time_zone().clone())
+                        .strftime(show)
+                        .to_string()
+                })
+                .unwrap_or_default();
+            ctx.push_str(&format!("[event {}] {when}: {}\n", h.event_id, h.snippet));
         }
         let user = format!("{ctx}\nQUESTION: {query}");
         self.chat.complete(system, &user).await
@@ -343,12 +498,6 @@ async fn prune_forever(store: Arc<dyn VectorStore>) {
     }
 }
 
-/// Heuristic count-intent detector (the LLM router can refine this later).
-fn is_count_query(query: &str) -> bool {
-    let q = query.to_lowercase();
-    q.contains("how many") || q.contains("number of") || q.starts_with("count ")
-}
-
 #[cfg(test)]
 mod tests {
     use super::provider::mock::MockInference;
@@ -363,11 +512,14 @@ mod tests {
         ann: Vec<Hit>,
         fts: Vec<Hit>,
         count: u64,
+        /// The filters `recent` and `count` were asked with.
+        listed: Mutex<Vec<Filter>>,
     }
 
     fn hit(id: u64, snippet: &str) -> Hit {
         Hit {
             event_id: id,
+            monitor_id: 1,
             score: 0.0,
             ts: id as i64,
             snippet: snippet.to_string(),
@@ -391,11 +543,13 @@ mod tests {
         async fn similar(&self, _id: u64, _f: &Filter, _k: usize) -> SearchResult<Vec<Hit>> {
             Ok(self.ann.clone())
         }
-        async fn count(&self, _f: &Filter) -> SearchResult<u64> {
+        async fn count(&self, f: &Filter) -> SearchResult<u64> {
+            self.listed.lock().unwrap().push(f.clone());
             Ok(self.count)
         }
-        async fn rebuild(&self) -> SearchResult<()> {
-            Ok(())
+        async fn recent(&self, f: &Filter, _k: usize) -> SearchResult<Vec<Hit>> {
+            self.listed.lock().unwrap().push(f.clone());
+            Ok(self.ann.clone())
         }
         fn backend(&self) -> &'static str {
             "canned"
@@ -427,6 +581,7 @@ mod tests {
             ann: vec![hit(1, "car on driveway"), hit(2, "person at door")],
             fts: vec![hit(2, "person at door"), hit(3, "empty scene")],
             count: 7,
+            listed: Default::default(),
         };
         let svc = service(store);
         let hits = svc
@@ -443,12 +598,13 @@ mod tests {
             ann: vec![hit(1, "person at door")],
             fts: vec![hit(1, "person at door")],
             count: 42,
+            listed: Default::default(),
         };
         let svc = service(store);
         // "how many" → count tool fires; the mock chat reports unavailable so the
         // grounded answer is omitted (citations still returned).
         let out = svc
-            .answer("how many people at the door", &Filter::default(), 5)
+            .answer("how many people", &Filter::default(), 5)
             .await
             .unwrap();
         assert_eq!(out.count, Some(42));
@@ -463,10 +619,136 @@ mod tests {
         assert!(out2.count.is_none());
     }
 
+    /// "how many red cars" gave the number of cars, or of all events.
+    #[tokio::test]
+    async fn a_count_that_ignores_words_is_not_given_as_exact() {
+        let svc = |chat| SearchService {
+            chat,
+            ..service(CannedStore {
+                ann: vec![hit(1, "a red car")],
+                fts: vec![],
+                count: 10,
+                listed: Default::default(),
+            })
+        };
+        let out = svc(Arc::new(Chat("There were 10 red cars [event 1].")))
+            .answer("how many red cars", &Filter::default(), 5)
+            .await
+            .unwrap();
+        assert_eq!(out.count, None);
+        let approximate = out.approximate.unwrap();
+        assert_eq!((approximate.count, approximate.indexing), (10, false));
+        assert_eq!(approximate.ignored, ["red"]);
+        assert_eq!(
+            out.answer.as_deref(),
+            Some(
+                "The count for \"cars\" is 10. This is not exact, because it leaves out what was \
+                 not understood: \"red\"."
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_count_is_not_exact_while_events_are_still_being_indexed() {
+        let svc = service(CannedStore {
+            ann: vec![hit(1, "a car")],
+            fts: vec![],
+            count: 10,
+            listed: Default::default(),
+        });
+        *svc.backfill.lock().unwrap() = BackfillProgress {
+            state: backfill::BackfillState::Running,
+            back_to: Some(0),
+            ..Default::default()
+        };
+        let all = svc.answer("how many cars", &Filter::default(), 5).await;
+        let all = all.unwrap();
+        assert_eq!(all.count, None);
+        assert!(all.approximate.unwrap().indexing);
+        assert!(all.answer.unwrap().ends_with("still being indexed."));
+        // Those of yesterday are all done.
+        let day = svc
+            .answer("how many cars yesterday", &Filter::default(), 5)
+            .await
+            .unwrap();
+        assert_eq!((day.count, day.approximate), (Some(10), None));
+    }
+
+    /// Says what it was told to, whatever it is asked.
+    struct Chat(&'static str);
+
+    #[async_trait]
+    impl ChatProvider for Chat {
+        async fn complete(&self, _system: &str, _user: &str) -> SearchResult<String> {
+            Ok(self.0.to_string())
+        }
+    }
+
+    #[tokio::test]
+    async fn how_many_cars_yesterday_counts_the_cars_of_yesterday() {
+        let store = Arc::new(CannedStore {
+            ann: vec![hit(1, "a car")],
+            fts: vec![],
+            count: 3,
+            listed: Default::default(),
+        });
+        let svc = SearchService {
+            store: store.clone(),
+            ..service(CannedStore {
+                ann: vec![],
+                fts: vec![],
+                count: 0,
+                listed: Default::default(),
+            })
+        };
+        let out = svc
+            .answer("how many cars yesterday", &Filter::default(), 5)
+            .await
+            .unwrap();
+        assert_eq!(out.count, Some(3));
+        let understood = out.understood.unwrap();
+        assert_eq!(understood.summary, "cars, yesterday");
+        let asked = store.listed.lock().unwrap().clone();
+        assert_eq!(asked.len(), 2, "the events were listed and counted");
+        for f in asked {
+            assert_eq!(f.any_of, [["car"]]);
+            assert_eq!((f.from, f.to), (understood.from, understood.to));
+            assert!(f.from.is_some() && f.to.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_only_cites_events_that_were_found() {
+        let found = || CannedStore {
+            ann: vec![hit(1, "a red van")],
+            fts: vec![],
+            count: 0,
+            listed: Default::default(),
+        };
+        for (said, expected) in [
+            (
+                "A van came [event 1]. A thief came [event 2].",
+                Some("A van came [event 1]."),
+            ),
+            ("A thief came [event 2].", None),
+        ] {
+            let svc = SearchService {
+                chat: Arc::new(Chat(said)),
+                ..service(found())
+            };
+            let out = svc
+                .answer("a red van", &Filter::default(), 5)
+                .await
+                .unwrap();
+            assert_eq!(out.answer.as_deref(), expected);
+        }
+    }
+
     #[tokio::test]
     async fn disabled_service_rejects_search() {
         let svc = SearchService::disabled(SearchConfig::default());
         assert!(!svc.enabled());
+        assert_eq!(svc.off(), Some(store::OFF_BY_SETTING));
         assert!(matches!(
             svc.search("x", &Filter::default(), 5).await,
             Err(SearchError::Disabled)

@@ -252,6 +252,7 @@ enabled_monitors = []
 enabled = "off"        # off | auto | on  (auto = enable iff a vector backend is found)
 backend = "auto"       # auto | mariadb | none
 embed_dim = 384        # longer vectors are cut to this; shorter ones are refused
+backfill = true        # index the events that were there before search was on
 rerank = true
 # A path ending in /embeddings is OpenAI's API (llama.cpp and Ollama have
 # /v1/embeddings); anything else is Text Embeddings Inference's /embed.
