@@ -7,8 +7,8 @@ use crate::dto::response::redactions::RedactionResult;
 use crate::dto::wrappers::DateTimeWrapper;
 use crate::entity::media_jobs::Model;
 
-/// How far a running job is. Only redactions report it, and only on the server
-/// that runs them.
+/// How far a running job is. Only redactions report it. In a list of jobs, only
+/// those that run on the server that was asked.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct MediaJobProgress {
     /// `prepare`, `scan`, `preview`, `mask`, `write` or `verify`.
@@ -37,7 +37,8 @@ pub struct MediaJobResponse {
     pub progress: Option<MediaJobProgress>,
     /// For a finished redacted copy, what was covered and with which model.
     pub result: Option<RedactionResult>,
-    /// When the files of a finished redaction are deleted. This record stays.
+    /// When the files of a finished redaction are deleted, or with its event if that
+    /// is sooner. This record stays.
     pub expires_at: Option<DateTimeWrapper>,
     pub created_by: Option<u32>,
     pub created_at: DateTimeWrapper,

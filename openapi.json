@@ -5494,7 +5494,7 @@
           "Events"
         ],
         "summary": "Make a redacted copy of an event",
-        "description": "Queues a job that makes a new video with the chosen things covered. The\nrecording is not changed. When it is `done`, `result` says what was covered,\nand `GET /api/v3/events/{id}/redactions/{job_id}/video` has the copy until\n`expires_at`. A person must watch it from start to end before it leaves the\nbuilding: the detector can miss someone. If anything goes wrong the job\nfails and there is no copy.",
+        "description": "Queues a job that makes a new video with the chosen things covered. The\nrecording is not changed. When it is `done`, `result` says what was covered,\nand `GET /api/v3/events/{id}/redactions/{job_id}/video` has the copy until\n`expires_at`, or until the event is deleted. A person must watch it from start to end before it leaves the\nbuilding: the detector can miss someone. If anything goes wrong the job\nfails and there is no copy.",
         "operationId": "createEventRedaction",
         "parameters": [
           {
@@ -5551,7 +5551,7 @@
             }
           },
           "409": {
-            "description": "Still being recorded, the preview isn't done, or you have too many jobs waiting",
+            "description": "Still being recorded, a privacy zone can't be placed on this recording, the preview isn't done, or you have too many jobs waiting",
             "content": {
               "application/json": {
                 "schema": {
@@ -5594,7 +5594,7 @@
           "Events"
         ],
         "summary": "Preview an event for redaction",
-        "description": "Queues a job that looks at the whole recording and numbers the people and\nvehicles in it. Poll `GET /api/v3/events/{id}/redactions/{job_id}`. When it is\n`done`, `GET /api/v3/events/{id}/redactions/{job_id}/preview` lists them.\nIts files are deleted after a day.",
+        "description": "Queues a job that looks at the whole recording and numbers the people and\nvehicles in it. Poll `GET /api/v3/events/{id}/redactions/{job_id}`. When it is\n`done`, `GET /api/v3/events/{id}/redactions/{job_id}/preview` lists them.\nIts files are deleted after a day, and with the event.",
         "operationId": "previewEventRedaction",
         "parameters": [
           {
@@ -5631,7 +5631,7 @@
             }
           },
           "409": {
-            "description": "Still being recorded, or you have too many jobs waiting",
+            "description": "Still being recorded, a privacy zone can't be placed on this recording, or you have too many jobs waiting",
             "content": {
               "application/json": {
                 "schema": {
@@ -33189,7 +33189,7 @@
       },
       "MediaJobProgress": {
         "type": "object",
-        "description": "How far a running job is. Only redactions report it, and only on the server\nthat runs them.",
+        "description": "How far a running job is. Only redactions report it. In a list of jobs, only\nthose that run on the server that was asked.",
         "required": [
           "stage",
           "done"
@@ -33244,7 +33244,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/DateTimeWrapper",
-                "description": "When the files of a finished redaction are deleted. This record stays."
+                "description": "When the files of a finished redaction are deleted, or with its event if that\nis sooner. This record stays."
               },
               {
                 "type": "null"
