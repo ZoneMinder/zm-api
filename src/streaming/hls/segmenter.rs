@@ -192,6 +192,9 @@ pub struct HlsSegmenter {
     current_segment_audio: Vec<AudioSample>,
     /// Count of video samples processed, for the audio-params wait deadline
     video_samples_seen: u64,
+    /// The first segment that needs the init segment, so this has to be made by the
+    /// time that is finished, with sound or without.
+    init_for: u64,
     /// One-shot warning latches for non-muxable audio
     warned_non_adts: bool,
     warned_late_audio: bool,
@@ -228,6 +231,7 @@ impl HlsSegmenter {
             init_has_audio: false,
             current_segment_audio: Vec::new(),
             video_samples_seen: 0,
+            init_for: 0,
             warned_non_adts: false,
             warned_late_audio: false,
             open_limit: None,
@@ -418,6 +422,24 @@ impl HlsSegmenter {
         self.segment_start_time = None;
         self.current_segment_audio.clear();
         self.open_bytes = 0;
+        last
+    }
+
+    /// The video goes on with other parameter sets: finish the open segment, and
+    /// make another init segment. Times and segment numbers carry on.
+    pub fn start_over(&mut self, codec: VideoCodec, sets: &[Vec<u8>]) -> Option<FMP4Segment> {
+        let last = self.end_clock();
+        self.codec = codec;
+        (self.sps, self.pps, self.vps) = (None, None, None);
+        self.init_segment = None;
+        self.init_has_audio = false;
+        self.audio_params = None;
+        self.video_samples_seen = 0;
+        self.warned_late_audio = false;
+        self.init_for = self.sequence;
+        for set in sets {
+            self.extract_parameter_sets(set);
+        }
         last
     }
 
@@ -627,6 +649,7 @@ impl HlsSegmenter {
         if self.expect_audio
             && self.audio_params.is_none()
             && self.video_samples_seen < AUDIO_PARAMS_WAIT_SAMPLES
+            && self.sequence == self.init_for
         {
             return None;
         }
@@ -634,7 +657,7 @@ impl HlsSegmenter {
             warn!(
                 "Monitor {}: no usable audio after {} video samples; \
                  generating video-only init segment",
-                self.monitor_id, AUDIO_PARAMS_WAIT_SAMPLES
+                self.monitor_id, self.video_samples_seen
             );
         }
 

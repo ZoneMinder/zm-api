@@ -216,6 +216,10 @@ async fn live_hls_plays() {
         .send()
         .await;
     assert_eq!(segment.status(), StatusCode::OK);
+    // The next session gives other media the same names.
+    for media in [&init, &segment] {
+        assert_eq!(media.headers["cache-control"], "no-store");
+    }
 
     // init + segment is a fragmented MP4 that FFmpeg opens and decodes at the
     // camera's size.

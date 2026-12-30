@@ -538,10 +538,14 @@ pub async fn get_live_init_segment(
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "video/mp4")
-        .header(header::CACHE_CONTROL, "max-age=31536000")
+        .header(header::CACHE_CONTROL, NOT_KEPT)
         .body(Body::from(data))
         .unwrap())
 }
+
+/// Init and media segments must not be kept by a browser: every session of a monitor
+/// uses the same names.
+const NOT_KEPT: &str = "no-store";
 
 /// Path parameters for HLS segment
 #[derive(Debug, Deserialize)]
@@ -575,31 +579,42 @@ pub async fn get_live_segment(
         path.segment, path.monitor_id
     );
 
-    let sequence = parse_segment_sequence(&path.segment).ok_or_else(|| {
-        AppError::BadRequestError(format!("Invalid segment name: {}", path.segment))
-    })?;
+    let init = path.segment.strip_prefix("init_");
+    let init = init.and_then(|name| name.strip_suffix(".mp4")?.parse().ok());
+    let sequence = parse_segment_sequence(&path.segment);
 
     let hls_manager = state.hls_session_manager.as_ref().ok_or_else(|| {
         AppError::ServiceUnavailableError("HLS streaming not configured".to_string())
     })?;
 
-    let data = hls_manager
-        .get_segment(path.monitor_id, sequence)
-        .await
-        .map_err(|_| {
-            AppError::NotFoundError(crate::error::Resource {
-                resource_type: crate::error::ResourceType::Monitor,
-                details: vec![
-                    ("monitor_id".to_string(), path.monitor_id.to_string()),
-                    ("segment".to_string(), path.segment.clone()),
-                ],
-            })
-        })?;
+    let monitor_id = path.monitor_id;
+    let data = match (init, sequence) {
+        (Some(first), _) => hls_manager.get_later_init_segment(monitor_id, first).await,
+        (_, Some(sequence)) => hls_manager.get_segment(monitor_id, sequence).await,
+        _ => {
+            let problem = format!("Invalid segment name: {}", path.segment);
+            return Err(AppError::BadRequestError(problem));
+        }
+    };
+    let data = data.map_err(|_| {
+        AppError::NotFoundError(crate::error::Resource {
+            resource_type: crate::error::ResourceType::Monitor,
+            details: vec![
+                ("monitor_id".to_string(), path.monitor_id.to_string()),
+                ("segment".to_string(), path.segment.clone()),
+            ],
+        })
+    })?;
 
+    let kind = if init.is_some() {
+        "video/mp4"
+    } else {
+        "video/iso.segment"
+    };
     Ok(Response::builder()
         .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "video/iso.segment")
-        .header(header::CACHE_CONTROL, "max-age=31536000")
+        .header(header::CONTENT_TYPE, kind)
+        .header(header::CACHE_CONTROL, NOT_KEPT)
         .body(Body::from(data))
         .unwrap())
 }

@@ -3,7 +3,7 @@
 //! Manages active HLS streaming sessions, coordinating segmentation,
 //! storage, and playlist generation for each monitor.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, RwLock};
@@ -14,12 +14,19 @@ use super::playlist::{MediaPlaylist, PlaylistGenerator, SegmentRef};
 use super::segmenter::{FMP4Segment, HlsSegmenter, InitSegment};
 use super::storage::{HlsStorage, StorageConfig, StorageError};
 use crate::configure::streaming::HlsConfig;
-use crate::streaming::source::VideoPacket;
+use crate::streaming::source::{h264_nal_type, h265_nal_type, VideoCodec, VideoPacket};
 use crate::streaming::source::{AudioCodec, AudioPacket};
 
 /// The most of an unfinished segment to hold, per live session. Twenty seconds
 /// between keyframes at 50 Mbit/s, more than any camera should send.
 const MAX_OPEN_SEGMENT: usize = 128 * 1024 * 1024;
+
+/// The most parameter sets to remember between two keyframes. A stream has two or
+/// three.
+const MAX_PARAMETER_SETS: usize = 16;
+
+/// The most init segments to keep beside the first. A playlist needs one or two.
+const MAX_LATER_INITS: usize = 16;
 
 /// HLS session for a single monitor
 pub struct HlsSession {
@@ -38,6 +45,15 @@ pub struct HlsSession {
     /// frequently-taken read lock on the session map suffices. Drives idle
     /// reaping — see [`HlsSessionManager::idle_sessions`].
     last_access: Mutex<Instant>,
+    /// The parameter sets since the last keyframe, and those the video is decoded
+    /// with now.
+    new_sets: Vec<Vec<u8>>,
+    sets: Vec<Vec<u8>>,
+    /// The number of the first segment that needs an init segment still to be made.
+    renewing: Option<u64>,
+    /// The init segments after the first, by the number of the first segment that
+    /// needs them.
+    later_inits: BTreeMap<u64, Vec<u8>>,
 }
 
 impl HlsSession {
@@ -78,7 +94,47 @@ impl HlsSession {
             viewer_count: 0,
             segment_tx,
             last_access: Mutex::new(Instant::now()),
+            new_sets: Vec::new(),
+            sets: Vec::new(),
+            renewing: None,
+            later_inits: BTreeMap::new(),
         }
+    }
+
+    /// Start on another init segment when a keyframe comes with other parameter
+    /// sets than the ones before: the camera or its pipeline was changed. Gives
+    /// the segment that was open, which ends there.
+    fn follow_parameter_sets(&mut self, packet: &VideoPacket) -> Option<FMP4Segment> {
+        let is_set = match packet.codec {
+            VideoCodec::H264 => matches!(h264_nal_type(&packet.data), Some(7 | 8)),
+            VideoCodec::H265 => matches!(h265_nal_type(&packet.data), Some(32..=34)),
+            VideoCodec::Unknown => false,
+        };
+        if is_set {
+            if self.new_sets.len() < MAX_PARAMETER_SETS && !self.new_sets.contains(&packet.data) {
+                self.new_sets.push(packet.data.clone());
+            }
+            return None;
+        }
+        if !packet.is_keyframe || self.new_sets.is_empty() {
+            return None;
+        }
+        let sets = std::mem::take(&mut self.new_sets);
+        if sets == self.sets {
+            return None;
+        }
+        let mut last = None;
+        if !self.sets.is_empty() {
+            info!(
+                "Monitor {}: the video has other parameter sets; the HLS session gets \
+                 another init segment",
+                self.monitor_id
+            );
+            last = self.segmenter.start_over(packet.codec, &sets);
+            self.renewing = Some(self.segmenter.sequence());
+        }
+        self.sets = sets;
+        last
     }
 
     /// Mark the session as freshly accessed (a client fetched its playlist or
@@ -144,6 +200,10 @@ impl HlsSession {
             uri: format!("segment_{:05}.m4s", segment.sequence),
             is_independent: segment.is_keyframe,
             discontinuity: segment.discontinuity,
+            init_uri: self
+                .later_inits
+                .contains_key(&segment.sequence)
+                .then(|| format!("init_{:05}.mp4", segment.sequence)),
             parts: vec![],
         };
 
@@ -329,15 +389,26 @@ impl HlsSessionManager {
                 .get_mut(&monitor_id)
                 .ok_or(HlsError::SessionNotFound(monitor_id))?;
 
-            // Process the packet first — this extracts SPS/PPS from NAL units
-            let segment = session.process_packet(packet);
+            let last = session.follow_parameter_sets(packet);
 
-            // Now try to generate init segment (requires SPS+PPS from above)
-            if session.get_init_segment().is_none() {
+            // Process the packet first — this extracts SPS/PPS from NAL units.
+            // After `last` it only starts a segment.
+            let segment = session.process_packet(packet).or(last);
+
+            // Now try to generate init segment (requires SPS+PPS from above, all of
+            // them: the keyframe after them tells)
+            if session.get_init_segment().is_none() && session.new_sets.is_empty() {
                 if let Some(init) = session.generate_init_segment() {
-                    self.storage
-                        .store_init_segment(monitor_id, &init.data)
-                        .await?;
+                    if let Some(first) = session.renewing.take() {
+                        session.later_inits.insert(first, init.data);
+                        if session.later_inits.len() > MAX_LATER_INITS {
+                            session.later_inits.pop_first();
+                        }
+                    } else {
+                        self.storage
+                            .store_init_segment(monitor_id, &init.data)
+                            .await?;
+                    }
                 }
             }
 
@@ -415,6 +486,21 @@ impl HlsSessionManager {
             .read_init_segment(monitor_id)
             .await
             .map_err(HlsError::from)
+    }
+
+    /// The init segment that segment `first` was the first to need.
+    pub async fn get_later_init_segment(
+        &self,
+        monitor_id: u32,
+        first: u64,
+    ) -> Result<Vec<u8>, HlsError> {
+        let sessions = self.sessions.read().await;
+        let session = sessions
+            .get(&monitor_id)
+            .ok_or(HlsError::SessionNotFound(monitor_id))?;
+        session.touch();
+        let init = session.later_inits.get(&first);
+        init.cloned().ok_or(HlsError::InitNotReady)
     }
 
     /// Get segment data
@@ -730,5 +816,146 @@ mod tests {
                 "segment_00004.m4s",
             ]
         );
+    }
+
+    const SETS_A: [&[u8]; 2] = [
+        &[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x1F, 0xAC],
+        &[0, 0, 0, 1, 0x68, 0xEE, 0x3C],
+    ];
+    const SETS_B: [&[u8]; 2] = [
+        &[0, 0, 0, 1, 0x67, 0x42, 0xC0, 0x28, 0xDA],
+        &[0, 0, 0, 1, 0x68, 0xCE, 0x0F],
+    ];
+
+    /// `pictures` at 10 a second from `from_us`, with `sets` before each keyframe,
+    /// one a second.
+    async fn play(manager: &HlsSessionManager, sets: &[&[u8]], from_us: i64, pictures: i64) {
+        use crate::streaming::source::VideoCodec;
+        for i in 0..pictures {
+            let key = i % 10 == 0;
+            let slice: &[u8] = if key {
+                &[0, 0, 0, 1, 0x65, 0x88, 0x80, 0x40]
+            } else {
+                &[0, 0, 0, 1, 0x41, 0x9A, 0x01]
+            };
+            for nal in sets.iter().filter(|_| key).copied().chain([slice]) {
+                let packet = VideoPacket {
+                    monitor_id: 7,
+                    timestamp_us: from_us + i * 100_000,
+                    is_keyframe: key && nal == slice,
+                    codec: VideoCodec::H264,
+                    data: nal.into(),
+                };
+                manager.process_packet(&packet).await.unwrap();
+            }
+        }
+    }
+
+    async fn session_7() -> (HlsSessionManager, tempfile::TempDir) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = test_config();
+        config.storage.path = tmp.path().to_string_lossy().into_owned();
+        let manager = HlsSessionManager::new(config, "/api/v3/live");
+        manager.start_session(7, false).await.unwrap();
+        (manager, tmp)
+    }
+
+    fn holds(data: &[u8], nal: &[u8]) -> bool {
+        data.windows(nal.len() - 4).any(|w| w == &nal[4..])
+    }
+
+    fn media_lines(playlist: &str) -> Vec<&str> {
+        let lines = playlist.lines();
+        let lines = lines.skip_while(|l| !l.starts_with("#EXT-X-MAP"));
+        lines.filter(|l| !l.starts_with("#EXTINF")).collect()
+    }
+
+    /// A player decodes with the init segment it has, so video made with other
+    /// parameter sets needs one of its own, under a name of its own.
+    #[tokio::test]
+    async fn a_stream_with_other_parameter_sets_gets_another_init_segment() {
+        // The clock may go on or start again.
+        for from_us in [70_000_000, 0] {
+            let (manager, _tmp) = session_7().await;
+            play(&manager, &SETS_A, 60_000_000, 45).await;
+            play(&manager, &SETS_B, from_us, 45).await;
+            let playlist = manager.get_playlist(7).await.unwrap();
+            assert_eq!(
+                media_lines(&playlist),
+                [
+                    "#EXT-X-MAP:URI=\"init.mp4\"",
+                    "segment_00000.m4s",
+                    "segment_00001.m4s",
+                    "segment_00002.m4s",
+                    "#EXT-X-DISCONTINUITY",
+                    "#EXT-X-MAP:URI=\"init_00003.mp4\"",
+                    "segment_00003.m4s",
+                    "segment_00004.m4s",
+                ]
+            );
+            let first = manager.get_init_segment(7).await.unwrap();
+            let second = manager.get_later_init_segment(7, 3).await.unwrap();
+            assert!(holds(&first, SETS_A[0]) && holds(&first, SETS_A[1]));
+            assert!(holds(&second, SETS_B[0]) && holds(&second, SETS_B[1]));
+            assert!(!holds(&second, SETS_A[0]));
+            assert!(manager.get_later_init_segment(7, 4).await.is_err());
+            let master = manager.get_master_playlist(7).await.unwrap();
+            assert!(master.contains("avc1.42c028"), "{master}");
+
+            // The playlist holds six segments, so the old ones have gone.
+            play(&manager, &SETS_B, from_us + 10_000_000, 115).await;
+            let playlist = manager.get_playlist(7).await.unwrap();
+            let lines = media_lines(&playlist);
+            assert_eq!(lines[0], "#EXT-X-MAP:URI=\"init_00003.mp4\"");
+            assert_eq!(playlist.matches("#EXT-X-MAP").count(), 1, "{playlist}");
+            assert!(playlist.contains("#EXT-X-DISCONTINUITY-SEQUENCE:1\n"));
+        }
+    }
+
+    /// A segment without its init segment stops a player, so the first one waits no
+    /// longer for announced sound that doesn't come. Neither does the first with
+    /// other parameter sets.
+    #[tokio::test]
+    async fn a_finished_segment_has_its_init_segment_without_the_sound() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = test_config();
+        config.storage.path = tmp.path().to_string_lossy().into_owned();
+        let manager = HlsSessionManager::new(config, "/api/v3/live");
+        manager.start_session(7, true).await.unwrap();
+        play(&manager, &SETS_A, 0, 15).await;
+        assert!(
+            manager.get_init_segment(7).await.is_err(),
+            "it may come yet"
+        );
+        play(&manager, &SETS_A, 1_500_000, 11).await;
+        let playlist = manager.get_playlist(7).await.unwrap();
+        assert!(playlist.contains("segment_00000.m4s"), "{playlist}");
+        assert!(holds(
+            &manager.get_init_segment(7).await.unwrap(),
+            SETS_A[0]
+        ));
+        play(&manager, &SETS_B, 0, 25).await;
+        let playlist = manager.get_playlist(7).await.unwrap();
+        let last = playlist.lines().last().unwrap();
+        let first = &last["segment_".len()..last.len() - ".m4s".len()];
+        assert!(
+            playlist.contains(&format!("#EXT-X-MAP:URI=\"init_{first}.mp4\"\n")),
+            "{playlist}"
+        );
+        let init = manager.get_later_init_segment(7, first.parse().unwrap());
+        assert!(holds(&init.await.unwrap(), SETS_B[0]));
+    }
+
+    /// The same sets again, also twice over or between keyframes, change nothing.
+    #[tokio::test]
+    async fn the_same_parameter_sets_again_change_nothing() {
+        let (manager, _tmp) = session_7().await;
+        play(&manager, &SETS_A, 60_000_000, 45).await;
+        let twice = [SETS_A[0], SETS_A[1], SETS_A[0], SETS_A[1]];
+        play(&manager, &twice, 0, 45).await;
+        let playlist = manager.get_playlist(7).await.unwrap();
+        assert!(playlist.contains("URI=\"init.mp4\""), "{playlist}");
+        assert!(playlist.contains("segment_00000.m4s"), "{playlist}");
+        assert!(playlist.contains("segment_00004.m4s"), "{playlist}");
     }
 }
