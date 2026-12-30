@@ -271,6 +271,10 @@ fn build_cors_layer(config: &crate::configure::AppConfig) -> CorsLayer {
             HeaderName::from_static("x-requested-with"),
             HeaderName::from_static("accept"),
             HeaderName::from_static("origin"),
+            // What the MCP protocol wants repeated from the message, at /mcp.
+            HeaderName::from_static("mcp-protocol-version"),
+            HeaderName::from_static("mcp-method"),
+            HeaderName::from_static("mcp-name"),
         ])
         // WHEP answers carry the session URL in `Location`; a browser client
         // can only read it when it's exposed.

@@ -243,6 +243,29 @@ async fn a_page_from_an_unknown_origin_is_turned_away() {
     assert_eq!(from("http://localhost:6274").await.status(), 200);
 }
 
+/// The browser asks first whether it may send the headers of the protocol.
+#[tokio::test]
+async fn a_page_may_send_the_headers_of_the_protocol() {
+    let app = without_database();
+    let headers = "authorization, content-type, mcp-protocol-version, mcp-method, mcp-name";
+    let resp = app
+        .request(Method::OPTIONS, "/mcp")
+        .header("Origin", "http://localhost:6274")
+        .header("Access-Control-Request-Method", "POST")
+        .header("Access-Control-Request-Headers", headers)
+        .send()
+        .await;
+    let allowed = resp.headers["access-control-allow-headers"]
+        .to_str()
+        .unwrap();
+    for header in headers.split(", ") {
+        assert!(
+            allowed.split(',').any(|a| a.trim() == header),
+            "{header}: {allowed}"
+        );
+    }
+}
+
 /// A client of the 2026 protocol asks who is there and names no session.
 #[tokio::test]
 async fn it_speaks_the_stateless_protocol_and_the_older_ones() {
