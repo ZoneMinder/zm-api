@@ -49,6 +49,9 @@ pub struct DetectedObject {
     /// It has stayed in one place for a while, such as a parked car.
     #[serde(default)]
     pub still: bool,
+    /// The detector hasn't seen enough of it yet to be sure (its `confirm_looks`).
+    #[serde(default)]
+    pub tentative: bool,
 }
 
 impl DetectedObject {
@@ -94,9 +97,9 @@ impl DetectionDetail {
         serde_json::from_str(json)
     }
 
-    /// The objects that count as activity: all but the still ones.
+    /// The objects that count as activity: all but the still and the tentative ones.
     pub fn active_objects(&self) -> impl Iterator<Item = &DetectedObject> {
-        self.objects.iter().filter(|o| !o.still)
+        self.objects.iter().filter(|o| !o.still && !o.tentative)
     }
 
     /// Whether it says only that something moved, not what.
@@ -104,7 +107,7 @@ impl DetectionDetail {
         self.kind.as_deref() == Some("motion") && self.objects.is_empty()
     }
 
-    /// Whether it is no reason for an event: every object in it is still, for
+    /// Whether it is no reason for an event: no object in it is active, for
     /// which zm-next raises no alarm and starts no recording, or it is
     /// `motion_gate` saying that the detector gets a picture to look at. Where
     /// that is told to start a recording, the recording opens the event.
@@ -632,6 +635,22 @@ mod tests {
         assert!(!parse(r#"{"type":"motion","pixels":900}"#).nothing_moved());
         // motion_gate's only says why the detector had a look.
         assert!(parse(r#"{"type":"motion","changed":812}"#).nothing_moved());
+    }
+
+    #[test]
+    fn an_object_the_detector_is_not_sure_of_is_not_activity() {
+        let parse = |json| DetectionDetail::parse(json).unwrap();
+        let both = parse(
+            r#"{"detections":[{"label":"car","confidence":0.9,"tentative":true},
+                {"label":"person","confidence":0.6,"tentative":false}]}"#,
+        );
+        assert_eq!(both.cause_summary(), "person");
+        assert_eq!(both.peak_score(), 60);
+        assert!(!both.nothing_moved());
+        assert_eq!(both.objects.len(), 2, "live view shows it");
+        let unsure = r#"{"look_again":true,"detections":[{"label":"car","still":true},
+            {"label":"person","tentative":true}]}"#;
+        assert!(parse(unsure).nothing_moved());
     }
 
     #[test]
