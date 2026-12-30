@@ -97,6 +97,10 @@ H.265. The older Media service can't.
 - The first request carries a WS-Security token. A camera that answers 401 with
   an HTTP Digest challenge (MD5 or SHA-256) gets it once more with that login
   and no token. A Basic challenge goes unanswered.
+- zm-api remembers by address, until it restarts, which cameras asked for
+  Digest. Their later calls start without a login and answer the challenge. So a
+  wrong password costs two failed logins on the first call and one on each call
+  after that. Cameras that lock an account count these.
 
 This is tested against a fake camera, `tests/common/fake_onvif_camera.rs`, with
 Media only, Media2 only, both, and Media2 that faults, answers without content

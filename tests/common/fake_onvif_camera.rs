@@ -16,6 +16,7 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -95,6 +96,7 @@ struct Camera {
     behaviour: Behaviour,
     calls: Mutex<Vec<String>>,
     authorizations: Mutex<Vec<String>>,
+    failed_logins: AtomicUsize,
     nonces: Mutex<Vec<String>>,
 }
 
@@ -123,6 +125,7 @@ impl FakeCamera {
             behaviour,
             calls: Mutex::default(),
             authorizations: Mutex::default(),
+            failed_logins: AtomicUsize::new(0),
             nonces: Mutex::default(),
         });
         let app = axum::Router::new()
@@ -158,6 +161,12 @@ impl FakeCamera {
     /// Every `Authorization` header received.
     pub fn authorizations(&self) -> Vec<String> {
         self.camera.authorizations.lock().unwrap().clone()
+    }
+
+    /// How many requests had a login that was refused, which is what a camera
+    /// counts before it locks the account.
+    pub fn failed_logins(&self) -> usize {
+        self.camera.failed_logins.load(Ordering::Relaxed)
     }
 
     /// Wait for the server to end, which it doesn't by itself.
@@ -252,6 +261,9 @@ async fn answer(
     // The specification lets anyone ask which services there are.
     if op.name != "GetServices" {
         if let Some(refusal) = camera.refuse_login(&uri, &headers, &body) {
+            if headers.contains_key(header::AUTHORIZATION) || body.contains("UsernameToken") {
+                camera.failed_logins.fetch_add(1, Ordering::Relaxed);
+            }
             return refusal;
         }
     }

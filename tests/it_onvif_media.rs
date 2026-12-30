@@ -65,6 +65,34 @@ async fn a_wrong_password_is_an_auth_error_after_one_digest_try() {
     assert!(camera.authorizations().is_empty());
 }
 
+/// PTZ makes a new client for each command and events ask again and again, so a
+/// wrong password must not cost two logins each time.
+#[tokio::test]
+async fn a_camera_that_wanted_digest_gets_one_login_per_call() {
+    // zm-api remembers this by address, so this test has one of its own.
+    async fn ask(camera: &FakeCamera, password: &str) -> Result<(), OnvifError> {
+        let transport = OnvifTransport::new(camera.proxied_client());
+        let address = "http://10.254.213.78/onvif/device_service";
+        DeviceClient::new(transport, address, login(password))
+            .get_device_information()
+            .await
+            .map(drop)
+    }
+
+    let camera = with_auth(Auth::HttpDigest("MD5")).await;
+    ask(&camera, "wrong").await.unwrap_err();
+    assert_eq!(camera.failed_logins(), 2);
+    ask(&camera, "wrong").await.unwrap_err();
+    assert_eq!(camera.failed_logins(), 3);
+    ask(&camera, PASSWORD).await.unwrap();
+    assert_eq!(camera.failed_logins(), 3);
+
+    // Another camera takes over the address and wants the token.
+    let camera = with_auth(Auth::WsSecurity).await;
+    ask(&camera, PASSWORD).await.unwrap();
+    assert_eq!(camera.failed_logins(), 0);
+}
+
 /// HTTP Basic sends the password in the clear.
 #[tokio::test]
 async fn never_answers_a_basic_challenge() {
