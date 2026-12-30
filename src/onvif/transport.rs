@@ -3,9 +3,12 @@
 //! ONVIF uses SOAP 1.2 (`application/soap+xml`, with an `action` parameter in
 //! the Content-Type). This module wraps a service-specific body in a SOAP 1.2
 //! envelope, optionally injects a WS-Security UsernameToken header, POSTs it,
-//! and maps a SOAP Fault response to [`OnvifError::Soap`].
+//! and maps a SOAP Fault response to [`OnvifError::Soap`]. A camera that answers
+//! with an HTTP Digest challenge gets the request again with that login instead.
 
 use std::time::Duration;
+
+use reqwest::header::HeaderMap;
 
 use crate::onvif::error::{OnvifError, OnvifResult};
 use crate::onvif::security::{generate_nonce_created, wsse_username_token};
@@ -28,7 +31,9 @@ impl OnvifTransport {
     ///
     /// `body_xml` is the inner body content (the operation element, e.g.
     /// `<tds:GetDeviceInformation/>`); it is wrapped in a SOAP envelope. When
-    /// `creds` is `Some`, a fresh WS-Security UsernameToken header is injected.
+    /// `creds` is `Some`, a fresh WS-Security UsernameToken header is injected;
+    /// if the camera asks for HTTP Digest, the request is sent once more with
+    /// that and without the token.
     /// On HTTP success the raw response body XML is returned; a SOAP Fault
     /// (whether returned with a 2xx or 4xx/5xx status) is mapped to
     /// [`OnvifError::Soap`].
@@ -60,21 +65,35 @@ impl OnvifTransport {
 
         // SOAP 1.2 carries the action in the Content-Type parameter.
         let content_type = format!("application/soap+xml; charset=utf-8; action=\"{soap_action}\"");
-
-        let resp = client
-            .post(service_url)
-            .header(reqwest::header::CONTENT_TYPE, content_type)
-            .timeout(timeout)
-            .body(payload)
-            .send()
-            .await
-            .map_err(|e| {
+        let post = |payload: String, login: HeaderMap| async {
+            let request = client
+                .post(service_url)
+                .header(reqwest::header::CONTENT_TYPE, &content_type)
+                // Replaces the Basic login reqwest makes of `user:pass@` in
+                // the address.
+                .headers(login)
+                .timeout(timeout)
+                .body(payload);
+            request.send().await.map_err(|e| {
                 if e.is_timeout() {
                     OnvifError::Timeout
                 } else {
                     OnvifError::Http(e)
                 }
-            })?;
+            })
+        };
+
+        let mut resp = post(payload, HeaderMap::new()).await?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            if let Some(c) = creds {
+                // The core specification (5.9.1) asks clients not to log in at
+                // both levels in one request, so this one has no token.
+                let payload = envelope(&wsa, body_xml);
+                if let Some(login) = digest_login(resp.headers(), service_url, c, &payload) {
+                    resp = post(payload, login).await?;
+                }
+            }
+        }
 
         let status = resp.status();
         let text = read_capped(resp).await?;
@@ -103,6 +122,40 @@ impl OnvifTransport {
 
         Ok(text)
     }
+}
+
+/// The `Authorization` header that answers the first HTTP Digest challenge in
+/// `headers` we have the algorithm for. `None` if there is none: a Basic
+/// challenge would put the password on the wire, so it goes unanswered.
+fn digest_login(
+    headers: &HeaderMap,
+    service_url: &str,
+    creds: &Credentials,
+    body: &str,
+) -> Option<HeaderMap> {
+    let url = url::Url::parse(service_url).ok()?;
+    let uri = &url[url::Position::BeforePath..url::Position::AfterQuery];
+    let answer = headers
+        .get_all(reqwest::header::WWW_AUTHENTICATE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter_map(|v| http_auth::parse_challenges(v).ok())
+        .flatten()
+        .filter(|c| c.scheme.eq_ignore_ascii_case("Digest"))
+        .find_map(|c| http_auth::DigestClient::try_from(&c).ok())?
+        .respond(&http_auth::PasswordParams {
+            username: &creds.username,
+            password: &creds.password,
+            uri,
+            method: "POST",
+            body: Some(body.as_bytes()),
+        })
+        .ok()?;
+    let answer = answer.parse().ok()?;
+    Some(HeaderMap::from_iter([(
+        reqwest::header::AUTHORIZATION,
+        answer,
+    )]))
 }
 
 /// Refuse a service address that reaches this server or a cloud metadata

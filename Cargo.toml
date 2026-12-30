@@ -30,17 +30,19 @@ default = ["onvif"]
 onvif-core = []
 onvif-device = ["onvif-core"]
 onvif-media = ["onvif-core"]
+# Media2 (Profile T), with the older Media service behind it per call.
+onvif-media2 = ["onvif-media"]
 onvif-ptz = ["onvif-core"]
 onvif-events = ["onvif-core"]
-# The discovery *service* layer queries Device + Media to inspect a candidate,
+# The discovery *service* layer queries Device + Media/Media2 to inspect a candidate,
 # so the feature composes them.
-onvif-discovery = ["onvif-core", "onvif-device", "onvif-media"]
+onvif-discovery = ["onvif-core", "onvif-device", "onvif-media2"]
 
-# ONVIF profile umbrellas (the capability set a deployment targets). media2,
-# imaging, recording/replay and analytics are not yet implemented, so the T/G/M
-# umbrellas currently map to the implemented subset.
+# ONVIF profile umbrellas (the capability set a deployment targets). Imaging,
+# recording/replay and analytics are not yet implemented, so the T/G/M umbrellas
+# currently map to the implemented subset.
 onvif-profile-s = ["onvif-device", "onvif-media", "onvif-ptz", "onvif-events", "onvif-discovery"]
-onvif-profile-t = ["onvif-profile-s"]
+onvif-profile-t = ["onvif-profile-s", "onvif-media2"]
 onvif-profile-g = ["onvif-device"]
 onvif-profile-m = ["onvif-device", "onvif-events"]
 
@@ -113,6 +115,9 @@ sentry = "0.49"
 # ONVIF SOAP client: XML envelope build/parse and WS-Security SHA-1 digest.
 quick-xml = "0.42"
 sha1 = "0.11"
+# HTTP Digest login for cameras that want that instead of WS-Security. retina
+# already brings it in for RTSP.
+http-auth = { version = "0.1.10", default-features = false, features = ["digest-scheme"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
@@ -195,6 +200,8 @@ tower = "0.5"
 tempfile = "3"
 # Validates integration-test responses against the OpenAPI document (#237)
 jsonschema = { version = "0.60", default-features = false }
+# The fake ONVIF camera checks HTTP Digest logins itself.
+md-5 = "0.11"
 
 [target.'cfg(unix)'.dependencies]
 # Unix signal handling and filesystem utilities
