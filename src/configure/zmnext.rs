@@ -31,6 +31,7 @@ pub struct ZmNextConfig {
     pub worker: WorkerConfig,
     pub pipeline: PipelineConfig,
     pub ingest: IngestConfig,
+    pub results: ResultsConfig,
     pub share_inference: ShareInferenceConfig,
     pub commands: CommandsConfig,
     pub secrets: SecretsConfig,
@@ -238,6 +239,30 @@ pub struct IngestConfig {
     /// is closed. An event with a recording ends when that is saved. 0 never
     /// closes them.
     pub idle_finalize_seconds: u64,
+}
+
+/// How long to keep what the analysis stages found. Results also go when their
+/// event does.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ResultsConfig {
+    /// Days to keep number plates, faces and vehicle speeds, and any
+    /// description or review that belongs to no event. Plates and faces are
+    /// personal data, so this is limited unless told otherwise. 0 keeps them
+    /// as long as their event, and for good without one.
+    pub retention_days: u32,
+    /// Days to keep the descriptions and reviews of an event. 0 keeps them as
+    /// long as the event.
+    pub review_retention_days: u32,
+}
+
+impl Default for ResultsConfig {
+    fn default() -> Self {
+        Self {
+            retention_days: 30,
+            review_retention_days: 0,
+        }
+    }
 }
 
 impl Default for WorkerConfig {

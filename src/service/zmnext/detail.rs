@@ -134,12 +134,146 @@ pub struct DescriptionDetail {
     pub prompt: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub provider: String,
+    /// The best of the detections that set it off.
+    #[serde(default)]
+    pub label: String,
 }
 
 impl DescriptionDetail {
     pub fn parse(json: &str) -> Result<Self, serde_json::Error> {
         serde_json::from_str(json)
     }
+}
+
+/// What any analysis event starts with. zm-next gives most of its events no
+/// code of their own (0x0000), so `kind` is what tells them apart.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct AnalysisHead {
+    #[serde(default, rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub stream_id: u32,
+    /// The frame it is about, on the stream's own clock.
+    #[serde(default)]
+    pub pts_usec: Option<i64>,
+}
+
+/// `plate_pass`: the `lpr` plugin's result for one vehicle, sent when it has
+/// gone.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct PlatePassDetail {
+    #[serde(default)]
+    pub first_pts_usec: Option<i64>,
+    #[serde(default)]
+    pub visit: u64,
+    #[serde(default)]
+    pub track_id: Option<i64>,
+    #[serde(default)]
+    pub label: String,
+    /// `left`, `right`, `towards`, `away` or `still`, as the camera sees it.
+    #[serde(default)]
+    pub direction: String,
+    /// `confident`, `doubtful` or `unreadable`.
+    #[serde(default)]
+    pub result: String,
+    /// Absent when unreadable.
+    #[serde(default)]
+    pub plate: Option<String>,
+    #[serde(default)]
+    pub confidence: f64,
+    #[serde(default)]
+    pub views: u32,
+    #[serde(default)]
+    pub plate_px: u32,
+    #[serde(default)]
+    pub watchlisted: bool,
+    /// The visit of a doubtful pass sent before, which was this same vehicle.
+    #[serde(default)]
+    pub replaces_visit: Option<u64>,
+}
+
+/// `vehicle_speed`: one vehicle's average speed over the measuring zone.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct VehicleSpeedDetail {
+    pub kmh: f64,
+    pub margin_kmh: f64,
+    #[serde(default)]
+    pub track_id: Option<i64>,
+    #[serde(default)]
+    pub label: String,
+    /// `forward` or `reverse` along the calibrated road.
+    #[serde(default)]
+    pub direction: String,
+    #[serde(default)]
+    pub length_m: f64,
+    #[serde(default)]
+    pub distance_m: f64,
+    #[serde(default)]
+    pub frames: u32,
+    /// Both only when the plugin was given a limit.
+    #[serde(default)]
+    pub limit_kmh: Option<f64>,
+    #[serde(default)]
+    pub over_limit: Option<bool>,
+}
+
+/// `face`: every face in one frame.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct FaceDetail {
+    #[serde(default)]
+    pub faces: Vec<RecognisedFace>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct RecognisedFace {
+    /// The enrolled name, or `unknown`.
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub similarity: f64,
+}
+
+impl FaceDetail {
+    /// The enrolled people in the frame, each once, with their best match. A
+    /// face that matched nobody belongs to a stranger and goes no further.
+    pub fn enrolled(&self) -> Vec<(&str, f64)> {
+        let mut out: Vec<(&str, f64)> = Vec::new();
+        for face in &self.faces {
+            let name = face.name.trim();
+            if name.is_empty() || name == "unknown" {
+                continue;
+            }
+            match out.iter_mut().find(|(known, _)| *known == name) {
+                Some((_, best)) => *best = best.max(face.similarity),
+                None => out.push((name, face.similarity)),
+            }
+        }
+        out
+    }
+}
+
+/// `reasoning`: what `llm_event_review` made of one track.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct ReviewDetail {
+    #[serde(default)]
+    pub text: String,
+    /// `normal`, `unusual` or `urgent`, from a zm-next that rates. Any type is
+    /// taken, so that a rating zm-api can't use doesn't lose the text.
+    #[serde(default)]
+    pub rating: serde_json::Value,
+    /// `single`, `montage` or `narrative`.
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub track_id: Option<i64>,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub provider: String,
 }
 
 /// `recording_opening` (0x0304) `json_detail` — emitted when the `store` plugin
@@ -405,6 +539,15 @@ impl TubeManifest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_enrolled_faces_are_kept_and_each_person_once() {
+        let json = r#"{"faces":[
+            {"name":"Ada","similarity":0.7},{"name":"unknown","similarity":0.4},
+            {"name":"Ada","similarity":0.8},{"name":" ","similarity":0.9},{"similarity":0.9}]}"#;
+        let detail: FaceDetail = serde_json::from_str(json).unwrap();
+        assert_eq!(detail.enrolled(), [("Ada", 0.8)]);
+    }
 
     #[test]
     fn detection_parses_objects_and_summarizes() {
