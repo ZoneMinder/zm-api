@@ -497,17 +497,23 @@ impl EventIngestor {
             provider: detail.provider,
             ..Default::default()
         };
-        // ZoneMinder's own column has room for one: the last.
-        if let Some(event_id) = place.event_id {
-            events::ActiveModel {
+        let event_id = place.event_id;
+        let saved = self.save_review(place, review).await;
+        // ZoneMinder's own column has room for one: the last. It may be latin1
+        // and refuse a text that zm-api's table takes.
+        if let Some(event_id) = event_id {
+            let row = events::ActiveModel {
                 id: Set(event_id),
                 notes: Set(Some(text)),
                 ..Default::default()
+            };
+            if let Err(e) = row.update(&*self.db).await {
+                warn!(
+                    "zm-next ingest: event {event_id}'s Notes don't have its last description: {e}"
+                );
             }
-            .update(&*self.db)
-            .await?;
         }
-        self.save_review(place, review).await
+        saved
     }
 
     async fn handle_review(

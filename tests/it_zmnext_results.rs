@@ -448,14 +448,20 @@ async fn what_a_worker_finds_can_be_read_from_the_api() {
     worker.replay(base).await;
     worker.reviews(5).await;
 
-    let events = worker.events().await;
+    // ZoneMinder's own screen shows the last description. Notes are written
+    // after the review is.
+    let last = Some("A silver car turns into the driveway.");
+    let mut events = worker.events().await;
+    for _ in 0..100 {
+        if events[0].notes.as_deref() == last {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        events = worker.events().await;
+    }
     assert_eq!(events.len(), 1, "results open no event of their own");
     let event = &events[0];
-    assert_eq!(
-        event.notes.as_deref(),
-        Some("A silver car turns into the driveway."),
-        "ZoneMinder's own screen shows the last description"
-    );
+    assert_eq!(event.notes.as_deref(), last);
 
     let app = TestApp::spawn().await;
     let path = format!("/api/v3/events/{}/results", event.id);
@@ -598,6 +604,66 @@ async fn a_late_result_goes_to_the_event_its_frame_is_in() {
             ("NOEVNT", None)
         ]
     );
+}
+
+/// ZoneMinder's tables can be latin1, which has no room for most of the
+/// world's writing. zm-api's own does.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn a_description_that_notes_cannot_hold_is_kept() {
+    use sea_orm::ConnectionTrait;
+    use zm_api::streaming::source::protocol::EVENT_DESCRIPTION;
+    use zm_api::streaming::source::{router::ControlReply, MonitorEvent, MonitorEventEnvelope};
+
+    let iso = IsolatedDb::create().await;
+    let db = Arc::new(iso.connect().await);
+    migrate_test_db(&db).await;
+    db.execute_unprepared("ALTER TABLE Events MODIFY Notes TEXT CHARACTER SET latin1")
+        .await
+        .unwrap();
+    let monitor = insert_monitor(&db, "results_latin1").await.unwrap().id;
+    let _rows = monitor_guard(monitor);
+    let event = insert_event(&db, monitor, ago(60), Some(ago(5))).await;
+    let ingestor = zm_api::service::zmnext::EventIngestor::new(
+        db.clone(),
+        Default::default(),
+        Default::default(),
+        None,
+    );
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    let task = tokio::spawn(ingestor.run(rx));
+    let texts = [
+        "A fox by the bins.",
+        "\u{95e8}\u{53e3}\u{6709}\u{4eba}\u{3002}",
+    ];
+    for text in texts {
+        let detail = json!({"type": "description", "stream_id": 0, "text": text});
+        tx.send(MonitorEventEnvelope {
+            monitor_id: monitor,
+            event: MonitorEvent {
+                code: EVENT_DESCRIPTION,
+                wall_clock_us: Some(ago(30).as_microsecond() as u64),
+                json_detail: Some(detail.to_string()),
+                ..Default::default()
+            },
+            reply: ControlReply::detached(),
+        })
+        .await
+        .unwrap();
+    }
+    drop(tx);
+    task.await.unwrap();
+
+    let kept = zmnext_review::Entity::find()
+        .filter(zmnext_review::Column::EventId.eq(event))
+        .order_by_asc(zmnext_review::Column::Id)
+        .all(&*db)
+        .await
+        .unwrap();
+    let kept: Vec<_> = kept.iter().map(|r| r.summary.as_str()).collect();
+    assert_eq!(kept, texts);
+    let row = events::Entity::find_by_id(event).one(&*db).await.unwrap();
+    assert_eq!(row.unwrap().notes.as_deref(), Some(texts[0]));
 }
 
 /// zm-api can be stopped between two indexes. The next start finishes the
