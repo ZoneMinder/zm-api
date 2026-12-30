@@ -113,6 +113,9 @@ sentry = "0.49"
 # ONVIF SOAP client: XML envelope build/parse and WS-Security SHA-1 digest.
 quick-xml = "0.42"
 sha1 = "0.11"
+# HTTP Digest login for cameras that want that instead of WS-Security. retina
+# already brings it in for RTSP.
+http-auth = { version = "0.1.10", default-features = false, features = ["digest-scheme"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
@@ -195,6 +198,8 @@ tower = "0.5"
 tempfile = "3"
 # Validates integration-test responses against the OpenAPI document (#237)
 jsonschema = { version = "0.60", default-features = false }
+# The fake ONVIF camera checks HTTP Digest logins itself.
+md-5 = "0.11"
 
 [target.'cfg(unix)'.dependencies]
 # Unix signal handling and filesystem utilities
