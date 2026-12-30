@@ -11,9 +11,7 @@ use std::time::Duration;
 use tracing::{debug, warn};
 
 use crate::onvif::error::{OnvifError, OnvifResult};
-use crate::onvif::media::{
-    MediaClient, MediaProfile, MediaUri, StreamTransport, VideoEncoder, VideoEncoderOptions,
-};
+use crate::onvif::media::{MediaClient, MediaProfile, MediaUri, StreamTransport};
 use crate::onvif::media2::Media2Client;
 use crate::onvif::transport::OnvifTransport;
 use crate::onvif::types::Credentials;
@@ -73,50 +71,6 @@ impl CameraMedia {
                 .as_ref()
                 .map(|c| c.get_stream_uri(profile_token, StreamTransport::RtspUnicast)),
             |_| true,
-        )
-        .await
-    }
-
-    /// The address of a JPEG of a profile.
-    pub async fn get_snapshot_uri(&self, profile_token: &str) -> OnvifResult<MediaUri> {
-        self.prefer_media2(
-            "GetSnapshotUri",
-            self.media2
-                .as_ref()
-                .map(|c| c.get_snapshot_uri(profile_token)),
-            self.media
-                .as_ref()
-                .map(|c| c.get_snapshot_uri(profile_token)),
-            |_| true,
-        )
-        .await
-    }
-
-    /// How the video encoders are set.
-    pub async fn get_video_encoders(&self) -> OnvifResult<Vec<VideoEncoder>> {
-        self.prefer_media2(
-            "GetVideoEncoderConfigurations",
-            self.media2.as_ref().map(|c| c.get_video_encoders()),
-            self.media.as_ref().map(|c| c.get_video_encoders()),
-            |encoders| !encoders.is_empty(),
-        )
-        .await
-    }
-
-    /// What one video encoder can be set to, an entry per encoding.
-    pub async fn get_video_encoder_options(
-        &self,
-        encoder_token: &str,
-    ) -> OnvifResult<Vec<VideoEncoderOptions>> {
-        self.prefer_media2(
-            "GetVideoEncoderConfigurationOptions",
-            self.media2
-                .as_ref()
-                .map(|c| c.get_video_encoder_options(encoder_token)),
-            self.media
-                .as_ref()
-                .map(|c| c.get_video_encoder_options(encoder_token)),
-            |options| !options.is_empty(),
         )
         .await
     }

@@ -8,7 +8,6 @@ use crate::common::fake_onvif_camera::{
 };
 use zm_api::onvif::camera_media::CameraMedia;
 use zm_api::onvif::device::DeviceClient;
-use zm_api::onvif::media::{VideoEncoder, VideoEncoderOptions};
 use zm_api::onvif::{Credentials, OnvifError, OnvifTransport};
 use zm_api::service::discovery::{inspect_device, InspectProfile, InspectResult};
 
@@ -66,6 +65,34 @@ async fn a_wrong_password_is_an_auth_error_after_one_digest_try() {
     assert!(camera.authorizations().is_empty());
 }
 
+/// PTZ makes a new client for each command and events ask again and again, so a
+/// wrong password must not cost two logins each time.
+#[tokio::test]
+async fn a_camera_that_wanted_digest_gets_one_login_per_call() {
+    // zm-api remembers this by address, so this test has one of its own.
+    async fn ask(camera: &FakeCamera, password: &str) -> Result<(), OnvifError> {
+        let transport = OnvifTransport::new(camera.proxied_client());
+        let address = "http://10.254.213.78/onvif/device_service";
+        DeviceClient::new(transport, address, login(password))
+            .get_device_information()
+            .await
+            .map(drop)
+    }
+
+    let camera = with_auth(Auth::HttpDigest("MD5")).await;
+    ask(&camera, "wrong").await.unwrap_err();
+    assert_eq!(camera.failed_logins(), 2);
+    ask(&camera, "wrong").await.unwrap_err();
+    assert_eq!(camera.failed_logins(), 3);
+    ask(&camera, PASSWORD).await.unwrap();
+    assert_eq!(camera.failed_logins(), 3);
+
+    // Another camera takes over the address and wants the token.
+    let camera = with_auth(Auth::WsSecurity).await;
+    ask(&camera, PASSWORD).await.unwrap();
+    assert_eq!(camera.failed_logins(), 0);
+}
+
 /// HTTP Basic sends the password in the clear.
 #[tokio::test]
 async fn never_answers_a_basic_challenge() {
@@ -94,18 +121,6 @@ async fn inspect(camera: &FakeCamera) -> InspectResult {
     inspect_device(transport, ADDRESS, login(PASSWORD))
         .await
         .unwrap()
-}
-
-/// The client `inspect` uses, for the calls it doesn't make.
-fn media_of(camera: &FakeCamera, media: bool, media2: Media2) -> CameraMedia {
-    let media2_url = format!("http://{HOST}/onvif/media2_service");
-    let media_url = format!("http://{HOST}/onvif/media_service");
-    CameraMedia::new(
-        OnvifTransport::new(camera.proxied_client()),
-        (media2 != Media2::Absent).then_some(media2_url.as_str()),
-        media.then_some(media_url.as_str()),
-        None,
-    )
 }
 
 fn profile(
@@ -224,7 +239,13 @@ async fn a_camera_with_only_faulty_media2_is_still_identified() {
 #[tokio::test]
 async fn media2_that_hangs_is_asked_once() {
     let camera = camera(true, Media2::Hangs).await;
-    let media = media_of(&camera, true, Media2::Hangs).with_timeout(Duration::from_millis(500));
+    let media = CameraMedia::new(
+        OnvifTransport::new(camera.proxied_client()),
+        Some(&format!("http://{HOST}/onvif/media2_service")),
+        Some(&format!("http://{HOST}/onvif/media_service")),
+        None,
+    )
+    .with_timeout(Duration::from_millis(500));
     let profiles = media.profiles_with_streams().await.unwrap();
     let uris: Vec<_> = profiles.into_iter().filter_map(|(_, uri)| uri).collect();
     assert_eq!(
@@ -272,105 +293,4 @@ async fn analytics_metadata_that_is_off_is_reported_as_off() {
     })
     .await;
     assert_eq!(inspect(&camera).await.analytics_metadata, Some(false));
-}
-
-#[tokio::test]
-async fn snapshot_addresses_fall_back_too() {
-    for (service, media, media2) in [
-        ("media", true, Media2::Absent),
-        ("media2", false, Media2::Works),
-        ("media2", true, Media2::Works),
-        ("media", true, Media2::Faults),
-        ("media", true, Media2::Hollow),
-    ] {
-        let camera = camera(media, media2).await;
-        let uri = media_of(&camera, media, media2)
-            .get_snapshot_uri("Profile_2")
-            .await
-            .unwrap()
-            .uri;
-        let expected = match service {
-            "media" => format!("http://{HOST}/media/snapshot?p=Profile_2"),
-            _ => format!("http://{HOST}/media2/snapshot?a=1&p=Profile_2"),
-        };
-        assert_eq!(uri, expected, "{media} {media2:?}");
-    }
-}
-
-#[tokio::test]
-async fn encoder_settings_and_options_come_from_media2() {
-    let camera = camera(true, Media2::Works).await;
-    let media = media_of(&camera, true, Media2::Works);
-
-    let encoders = media.get_video_encoders().await.unwrap();
-    assert_eq!(encoders.len(), 2);
-    assert_eq!(
-        encoders[0],
-        VideoEncoder {
-            token: "Encoder_1".to_string(),
-            name: Some("Encoder_1".to_string()),
-            encoding: Some("H265".to_string()),
-            width: Some(3840),
-            height: Some(2160),
-            frame_rate: Some(12.5),
-            bitrate: Some(4096),
-            gov_length: Some(50),
-            profile: Some("Main".to_string()),
-        }
-    );
-
-    let options = media.get_video_encoder_options("Encoder_1").await.unwrap();
-    assert_eq!(options.len(), 2);
-    assert_eq!(
-        options[0],
-        VideoEncoderOptions {
-            encoding: "H265".to_string(),
-            resolutions: vec![(3840, 2160), (1920, 1080)],
-            frame_rate: Some((1.0, 25.0)),
-            frame_rates: vec![25.0, 20.0, 12.5, 1.0],
-            bitrate: Some((32, 16384)),
-            gov_length: Some((1, 400)),
-            quality: Some((0.0, 5.0)),
-            profiles: vec!["Main".to_string(), "Main10".to_string()],
-        }
-    );
-    assert_eq!(options[1].encoding, "H264");
-    assert_eq!(camera.calls_to("media"), 0);
-}
-
-#[tokio::test]
-async fn encoder_settings_and_options_fall_back_to_media() {
-    for media2 in [Media2::Absent, Media2::Faults, Media2::Hollow] {
-        let camera = camera(true, media2).await;
-        let media = media_of(&camera, true, media2);
-        assert_eq!(
-            media.get_video_encoders().await.unwrap(),
-            [VideoEncoder {
-                token: "Encoder_2".to_string(),
-                name: Some("Encoder_2".to_string()),
-                encoding: Some("H264".to_string()),
-                width: Some(640),
-                height: Some(360),
-                frame_rate: Some(12.0),
-                bitrate: Some(512),
-                gov_length: Some(50),
-                profile: Some("Main".to_string()),
-            }],
-            "{media2:?}"
-        );
-        assert_eq!(
-            media.get_video_encoder_options("Encoder_2").await.unwrap(),
-            [VideoEncoderOptions {
-                encoding: "H264".to_string(),
-                resolutions: vec![(640, 360)],
-                frame_rate: Some((1.0, 25.0)),
-                frame_rates: vec![],
-                bitrate: Some((32, 8192)),
-                gov_length: Some((1, 250)),
-                quality: Some((0.0, 5.0)),
-                profiles: vec!["Main".to_string(), "High".to_string()],
-            }],
-            "{media2:?}"
-        );
-    }
 }

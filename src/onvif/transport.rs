@@ -8,11 +8,17 @@
 
 use std::time::Duration;
 
+use dashmap::DashSet;
+use once_cell::sync::Lazy;
 use reqwest::header::HeaderMap;
 
 use crate::onvif::error::{OnvifError, OnvifResult};
 use crate::onvif::security::{generate_nonce_created, wsse_username_token};
 use crate::onvif::types::Credentials;
+
+/// The cameras that asked for HTTP Digest, as `http://host:port`. PTZ makes a
+/// transport per command, so the transport can't hold this.
+static WANTS_DIGEST: Lazy<DashSet<String>> = Lazy::new(DashSet::new);
 
 /// SOAP-over-HTTP transport sharing a single reqwest client.
 #[derive(Debug, Clone)]
@@ -33,7 +39,8 @@ impl OnvifTransport {
     /// `<tds:GetDeviceInformation/>`); it is wrapped in a SOAP envelope. When
     /// `creds` is `Some`, a fresh WS-Security UsernameToken header is injected;
     /// if the camera asks for HTTP Digest, the request is sent once more with
-    /// that and without the token.
+    /// that and without the token. From then on the first request to that camera
+    /// has no login, so a wrong password fails once per call and not twice.
     /// On HTTP success the raw response body XML is returned; a SOAP Fault
     /// (whether returned with a 2xx or 4xx/5xx status) is mapped to
     /// [`OnvifError::Soap`].
@@ -61,7 +68,10 @@ impl OnvifTransport {
             }
             None => String::new(),
         };
-        let payload = envelope(&format!("{wsa}{security}"), body_xml);
+        let with_token = envelope(&format!("{wsa}{security}"), body_xml);
+        // The core specification (5.9.1) asks clients not to log in at both
+        // levels in one request, so this one goes with an HTTP login.
+        let without_token = envelope(&wsa, body_xml);
 
         // SOAP 1.2 carries the action in the Content-Type parameter.
         let content_type = format!("application/soap+xml; charset=utf-8; action=\"{soap_action}\"");
@@ -83,15 +93,28 @@ impl OnvifTransport {
             })
         };
 
-        let mut resp = post(payload, HeaderMap::new()).await?;
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            if let Some(c) = creds {
-                // The core specification (5.9.1) asks clients not to log in at
-                // both levels in one request, so this one has no token.
-                let payload = envelope(&wsa, body_xml);
-                if let Some(login) = digest_login(resp.headers(), service_url, c, &payload) {
-                    resp = post(payload, login).await?;
-                }
+        let camera = url::Url::parse(service_url)
+            .map(|u| u.origin().ascii_serialization())
+            .unwrap_or_default();
+        let wants_digest = creds.is_some() && WANTS_DIGEST.contains(&camera);
+        let first = if wants_digest {
+            &without_token
+        } else {
+            &with_token
+        };
+        let mut resp = post(first.clone(), HeaderMap::new()).await?;
+        if let Some(c) = creds {
+            let login = (resp.status() == reqwest::StatusCode::UNAUTHORIZED)
+                .then(|| digest_login(resp.headers(), service_url, c, &without_token))
+                .flatten();
+            if let Some(login) = login {
+                WANTS_DIGEST.insert(camera);
+                resp = post(without_token, login).await?;
+            } else if wants_digest && !resp.status().is_success() {
+                // No challenge this time: another camera at that address, or a
+                // service of this one that wants the token.
+                WANTS_DIGEST.remove(&camera);
+                resp = post(with_token, HeaderMap::new()).await?;
             }
         }
 
