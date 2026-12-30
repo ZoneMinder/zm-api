@@ -1284,6 +1284,17 @@ async fn handle_webrtc_websocket(
             // Handle video packets for streaming (only after DTLS connected)
             result = video_rx.recv(), if streaming_started => {
                 match result {
+                    // The viewer's decoder was set up for the other codec. It
+                    // gets the new one by connecting again.
+                    Ok(packet) if packet.codec != codec => {
+                        info!(
+                            "WebRTC session {}: monitor {} now sends {}; closing",
+                            session_id,
+                            monitor_id,
+                            packet.codec.as_str()
+                        );
+                        break;
+                    }
                     Ok(packet) => {
                         // Feed each NAL into the assembler; when a complete
                         // access unit (frame) is ready, send it as one sample

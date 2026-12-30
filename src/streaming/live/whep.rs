@@ -162,6 +162,7 @@ impl WhepSessions {
             manager,
             handshake,
             source,
+            codec,
             cached,
             MediaPump::new(session_id.clone(), transcoder),
             has_audio,
@@ -233,6 +234,7 @@ async fn run(
     manager: Arc<WebRtcLiveManager>,
     handshake: SessionHandshake,
     source: Arc<MonitorSource>,
+    codec: VideoCodec,
     cached: Option<CachedKeyframe>,
     mut pump: MediaPump,
     has_audio: bool,
@@ -273,6 +275,13 @@ async fn run(
         loop {
             tokio::select! {
                 r = video_rx.recv() => match r {
+                    Ok(p) if p.codec != codec => {
+                        info!(
+                            "WHEP session {session_id}: monitor {monitor_id} now sends {}; closing",
+                            p.codec.as_str()
+                        );
+                        break;
+                    }
                     Ok(p) => { pump.video(&manager, &p).await; }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         debug!("WHEP session {session_id} lagged {n} packets");

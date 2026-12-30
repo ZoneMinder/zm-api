@@ -436,6 +436,39 @@ async fn reordered_frames_keep_their_own_timestamps() {
     assert_eq!(sent, [0, 27_000, 9_000, 18_000, 36_000]);
 }
 
+/// The session was set up for one codec. A client that connects again gets the
+/// other one.
+#[tokio::test]
+async fn another_codec_ends_the_stream() {
+    let fake = Fake::new(VideoCodec::H265, H265);
+    let media = fake.open(1, SourceStream::Primary).await.unwrap();
+    let live = fake.packets.clone();
+    let (tx, mut rx) = mpsc::channel(1024);
+    let playing = tokio::spawn(stream(
+        fake,
+        "good".into(),
+        1,
+        crate::util::time::unix_now() + 3600,
+        Packetizer::new(VideoCodec::H265, 1, 0),
+        media,
+        0,
+        0,
+        tx,
+        Arc::new(Notify::new()),
+    ));
+    rx.recv().await.expect("the keyframe");
+    live.send(VideoPacket {
+        monitor_id: 1,
+        timestamp_us: 0,
+        data: annexb(nal_units(H264)[0]),
+        is_keyframe: false,
+        codec: VideoCodec::H264,
+    })
+    .unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(5), playing).await;
+    ended.expect("stream still running").unwrap();
+}
+
 #[tokio::test]
 async fn a_revoked_link_ends_the_stream() {
     let mut fake = Fake::new(VideoCodec::H264, H264);

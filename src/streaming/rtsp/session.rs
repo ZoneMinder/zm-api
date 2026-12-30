@@ -446,6 +446,13 @@ async fn stream<B: Backend>(
     loop {
         tokio::select! {
             pkt = media.packets.recv() => match pkt {
+                Ok(pkt) if pkt.codec != media.codec => {
+                    info!(
+                        "rtsp: monitor {monitor_id} now sends {}; closing",
+                        pkt.codec.as_str()
+                    );
+                    break;
+                }
                 Ok(pkt) => {
                     let Some(au) = assembler.push(&pkt) else { continue };
                     // An earlier keyframe means the clock restarted: play it.
