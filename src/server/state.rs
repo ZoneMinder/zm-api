@@ -185,7 +185,8 @@ impl AppState {
                 );
             }
         }
-        if config.zmnext.enabled && models.model_path.as_os_str().is_empty() {
+        // Redacted copies use the model too, also where no monitor runs on zm-next.
+        if (config.zmnext.enabled || worker.is_file()) && models.model_path.as_os_str().is_empty() {
             // Unknown: rather keep a model than change it.
             let in_use = crate::repo::zmnext_monitor::ever_used(db.as_ref())
                 .await

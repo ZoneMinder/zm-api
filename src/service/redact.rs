@@ -518,10 +518,8 @@ fn task(state: &AppState, input: &Path, dir: &Path) -> Value {
     let size = onnx_info::read(model)
         .input_size
         .or(worker.detect_input_size);
-    let mut objects = json!({
-        "model_path": model,
-        "ep": worker.detect_hw,
-    });
+    let mut objects = pipeline::detector_hardware(worker);
+    objects["model_path"] = json!(model);
     if let Some(size) = size {
         objects["input_size"] = json!(size);
     }

@@ -175,6 +175,37 @@ fn viewer(uid: u32) -> String {
     )
 }
 
+/// `zm-redact` runs the model the workers have where they run it. It takes the
+/// settings of zm-next's `detect_onnx`, which has no "auto".
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn a_copy_uses_the_hardware_the_workers_use() {
+    let mut s = Setup::new(true).await;
+    for (hw, software, objects) in [
+        ("auto", true, json!({"ep": "cpu"})),
+        ("cuda", true, json!({"ep": "cpu"})),
+        ("cuda", false, json!({"ep": "cuda"})),
+        ("vaapi", false, json!({"ep": "cpu"})),
+        (
+            "openvino",
+            true,
+            json!({"ep": "openvino", "openvino_device": "CPU"}),
+        ),
+    ] {
+        let mut config = (*s.state.config).clone();
+        config.zmnext.pipeline.detect_hw = hw.into();
+        config.zmnext.pipeline.software_detect = software;
+        s.state.config = Arc::new(config);
+        s.app = TestApp::from_state(s.state.clone());
+        let job = s.done("/preview", &viewer(4001), &json!({})).await;
+        assert_eq!(job["status"], "done", "{job}");
+        let mut asked = s.asked()["objects"].clone();
+        let model = asked.as_object_mut().unwrap().remove("model_path");
+        assert_eq!(model, Some(json!("/models/worker.onnx")));
+        assert_eq!(asked, objects, "{hw}");
+    }
+}
+
 async fn preview_then_copy(table: bool) {
     let s = Setup::new(table).await;
     zones::ActiveModel {
