@@ -2792,6 +2792,14 @@ pub(crate) mod tests {
             assert!(!synopsis.as_array().unwrap().contains(&json!("motion")));
             assert!(synopsis.as_array().unwrap().contains(&json!("detection")));
         }
+        // Who asked for motion alone has nothing else to record on.
+        let cfg = PipelineConfig {
+            trigger_types: vec!["motion".into()],
+            ..test_cfg()
+        };
+        let doc = made(&cfg, &[], Analysis::Synopsis);
+        let types = &find(&doc["plugins"][0], "store").unwrap()["cfg"]["trigger_types"];
+        assert_eq!(*types, json!(["motion"]));
         // Someone's own stage for movement still counts, and so does a plates
         // stage that isn't zm-api's.
         let theirs = json!({"plugins": [synopsis_nodes(3)[1].clone(),
