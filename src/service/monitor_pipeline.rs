@@ -321,7 +321,14 @@ pub(super) fn refresh_soon(state: &AppState, monitor_id: u32, what: &'static str
         }
         if mgr.zmnext_worker_running(monitor_id).await {
             tracing::info!("monitor {monitor_id}: {what} changed; updating its zm-next worker");
-            apply_or_log(&state, monitor_id).await;
+            if let WorkerApply::Refused(errors) = apply_to_worker(&state, monitor_id).await {
+                // Left as it is, it would go on with what was just taken away.
+                tracing::warn!(
+                    "monitor {monitor_id}: worker refused its default pipeline ({errors:?}); \
+                     restarting it"
+                );
+                reload_worker(&state, monitor_id).await;
+            }
         } else if let Err(e) = mgr.refresh_zmnext_payload(monitor_id).await {
             // Down, perhaps waiting to be restarted after a crash.
             tracing::warn!("monitor {monitor_id}: couldn't update its next pipeline: {e}");

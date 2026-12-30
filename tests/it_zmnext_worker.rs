@@ -2235,3 +2235,31 @@ async fn a_provider_can_be_tried() {
     rig.send(Method::DELETE, PROVIDER, json!({})).await;
     rig.finish().await;
 }
+
+/// A worker may refuse a pipeline while it runs that it takes when it starts. It
+/// must not go on asking somebody the server no longer has a key for.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn a_removed_provider_is_gone_from_a_worker_that_refuses_the_change() {
+    let _one = VISION.lock().await;
+    let rig = Rig::new("worker_vision_refuses", |_| {}).await;
+    install_plugins(&rig);
+    install_vision(&rig);
+    let set = json!({"provider": "openai", "model": "eye", "api_key": "sk-very-secret"});
+    rig.send(Method::PUT, PROVIDER, set).await;
+    let on = json!({"describe_events": true, "review_events": false});
+    let switches = format!("/monitors/{}/vision", rig.monitor);
+    rig.send(Method::PUT, &switches, on).await;
+    rig.enable().await;
+    assert!(stage(&rig.pipeline(0).await, "describe_vlm").is_some());
+
+    let socket = FakeSocket::open(&rig);
+    rig.router().keep_events_for(&[rig.monitor]).await;
+    rig.worker_says(|w| w.control_peer).await;
+    *socket.refusal.lock().unwrap() = Some(json!([{ "path": "plugins[0]", "message": "no" }]));
+    rig.send(Method::DELETE, PROVIDER, json!({})).await;
+    let after = rig.pipeline(1).await;
+    assert!(stage(&after, "describe_vlm").is_none(), "{after}");
+    socket.task.abort();
+    rig.finish().await;
+}
