@@ -10,6 +10,7 @@
 //! Phase 0 wires the abstraction, the capability probe, config and the disabled
 //! [`NullVectorStore`]; the concrete backends + providers land in later phases.
 
+pub mod cite;
 pub mod fusion;
 pub mod mariadb;
 pub mod provider;
