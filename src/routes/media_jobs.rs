@@ -38,11 +38,19 @@ pub fn add_event_video_routes(router: Router<AppState>, state: AppState) -> Rout
     router.merge(protected.merge(download))
 }
 
-/// The media job queue (Events-gated by the caller).
-pub fn add_job_routes(router: Router<AppState>) -> Router<AppState> {
+/// The media job queue (Events-gated by the caller). A redaction is relayed to the
+/// server that runs it.
+pub fn add_job_routes(router: Router<AppState>, state: AppState) -> Router<AppState> {
+    let to_job_server =
+        middleware::from_fn_with_state(state, crate::cluster::forward::forward_to_job_server);
     let protected = Router::new()
         .route("/api/v3/jobs", get(h::list_jobs))
-        .route("/api/v3/jobs/{id}", get(h::get_job).delete(h::delete_job))
+        .route(
+            "/api/v3/jobs/{id}",
+            get(h::get_job)
+                .delete(h::delete_job)
+                .route_layer(to_job_server),
+        )
         .layer(middleware::from_fn(auth_middleware));
     router.merge(protected)
 }

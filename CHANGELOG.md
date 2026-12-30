@@ -119,6 +119,8 @@ recognisable path forward.
 - Monitors with privacy zones detected nothing on zm-next, and recorded nothing.
 - Zones of a monitor with an Orientation were in the wrong place on zm-next.
 - `degraded` in a zm-next worker's status kept a detector that worked again.
+- A zm-api that starts no longer puts media jobs back in the queue that another
+  server is still running.
 
 ### Upgrading
 - The audit log adds one table, `audit_log`, at the first start. Behind a proxy
