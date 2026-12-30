@@ -145,10 +145,11 @@ what it would have without. `GET /api/v3/zmnext/models` lists the models that ca
 named there. A monitor with a stored pipeline doesn't use these settings: its
 pipeline has its own.
 
-If a camera records things that aren't there, set `confirm_looks`, such as
-`{"confirm_looks": 3}`. The detector must then find something in that many pictures
-before it raises an alarm or starts a recording. Live view shows its box at once.
-Without the setting everything counts at once. It needs a zm-next whose detectors
+One wrong find opens no event. The detector must find something in 3 pictures, and it
+must move, before it raises an alarm or starts a recording. A person who only stands
+there counts after 3 seconds. Recordings begin 5 seconds before the alarm, and live
+view shows a box at once. Set `confirm_looks` to ask for more pictures, or to 1 to let
+everything count at once. It needs a zm-next whose detectors
 have it: `applies` in the answer of the `GET` lists it then.
 
 #### Detection models

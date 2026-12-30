@@ -18,8 +18,9 @@ recognisable path forward.
   as they are. See
   [Configuration](https://zoneminder.github.io/zm-api/guide/configuration.html#event-descriptions-and-review).
 - **`confirm_looks` in a monitor's detection settings** says in how many pictures
-  something must be found before it raises an alarm or starts a recording. It needs
-  a zm-next that has it. zm-api opens no event for an object that zm-next marks
+  something must be found before it raises an alarm or starts a recording. The
+  default is 3, so one wrong find opens no event. A person who only stands there
+  counts after 3 seconds. It needs a zm-next that has it. zm-api opens no event for an object that zm-next marks
   `tentative`.
 - `GET /api/v3/monitors/{id}/zmnext` has `problem_details`, which says of each of its
   `problems` whether it stops the recording.
