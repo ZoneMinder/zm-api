@@ -42,8 +42,10 @@ monitor itself can be captured by ZoneMinder or by zm-next.
 Without anyone to keep visible you can skip the preview.
 
 The finished job says in `result.kept` how much of each kept person shows, from 0 to
-1. Someone close to the camera shows. Someone small among other people mostly stays
-hidden, because the others may be in the same place. When you watch the copy, look
+1. Someone alone and close to the camera shows. Someone small among other people mostly
+stays hidden, because the others may be in the same place. When the detector loses
+someone beside the kept person, it hides both until it sees the other one again or the
+kept person has moved away. When you watch the copy, look
 closely at the kept person. Two people who walk side by side can count as one, and
 then both show.
 
@@ -54,7 +56,7 @@ then both show.
 | `preview_job_id` | The preview the numbers are from |
 | `style` | `solid` (black, the default) or `pixelate` in large blocks |
 | `sound` | Keep the sound. Off by default |
-| `occupants` | With people or faces, cover the windows of moving vehicles and the space above cycles too. On by default |
+| `occupants` | With people or faces, cover the windows of moving vehicles and the space above cycles too, also of a kept one. On by default |
 
 The monitor's privacy zones are always covered, in the preview too. The copy has
 no title, place or camera name in its metadata. A name or time that the camera draws
@@ -65,8 +67,8 @@ into the picture stays, unless a privacy zone covers it.
 ## If something goes wrong
 
 The job fails and there is no copy. That includes a missing model, a recording
-with a damaged part, a recording in which nothing to cover was found, too little disk
-space, and a job that takes too long. `error` says which. A frame the detector could
+with a damaged part, a recording in which nothing to cover was found, a copy in which
+the detector still finds someone, too little disk space, and a job that takes too long. `error` says which. A frame the detector could
 not look at is covered whole.
 
 A few recordings are refused for now:
