@@ -11,6 +11,7 @@ pub mod ai_datasets;
 pub mod ai_models;
 pub mod ai_object_classes;
 pub mod app_entity_impl;
+pub mod audit_log;
 pub mod config;
 pub mod control_presets;
 pub mod controls;

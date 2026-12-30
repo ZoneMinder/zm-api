@@ -380,6 +380,16 @@ max_bytes = 0
 # Log what would be deleted without deleting (eyeball before enforcing).
 dry_run = false
 
+# Who did what: sign-ins, changes, daemon control, PTZ, exports and downloads.
+# Administrators read it at GET /api/v3/audit. Nothing here has to do with
+# [maintenance.audit] above, which tidies ZoneMinder's events.
+[audit_log]
+enabled = true
+# Also record who watched live or recorded video. This writes a lot.
+record_viewing = false
+# Remove entries older than this many days. 0 keeps them for ever.
+retention_days = 365
+
 # Multi-server installs only. Each ZoneMinder server runs its own zm-api, and
 # a request for a monitor another server runs is relayed to the zm-api there,
 # with the caller's own token. Every server must use the same JWT key files
