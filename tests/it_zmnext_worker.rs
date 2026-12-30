@@ -1556,6 +1556,69 @@ async fn detection_settings_follow_the_shape_of_the_pipeline() {
     rig.finish().await;
 }
 
+/// zm-next gets the camera's own picture, whatever way the monitor turns it, so
+/// it needs the zones as they lie there. A privacy zone nobody can place keeps
+/// the recorder and the detector away.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn a_turned_monitors_zones_lie_on_the_cameras_picture() {
+    use zm_api::entity::{sea_orm_active_enums::Orientation, zones};
+    let rig = Rig::new("worker_turned", |_| {}).await;
+    let turned = monitors::ActiveModel {
+        id: Set(rig.monitor),
+        orientation: Set(Orientation::Rotate90),
+        ..Default::default()
+    };
+    turned.update(&rig.db).await.unwrap();
+    rig.add_zone("Active", "70.00,0.00 100.00,0.00 100.00,20.00 70.00,20.00")
+        .await;
+    rig.enable().await;
+    // Its top right corner is the camera's top left.
+    let plain = rig.pipeline(0).await;
+    let zones = detector(&plain)["cfg"]["zones"].as_array().unwrap();
+    let mine = zones.iter().find(|z| z["name"] == "Active").unwrap();
+    let on_camera = json!([[0, 30], [0, 0], [20, 0], [20, 30]]);
+    assert_eq!(mine["points"], on_camera);
+
+    let id = rig
+        .add_zone("Privacy", "70.00,0.00 100.00,0.00 100.00,20.00 70.00,20.00")
+        .await;
+    let masked = rig.pipeline(1).await;
+    let branches = masked["plugins"][0]["children"].as_array().unwrap();
+    assert_eq!(branches.len(), 2, "{masked}");
+    for branch in branches {
+        let mask = &branch["children"][0];
+        assert_eq!(mask["kind"], "privacy_mask");
+        assert_eq!(mask["cfg"]["regions"], json!([on_camera]));
+    }
+    let status = format!("/monitors/{}/zmnext", rig.monitor);
+    let ask = || rig.send(Method::GET, &status, json!({}));
+    assert_eq!(ask().await["problems"], json!([]));
+
+    // Pixels, from a ZoneMinder before 1.37, of a picture of unknown size.
+    let pixels = zones::ActiveModel {
+        id: Set(id as u32),
+        units: Set(zm_api::entity::sea_orm_active_enums::Units::Pixels),
+        coords: Set("350,0 499,0 499,200 350,200".into()),
+        ..Default::default()
+    };
+    pixels.update(&rig.db).await.unwrap();
+    let unsized_ = monitors::ActiveModel {
+        id: Set(rig.monitor),
+        width: Set(0),
+        height: Set(0),
+        ..Default::default()
+    };
+    unsized_.update(&rig.db).await.unwrap();
+    rig.manager.restart_monitor(rig.monitor).await.unwrap();
+    let blind = rig.pipeline(2).await;
+    assert_eq!(blind["plugins"][0]["children"], json!([]), "{blind}");
+    let problems = ask().await["problems"].clone();
+    let said = problems[0].as_str().unwrap();
+    assert!(said.contains("width and height"), "{said}");
+    rig.finish().await;
+}
+
 /// What a form offers: the installed plugins with their schemas as they are, and
 /// the models by name. Validation uses the same schemas with no worker running.
 #[tokio::test]

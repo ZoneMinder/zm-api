@@ -327,8 +327,10 @@ pub fn generate_pipeline(
     // Privacy zones can't be masked on a passthrough recording (store records the
     // compressed capture). When any are present, switch to a transcode topology so
     // the mask reaches detection, live, AND the stored clip.
-    let privacy = privacy_regions(zones);
-    if !privacy.regions.is_empty() {
+    let Ok(privacy) = privacy_regions(zones) else {
+        return capture_only(monitor_id, source_url, username, password, cfg);
+    };
+    if !privacy.is_empty() {
         return build_privacy_transcode_pipeline(
             monitor_id,
             source_url,
@@ -728,16 +730,20 @@ pub fn compose_pipeline(
     events_root: &Path,
 ) -> Option<Value> {
     let mut nodes: Vec<Value> = graph_doc.get("plugins")?.as_array()?.clone();
+    let Ok(privacy) = privacy_regions(zones) else {
+        let doc = capture_only(monitor_id, source_url, username, password, cfg);
+        return Some(doc);
+    };
 
     let given = MonitorZones {
         detect: detect_zones(zones),
         rows: zones_plugin_rows(zones),
-        privacy: privacy_regions(zones),
+        privacy,
     };
     for node in &mut nodes {
         inject_zone_config(node, &given);
     }
-    if !given.privacy.regions.is_empty() && !nodes.iter().any(|n| has_kind(n, "privacy_mask")) {
+    if !given.privacy.is_empty() && !nodes.iter().any(|n| has_kind(n, "privacy_mask")) {
         tracing::error!(
             "monitor {monitor_id} has privacy zones, but its stored pipeline has no \
              privacy_mask: they are recorded and shown unmasked"
@@ -864,6 +870,20 @@ fn build_capture_node(
     })
 }
 
+/// The pipeline of a monitor with a privacy zone that can't be placed
+/// ([`privacy_regions`]): nothing looks at its pictures or keeps them.
+fn capture_only(
+    monitor_id: u32,
+    source_url: &str,
+    username: &str,
+    password: &str,
+    cfg: &PipelineConfig,
+) -> Value {
+    let transport = &cfg.rtsp_transport;
+    let capture = build_capture_node(source_url, username, password, transport, vec![]);
+    pipeline_doc(monitor_id, capture)
+}
+
 /// The monitor's `Path`: recorded, and what the worker's socket carries.
 pub(super) const MAIN_STREAM: u64 = 0;
 /// The monitor's `SecondPath`.
@@ -974,7 +994,8 @@ struct MonitorZones {
     detect: Vec<Value>,
     /// The `zones` plugin's rows.
     rows: Vec<Value>,
-    privacy: PrivacyMask,
+    /// `privacy_mask`'s `regions`, in percent.
+    privacy: Vec<Value>,
 }
 
 /// Recursively inject ZM zone config into the graph: detection zones into any
@@ -989,11 +1010,11 @@ fn inject_zone_config(node: &mut Value, given: &MonitorZones) {
         Some("decode_detect") if !given.detect.is_empty() && cfg_value(node, "zones").is_none() => {
             set_cfg(node, "zones", json!(given.detect));
         }
-        Some("privacy_mask") if !given.privacy.regions.is_empty() => {
-            set_cfg(node, "regions", json!(given.privacy.regions));
+        Some("privacy_mask") if !given.privacy.is_empty() => {
+            set_cfg(node, "regions", json!(given.privacy));
             // The regions are ours, so their units are too: a stored `units`
             // that disagrees would put the mask in the wrong place.
-            set_cfg(node, "units", json!(given.privacy.units()));
+            set_cfg(node, "units", json!("percent"));
         }
         _ => {}
     }
@@ -1191,69 +1212,33 @@ fn detect_zones(zones: &[ZoneSpec]) -> Vec<Value> {
     translate_zones(&as_percent)
 }
 
-/// The regions a `privacy_mask` node blacks out, and the units they are in.
-/// The plugin takes one `units` for all its regions.
-#[derive(Debug, Clone, PartialEq)]
-struct PrivacyMask {
-    regions: Vec<Value>,
-    percent: bool,
-}
-
-impl PrivacyMask {
-    fn units(&self) -> &'static str {
-        if self.percent {
-            "percent"
-        } else {
-            "pixels"
-        }
-    }
-}
-
-/// Turn `Privacy` [`ZoneSpec`]s into `privacy_mask` regions (each a polygon of
-/// `[x,y]` points), dropping any whose polygon fails to parse.
+/// Turn `Privacy` [`ZoneSpec`]s into `privacy_mask` regions, each a polygon of
+/// `[x, y]` points in percent. The plugin scales those to the frame it is fed, so
+/// the mask stays in place when that frame is not the monitor's size (#321).
 ///
-/// The regions go out in percent when every privacy zone has a percent form.
-/// The plugin scales percent to the frame it is fed, so the mask stays in
-/// place when that frame is not the monitor's size, and a frame of another
-/// size is no longer blacked out whole (#321). Pixels are the fallback, for a
-/// pixel zone on a monitor with no size.
-fn privacy_regions(zones: &[ZoneSpec]) -> PrivacyMask {
-    let privacy: Vec<&ZoneSpec> = zones.iter().filter(|z| z.zm_type == "Privacy").collect();
-    let percent = !privacy.is_empty() && privacy.iter().all(|z| z.percent_coords.is_some());
-    let regions = privacy
-        .into_iter()
-        .filter_map(|z| {
-            let coords = match &z.percent_coords {
-                Some(coords) if percent => coords,
-                _ if z.percent => {
-                    // A percent polygon read as pixels would mask the wrong
-                    // corner of the frame.
-                    tracing::error!(
-                        "privacy zone {:?} is in percent, another is in pixels, and the monitor \
-                         has no frame size; it is not masked. Set the monitor's width and height",
-                        z.name
-                    );
-                    return None;
-                }
-                _ => &z.coords,
-            };
-            let points = parse_coords(coords);
-            if points.is_empty() {
-                return None;
-            }
-            Some(Value::Array(points.into_iter().map(point_json).collect()))
+/// `Err` names a zone whose place in the picture isn't known: one in pixels on a
+/// monitor with no size, or one with points that can't be read. Leaving that one
+/// out would show what it hides.
+pub fn privacy_regions(zones: &[ZoneSpec]) -> Result<Vec<Value>, String> {
+    zones
+        .iter()
+        .filter(|z| z.zm_type == "Privacy")
+        .map(|z| {
+            let coords = z.percent_coords.as_deref();
+            let points = coords.and_then(crate::service::polygon::parse_coords);
+            let points = points.ok_or_else(|| z.name.clone())?;
+            Ok(points.iter().map(|p| point_json([p.x, p.y])).collect())
         })
-        .collect();
-    PrivacyMask { regions, percent }
+        .collect()
 }
 
 /// Build a `privacy_mask` node (PROCESS plugin on decoded frames) that blacks out
 /// the given regions, with `children` hung beneath it.
-fn build_privacy_mask_node(privacy: PrivacyMask, children: Vec<Value>) -> Value {
+fn build_privacy_mask_node(privacy: Vec<Value>, children: Vec<Value>) -> Value {
     json!({
         "id": "privacy",
         "kind": "privacy_mask",
-        "cfg": { "mode": "black", "units": privacy.units(), "regions": privacy.regions },
+        "cfg": { "mode": "black", "units": "percent", "regions": privacy },
         "queue_depth": 4,
         "children": children,
     })
@@ -1280,7 +1265,7 @@ fn execution_provider(hw: &str, gpu_works: impl FnOnce() -> bool) -> &'static st
 /// OpenVINO looks at more pictures there, but on every core, and zm-next can't
 /// limit it, so that is only for who asks for it with `detect_hw`.
 /// [`fill_monitor_frame`] sets the size of the pictures.
-fn software_detector(cfg: &PipelineConfig, privacy: Option<PrivacyMask>) -> Value {
+fn software_detector(cfg: &PipelineConfig, privacy: Option<Vec<Value>>) -> Value {
     let hw = match cfg.detect_hw.as_str() {
         // The server doesn't have the GPU it names.
         hw if cfg.software_detect && hw != "openvino" => "cpu",
@@ -1332,21 +1317,12 @@ fn build_privacy_transcode_pipeline(
     cfg: &PipelineConfig,
     mode: StoreMode,
     events_root: &Path,
-    privacy: PrivacyMask,
+    privacy: Vec<Value>,
     analysis: Analysis,
 ) -> Value {
     let mut children = Vec::new();
     if analysis != Analysis::Off {
-        // The detector's pictures are not of the camera's size, so pixels of the
-        // camera's picture would mask the wrong part of them.
-        if privacy.percent {
-            children.push(software_detector(cfg, Some(privacy.clone())));
-        } else {
-            tracing::error!(
-                "monitor {monitor_id} detects nothing: its privacy zones are in pixels and the \
-                 size of its picture isn't known. Set the monitor's width and height"
-            );
-        }
+        children.push(software_detector(cfg, Some(privacy.clone())));
     }
     if mode.records() {
         let mut store = build_store_node(monitor_id, cfg, mode, events_root, &children);
@@ -1415,7 +1391,7 @@ fn mqtt_host_port(url: Option<&str>) -> Option<(String, u16)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::entity::sea_orm_active_enums::CheckMethod;
 
@@ -1686,18 +1662,35 @@ mod tests {
         assert!(find(recording, "detect_onnx").is_none());
 
         // Pixels of a picture whose size nobody knows can't be placed on another.
-        let lost = zone_specs_from_models(
-            &[zone_model(
-                Units::Pixels,
-                ZoneType::Privacy,
-                "0,0 960,0 960,540",
-            )],
-            0,
-            0,
-        );
-        let doc = made(&test_cfg(), &lost, Analysis::Detect);
-        assert!(find(&doc, "detect_onnx").is_none(), "{doc}");
-        assert!(find(&doc, "store").is_some(), "{doc}");
+        // So nothing is recorded, a zone in percent beside it or not.
+        let pixels = zone_model(Units::Pixels, ZoneType::Privacy, "0,0 960,0 960,540");
+        let percent = zone_model(Units::Percent, ZoneType::Privacy, "0,0 50,0 50,50");
+        let broken = zone_model(Units::Percent, ZoneType::Privacy, "0,0 50,0 50;50 0,50");
+        for models in [
+            vec![pixels.clone()],
+            vec![percent.clone(), pixels],
+            vec![percent, broken],
+        ] {
+            let lost = zone_specs_from_models(&models, 0, 0);
+            assert_eq!(privacy_regions(&lost), Err("Z".into()));
+            let stored = compose_pipeline(
+                7,
+                "rtsp://cam/main",
+                "",
+                "",
+                &json!({"plugins": [{"kind": "decode_detect"}]}),
+                &lost,
+                &test_cfg(),
+                StoreMode::Event,
+                Path::new("/tmp/events"),
+            );
+            for doc in [
+                made(&test_cfg(), &lost, Analysis::Detect),
+                stored.unwrap(),
+            ] {
+                assert_eq!(doc["plugins"][0]["children"], json!([]), "{doc}");
+            }
+        }
     }
 
     /// The encoder makes nothing until it is told the size of its pictures, and
@@ -1797,7 +1790,7 @@ mod tests {
         );
     }
 
-    fn zone_model(units: Units, r#type: ZoneType, coords: &str) -> zones::Model {
+    pub(crate) fn zone_model(units: Units, r#type: ZoneType, coords: &str) -> zones::Model {
         zones::Model {
             id: 1,
             monitor_id: 1,
@@ -1931,39 +1924,26 @@ mod tests {
         assert!(zones[0].get("units").is_none());
         assert_eq!(zones[1]["points"], json!([[0, 0], [640, 0], [640, 480]]));
         // privacy_mask gets the stored percent, not the converted pixels.
-        let privacy = privacy_regions(&specs);
-        assert_eq!(privacy.units(), "percent");
         assert_eq!(
-            privacy.regions,
+            privacy_regions(&specs).unwrap(),
             vec![json!([[0, 0], [50, 0], [50, 50], [0, 50]])]
         );
     }
 
     /// #321: a pixel privacy zone goes out in percent of the monitor's size,
-    /// so it lands in the same place on a frame of another size. With no
-    /// monitor size it stays pixels, and a percent zone beside it is dropped
-    /// because the plugin takes one unit for all regions.
+    /// so it lands in the same place on a frame of another size.
     #[test]
     fn privacy_regions_go_out_in_percent() {
         let models = [
             zone_model(Units::Pixels, ZoneType::Privacy, "0,0 960,0 960,540 0,540"),
             zone_model(Units::Percent, ZoneType::Privacy, "50,50 100,50 100,100"),
         ];
-        let privacy = privacy_regions(&zone_specs_from_models(&models, 1920, 1080));
-        assert_eq!(privacy.units(), "percent");
         assert_eq!(
-            privacy.regions,
+            privacy_regions(&zone_specs_from_models(&models, 1920, 1080)).unwrap(),
             vec![
                 json!([[0, 0], [50, 0], [50, 50], [0, 50]]),
                 json!([[50, 50], [100, 50], [100, 100]]),
             ]
-        );
-
-        let unsized_mask = privacy_regions(&zone_specs_from_models(&models, 0, 0));
-        assert_eq!(unsized_mask.units(), "pixels");
-        assert_eq!(
-            unsized_mask.regions,
-            vec![json!([[0, 0], [960, 0], [960, 540], [0, 540]])]
         );
     }
 
@@ -2009,10 +1989,8 @@ mod tests {
         let zones = translate_zones(&specs);
         assert_eq!(zones[0]["units"], "percent");
         assert_eq!(zones[0]["points"], json!([[12.5, 25], [50, 25], [50, 75]]));
-        let privacy = privacy_regions(&specs);
-        assert_eq!(privacy.units(), "percent");
         assert_eq!(
-            privacy.regions,
+            privacy_regions(&specs).unwrap(),
             vec![json!([[0, 0], [50, 0], [50, 50], [0, 50]])]
         );
     }
@@ -2173,7 +2151,7 @@ mod tests {
         assert!(plain.contains("\"store\""));
         assert!(!plain.contains("detect"), "{plain}");
         let masked = kinds(&[ZoneSpec {
-            coords: "0,0 9,0 9,9".into(),
+            percent_coords: Some("0,0 9,0 9,9".into()),
             zm_type: "Privacy".into(),
             ..Default::default()
         }]);
@@ -2847,7 +2825,7 @@ mod tests {
             min_pixel_threshold: None,
             max_pixel_threshold: None,
             percent: false,
-            percent_coords: None,
+            percent_coords: Some("1,1 2,1 2,2 1,2".to_string()),
             ..Default::default()
         }];
         let p = compose_pipeline(
@@ -2868,6 +2846,6 @@ mod tests {
         assert_eq!(regions.len(), 1);
         // mode is preserved; regions injected with their units.
         assert_eq!(pm["cfg"]["mode"], "black");
-        assert_eq!(pm["cfg"]["units"], "pixels");
+        assert_eq!(pm["cfg"]["units"], "percent");
     }
 }

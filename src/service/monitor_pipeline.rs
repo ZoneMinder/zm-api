@@ -350,6 +350,10 @@ pub async fn worker_status(
         Some(mgr) => mgr.zmnext_worker_status(monitor_id).await.map(Into::into),
         None => None,
     };
+    let problems = match &state.daemon_manager {
+        Some(mgr) if use_zmnext => mgr.zmnext_problems(monitor_id).await,
+        _ => Vec::new(),
+    };
     Ok(
         crate::dto::response::monitor_pipeline::ZmNextWorkerStatusResponse {
             monitor_id,
@@ -361,6 +365,7 @@ pub async fn worker_status(
                 .source_router
                 .as_ref()
                 .and_then(|r| r.worker_status(monitor_id)),
+            problems,
         },
     )
 }

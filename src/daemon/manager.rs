@@ -115,6 +115,8 @@ pub struct DaemonManager {
     /// Monitors whose worker runs its own model although shared inference is on,
     /// because `zm-infer` kept failing it. Until zm-api restarts.
     own_model: Arc<RwLock<std::collections::HashSet<u32>>>,
+    /// What each monitor's worker was told to do without, for its status.
+    zmnext_problems: Arc<RwLock<HashMap<u32, Vec<String>>>>,
 }
 
 impl DaemonManager {
@@ -137,6 +139,7 @@ impl DaemonManager {
             shm_dir: Arc::new(std::sync::RwLock::new(PathBuf::from(DEFAULT_SHM_PATH))),
             infer_spawn_lock: Arc::new(tokio::sync::Mutex::new(())),
             own_model: Default::default(),
+            zmnext_problems: Default::default(),
         }
     }
 
@@ -211,6 +214,7 @@ impl DaemonManager {
             shm_dir: Arc::new(std::sync::RwLock::new(PathBuf::from(DEFAULT_SHM_PATH))),
             infer_spawn_lock: Arc::new(tokio::sync::Mutex::new(())),
             own_model: Default::default(),
+            zmnext_problems: Default::default(),
         }
     }
 
@@ -2397,7 +2401,8 @@ impl DaemonManager {
     )> {
         let monitor_id = monitor.id;
         let mut graph_secrets = crate::service::zmnext::secrets::SecretMap::new();
-        let zones = match &self.db {
+        let mut problems = Vec::new();
+        let mut zones = match &self.db {
             Some(db) => {
                 zones::Entity::find()
                     .filter(zones::Column::MonitorId.eq(monitor_id))
@@ -2407,8 +2412,25 @@ impl DaemonManager {
             None => Vec::new(),
         };
         let (width, height) = crate::repo::monitors::capture_size(monitor);
+        crate::service::zone_orientation::put_on_the_cameras_picture(
+            &mut zones,
+            &monitor.orientation,
+            width,
+            height,
+        );
         let (width, height) = (u32::from(width), u32::from(height));
         let zone_specs = pipeline::zone_specs_from_models(&zones, width, height);
+        if let Err(zone) = pipeline::privacy_regions(&zone_specs) {
+            let why = if width == 0 || height == 0 {
+                "the size of the camera's picture isn't known. Set the monitor's width and height"
+            } else {
+                "its points can't be read. Draw it again"
+            };
+            problems.push(format!(
+                "Nothing is recorded or detected, because the privacy zone {zone:?} can't be \
+                 placed: {why}."
+            ));
+        }
         let events_root = self.zmnext_events_root(monitor).await;
         let mode = pipeline::StoreMode::from_monitor(&monitor.recording, &monitor.analysing);
 
@@ -2548,6 +2570,14 @@ impl DaemonManager {
                 warn!("monitor {monitor_id}: the installed zm-next doesn't have {what}; left out");
             }
         }
+
+        for problem in &problems {
+            error!("monitor {monitor_id}: {problem}");
+        }
+        self.zmnext_problems
+            .write()
+            .await
+            .insert(monitor_id, problems);
 
         if configure_form {
             let camera = crate::service::zmnext::control::split_camera_credentials(&mut value);
@@ -2929,6 +2959,11 @@ impl DaemonManager {
     /// State of the monitor's primary capture daemon, `None` if untracked.
     /// Status of a monitor's zm-next worker entry, whether or not the monitor is
     /// currently flagged for zm-next.
+    pub async fn zmnext_problems(&self, monitor_id: u32) -> Vec<String> {
+        let problems = self.zmnext_problems.read().await;
+        problems.get(&monitor_id).cloned().unwrap_or_default()
+    }
+
     pub async fn zmnext_worker_status(&self, monitor_id: u32) -> Option<ProcessStatus> {
         let processes = self.processes.read().await;
         processes
