@@ -7,6 +7,12 @@
 //!   and encoding).
 //! - **GetStreamUri** — resolve an RTP-Unicast/RTSP stream URI for a profile.
 //! - **GetSnapshotUri** — resolve a JPEG snapshot URI for a profile.
+//! - **GetVideoEncoderConfigurations** / **GetVideoEncoderConfigurationOptions**
+//!   — how the video encoders are set, and what they can be set to.
+//!
+//! [`media2`](super::media2) does the same for the newer service and shares the
+//! types and parsers here. [`camera_media`](super::camera_media) picks between
+//! the two.
 //!
 //! Each method builds the SOAP body for the operation, hands it to
 //! [`OnvifTransport::call`] against the Media service XAddr, and parses the
@@ -29,6 +35,7 @@ use crate::onvif::error::{OnvifError, OnvifResult};
 use crate::onvif::transport::OnvifTransport;
 use crate::onvif::types::Credentials;
 use crate::onvif::xml::{general_ref_content, text_content};
+use crate::onvif::xml_tree::Element;
 
 /// ONVIF Media service WSDL namespace (`trt:` by convention).
 const MEDIA_NS: &str = "http://www.onvif.org/ver10/media/wsdl";
@@ -69,6 +76,52 @@ pub struct MediaUri {
     pub invalid_after_reboot: Option<bool>,
     /// ISO-8601 duration the URI is valid for (e.g. `PT0S` = no timeout).
     pub timeout: Option<String>,
+}
+
+/// How one of the camera's video encoders is set.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VideoEncoder {
+    /// Configuration token, the handle for the options call.
+    pub token: String,
+    /// Human-readable name.
+    pub name: Option<String>,
+    /// `H264`, `H265`, `JPEG` or `MPEG4`.
+    pub encoding: Option<String>,
+    /// Width in pixels.
+    pub width: Option<u32>,
+    /// Height in pixels.
+    pub height: Option<u32>,
+    /// The highest frame rate, in frames per second.
+    pub frame_rate: Option<f32>,
+    /// The highest bitrate, in kbit/s.
+    pub bitrate: Option<u32>,
+    /// Frames from one keyframe to the next.
+    pub gov_length: Option<u32>,
+    /// Codec profile, such as `Main`.
+    pub profile: Option<String>,
+}
+
+/// What a video encoder can be set to in one encoding. Ranges are the lowest
+/// and highest value.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VideoEncoderOptions {
+    /// `H264`, `H265`, `JPEG` or `MPEG4`.
+    pub encoding: String,
+    /// Width and height in pixels.
+    pub resolutions: Vec<(u32, u32)>,
+    /// Frames per second.
+    pub frame_rate: Option<(f32, f32)>,
+    /// The frame rates to choose from, where the camera lists them. Only
+    /// Media2 can.
+    pub frame_rates: Vec<f32>,
+    /// kbit/s.
+    pub bitrate: Option<(u32, u32)>,
+    /// Frames from one keyframe to the next.
+    pub gov_length: Option<(u32, u32)>,
+    /// Picture quality on the camera's own scale; higher is better.
+    pub quality: Option<(f32, f32)>,
+    /// Codec profiles, such as `Main`.
+    pub profiles: Vec<String>,
 }
 
 /// Transport protocol requested in a `StreamSetup`.
@@ -219,10 +272,54 @@ impl MediaClient {
             .await?;
         parse_media_uri(&xml)
     }
+
+    /// `GetVideoEncoderConfigurations` — how the video encoders are set.
+    pub async fn get_video_encoders(&self) -> OnvifResult<Vec<VideoEncoder>> {
+        let body = format!("<trt:GetVideoEncoderConfigurations xmlns:trt=\"{MEDIA_NS}\"/>");
+        let xml = self
+            .transport
+            .call(
+                &self.service_url,
+                &format!("{ACTION_BASE}/GetVideoEncoderConfigurations"),
+                &body,
+                self.creds.as_ref(),
+                self.timeout,
+            )
+            .await?;
+        parse_video_encoders(&xml)
+    }
+
+    /// `GetVideoEncoderConfigurationOptions` — what one encoder can be set to,
+    /// an entry per encoding. This service has no name for H.265.
+    pub async fn get_video_encoder_options(
+        &self,
+        encoder_token: &str,
+    ) -> OnvifResult<Vec<VideoEncoderOptions>> {
+        let body = format!(
+            concat!(
+                "<trt:GetVideoEncoderConfigurationOptions xmlns:trt=\"{media}\">",
+                "<trt:ConfigurationToken>{token}</trt:ConfigurationToken>",
+                "</trt:GetVideoEncoderConfigurationOptions>",
+            ),
+            media = MEDIA_NS,
+            token = xml_escape(encoder_token),
+        );
+        let xml = self
+            .transport
+            .call(
+                &self.service_url,
+                &format!("{ACTION_BASE}/GetVideoEncoderConfigurationOptions"),
+                &body,
+                self.creds.as_ref(),
+                self.timeout,
+            )
+            .await?;
+        parse_video_encoder_options(&xml)
+    }
 }
 
 /// Minimal XML escaping for element/attribute text we emit.
-fn xml_escape(s: &str) -> String {
+pub(super) fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -249,7 +346,9 @@ fn local_name(qname: &str) -> String {
 fn attr_local<'a>(e: &'a quick_xml::events::BytesStart<'a>, want: &str) -> Option<String> {
     for attr in e.attributes().flatten() {
         if local_name(attr.key.as_ref()) == want {
-            return Some(attr.value.clone().into_owned());
+            // A token goes back to the camera, so `&amp;` has to be read.
+            let value = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0);
+            return Some(value.unwrap_or(attr.value).into_owned());
         }
     }
     None
@@ -260,8 +359,8 @@ fn attr_local<'a>(e: &'a quick_xml::events::BytesStart<'a>, want: &str) -> Optio
 /// Prefix-agnostic and tolerant of missing optional fields. Each `<Profiles>`
 /// (or `<Profile>`) element with a `token` attribute becomes one profile; its
 /// `Name` and nested `VideoEncoderConfiguration` (encoding + resolution) are
-/// captured when present.
-fn parse_profiles(xml: &str) -> OnvifResult<Vec<MediaProfile>> {
+/// captured when present. Media2 calls that one `VideoEncoder`.
+pub(super) fn parse_profiles(xml: &str) -> OnvifResult<Vec<MediaProfile>> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
 
@@ -348,8 +447,12 @@ fn assign_profile_field(p: &mut MediaProfile, stack: &[String], local: &str, tex
         "Name" if parent_is(stack, &["Profiles", "Profile"]) && p.name.is_none() => {
             p.name = Some(text.to_string());
         }
-        // `<Encoding>` inside a VideoEncoderConfiguration.
-        "Encoding" if ancestor_is(stack, "VideoEncoderConfiguration") && p.encoding.is_none() => {
+        // `<Encoding>` inside a VideoEncoderConfiguration (Media2: VideoEncoder).
+        "Encoding"
+            if p.encoding.is_none()
+                && (ancestor_is(stack, "VideoEncoderConfiguration")
+                    || ancestor_is(stack, "VideoEncoder")) =>
+        {
             p.encoding = Some(text.to_string());
         }
         // `<Width>` / `<Height>` inside a Resolution (which itself is inside the
@@ -388,8 +491,9 @@ fn ancestor_is(stack: &[String], name: &str) -> bool {
 
 /// Parse a `GetStreamUriResponse` / `GetSnapshotUriResponse` into a
 /// [`MediaUri`]. Both responses wrap a `<MediaUri>`/`<Uri>` payload with the
-/// same shape: a `<Uri>` plus optional validity metadata.
-fn parse_media_uri(xml: &str) -> OnvifResult<MediaUri> {
+/// same shape: a `<Uri>` plus optional validity metadata. Media2 sends the
+/// `<Uri>` alone.
+pub(super) fn parse_media_uri(xml: &str) -> OnvifResult<MediaUri> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
 
@@ -453,8 +557,93 @@ fn parse_media_uri(xml: &str) -> OnvifResult<MediaUri> {
     Ok(out)
 }
 
+/// Parse a `GetVideoEncoderConfigurationsResponse` of either service. Media2
+/// moved the GOP length and codec profile from an element per codec into
+/// attributes.
+pub(super) fn parse_video_encoders(xml: &str) -> OnvifResult<Vec<VideoEncoder>> {
+    let doc = Element::parse(xml)?;
+    let response = doc
+        .find("GetVideoEncoderConfigurationsResponse")
+        .ok_or_else(|| OnvifError::Parse("no encoder configurations".to_string()))?;
+    Ok(response
+        .children("Configurations")
+        .map(|c| {
+            let resolution = c.child("Resolution");
+            let rate = c.child("RateControl");
+            let codec = c.child("H264").or_else(|| c.child("MPEG4"));
+            VideoEncoder {
+                token: c.attribute("token").unwrap_or_default().to_string(),
+                name: c.text_of("Name").map(String::from),
+                encoding: c.text_of("Encoding").map(String::from),
+                width: resolution.and_then(|r| r.number_of("Width")),
+                height: resolution.and_then(|r| r.number_of("Height")),
+                frame_rate: rate.and_then(|r| r.number_of("FrameRateLimit")),
+                bitrate: rate.and_then(|r| r.number_of("BitrateLimit")),
+                gov_length: match c.attribute("GovLength") {
+                    Some(v) => v.trim().parse().ok(),
+                    None => codec.and_then(|e| e.number_of("GovLength")),
+                },
+                profile: c
+                    .attribute("Profile")
+                    .or_else(|| codec?.text_of("H264Profile"))
+                    .or_else(|| codec?.text_of("Mpeg4Profile"))
+                    .map(String::from),
+            }
+        })
+        .collect())
+}
+
+/// Parse this service's `GetVideoEncoderConfigurationOptionsResponse`: an
+/// element per codec, and the bitrates in a second one under `Extension`.
+fn parse_video_encoder_options(xml: &str) -> OnvifResult<Vec<VideoEncoderOptions>> {
+    let doc = Element::parse(xml)?;
+    let options = doc
+        .find("GetVideoEncoderConfigurationOptionsResponse")
+        .and_then(|r| r.child("Options"))
+        .ok_or_else(|| OnvifError::Parse("no encoder options".to_string()))?;
+    let extension = options.child("Extension");
+    Ok(["H264", "MPEG4", "JPEG"]
+        .into_iter()
+        .filter_map(|encoding| {
+            let extended = extension.and_then(|e| e.child(encoding));
+            let codec = options.child(encoding).or(extended)?;
+            Some(VideoEncoderOptions {
+                encoding: encoding.to_string(),
+                resolutions: resolutions(codec),
+                frame_rate: range(codec, "FrameRateRange"),
+                frame_rates: Vec::new(),
+                bitrate: extended.and_then(|e| range(e, "BitrateRange")),
+                gov_length: range(codec, "GovLengthRange"),
+                quality: range(options, "QualityRange"),
+                profiles: codec
+                    .children
+                    .iter()
+                    .filter(|c| {
+                        c.name == "H264ProfilesSupported" || c.name == "Mpeg4ProfilesSupported"
+                    })
+                    .filter_map(|c| c.text().map(String::from))
+                    .collect(),
+            })
+        })
+        .collect())
+}
+
+/// The picture sizes under `options`, leaving out any without two numbers.
+pub(super) fn resolutions(options: &Element) -> Vec<(u32, u32)> {
+    options
+        .children("ResolutionsAvailable")
+        .filter_map(|r| Some((r.number_of("Width")?, r.number_of("Height")?)))
+        .collect()
+}
+
+/// The `Min` and `Max` in the child called `name`.
+pub(super) fn range<T: std::str::FromStr>(options: &Element, name: &str) -> Option<(T, T)> {
+    let r = options.child(name)?;
+    Some((r.number_of("Min")?, r.number_of("Max")?))
+}
+
 /// Parse an XML-schema boolean (`true`/`false`/`1`/`0`).
-fn parse_bool(s: &str) -> Option<bool> {
+pub(super) fn parse_bool(s: &str) -> Option<bool> {
     match s.trim() {
         "true" | "1" => Some(true),
         "false" | "0" => Some(false),
@@ -614,6 +803,15 @@ mod tests {
         assert_eq!(audio.encoding, None);
         assert_eq!(audio.width, None);
         assert_eq!(audio.height, None);
+    }
+
+    #[test]
+    fn a_token_is_read_as_the_camera_meant_it() {
+        // The last one is not valid XML, but it is still the camera's token.
+        for (sent, token) in [("a&amp;b", "a&b"), ("a", "a"), ("a&b", "a&b")] {
+            let xml = format!("<r><Profiles token=\"{sent}\"/></r>");
+            assert_eq!(parse_profiles(&xml).unwrap()[0].token, token);
+        }
     }
 
     #[test]

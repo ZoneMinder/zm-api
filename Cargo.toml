@@ -30,17 +30,19 @@ default = ["onvif"]
 onvif-core = []
 onvif-device = ["onvif-core"]
 onvif-media = ["onvif-core"]
+# Media2 (Profile T), with the older Media service behind it per call.
+onvif-media2 = ["onvif-media"]
 onvif-ptz = ["onvif-core"]
 onvif-events = ["onvif-core"]
-# The discovery *service* layer queries Device + Media to inspect a candidate,
+# The discovery *service* layer queries Device + Media/Media2 to inspect a candidate,
 # so the feature composes them.
-onvif-discovery = ["onvif-core", "onvif-device", "onvif-media"]
+onvif-discovery = ["onvif-core", "onvif-device", "onvif-media2"]
 
-# ONVIF profile umbrellas (the capability set a deployment targets). media2,
-# imaging, recording/replay and analytics are not yet implemented, so the T/G/M
-# umbrellas currently map to the implemented subset.
+# ONVIF profile umbrellas (the capability set a deployment targets). Imaging,
+# recording/replay and analytics are not yet implemented, so the T/G/M umbrellas
+# currently map to the implemented subset.
 onvif-profile-s = ["onvif-device", "onvif-media", "onvif-ptz", "onvif-events", "onvif-discovery"]
-onvif-profile-t = ["onvif-profile-s"]
+onvif-profile-t = ["onvif-profile-s", "onvif-media2"]
 onvif-profile-g = ["onvif-device"]
 onvif-profile-m = ["onvif-device", "onvif-events"]
 
