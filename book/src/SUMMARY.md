@@ -26,6 +26,7 @@
 - [Live streaming](guide/streaming.md)
 - [Live events](guide/live-events.md)
 - [Event search](guide/search.md)
+- [Plates, speeds, faces and reviews](guide/analysis-results.md)
 - [API reference](reference/api.md)
 
 # Reference

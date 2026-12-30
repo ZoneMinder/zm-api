@@ -37,8 +37,19 @@ recognisable path forward.
 - `POST /discovery/inspect` says in `analytics_metadata` whether the camera has a
   metadata stream set up with its own analytics. It is `null` when the camera
   doesn't say.
+- zm-next: zm-api keeps the number plates, vehicle speeds, enrolled faces and
+  reviews its workers send, and you can read them. `GET /api/v3/plates` finds a
+  plate exactly, by a part, or with one wrong character. `GET /api/v3/speeds`,
+  `/faces` and `/reviews` list the rest, and `GET /api/v3/events/{id}/results`
+  returns everything found in one event. See
+  [Plates, speeds, faces and reviews](https://zoneminder.github.io/zm-api/guide/analysis-results.html).
+- zm-next: plates, faces and speeds are deleted after 30 days, or with their
+  event if that goes first. Set `zmnext.results.retention_days` to change it.
 
 ### Changed
+- zm-next: every description of an event is kept, where a new one used to replace
+  the last. `Notes` still shows the last one, and search reads the newest 2000
+  characters.
 - `count` in a search response follows the question. When a word can't be counted
   by, as in "how many red cars", `count` is null and `approximate_count` has the
   number and the words it leaves out.

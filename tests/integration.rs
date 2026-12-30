@@ -111,6 +111,8 @@ mod it_zmnext_control;
 mod it_zmnext_events;
 mod it_zmnext_ingest;
 mod it_zmnext_monitor;
+#[cfg(unix)]
+mod it_zmnext_results;
 mod it_zmnext_secrets;
 #[cfg(unix)]
 mod it_zmnext_worker;

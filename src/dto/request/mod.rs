@@ -35,6 +35,7 @@ pub mod ptz;
 pub mod reports;
 #[allow(clippy::module_inception)]
 mod request;
+pub mod results;
 pub mod role_permissions;
 pub mod roles;
 pub mod search;

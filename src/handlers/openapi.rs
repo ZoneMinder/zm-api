@@ -137,6 +137,13 @@ use crate::util::claim::UserClaims;
         crate::handlers::search::search_status,
         crate::handlers::search::search_index_progress,
 
+        // what zm-next's analysis stages found
+        crate::handlers::results::list_plates,
+        crate::handlers::results::list_speeds,
+        crate::handlers::results::list_faces,
+        crate::handlers::results::list_reviews,
+        crate::handlers::results::get_event_results,
+
         // events tags
         crate::handlers::events_tags::create_event_tag,
         crate::handlers::events_tags::delete_event_tag,
@@ -573,6 +580,13 @@ use crate::util::claim::UserClaims;
             crate::service::search::backfill::BackfillProgress,
             crate::service::search::backfill::BackfillState,
 
+            // what zm-next's analysis stages found
+            crate::dto::response::results::PaginatedPlatesResponse,
+            crate::dto::response::results::PaginatedSpeedsResponse,
+            crate::dto::response::results::PaginatedFacesResponse,
+            crate::dto::response::results::PaginatedReviewsResponse,
+            crate::dto::response::results::EventResultsResponse,
+
             // event summaries
             crate::dto::response::event_summaries::EventSummaryResponse,
 
@@ -832,6 +846,7 @@ use crate::util::claim::UserClaims;
         )
     ),
     tags(
+        (name = "Analysis Results", description = "Number plates, vehicle speeds, faces and reviews from zm-next"),
         (name = "Auth", description = "Authentication endpoints"),
         (name = "Config", description = "Config management endpoints"),
         (name = "Control Presets", description = "Monitor control presets"),

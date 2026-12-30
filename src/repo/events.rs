@@ -524,6 +524,11 @@ where
             .await?;
     }
     txn.commit().await?;
+    // zm-api's own tables, which a failed migration can leave out: that mustn't
+    // keep the event. The hourly sweep removes what stays behind.
+    if let Err(e) = super::zmnext_results::delete_by_event(conn, id).await {
+        tracing::debug!("event {id}'s zm-next results are still there: {e}");
+    }
     Ok(Removal::Removed)
 }
 

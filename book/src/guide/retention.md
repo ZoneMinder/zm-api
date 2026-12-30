@@ -37,6 +37,9 @@ so both remove the same things: the event's directory on disk plus its `Frames`,
 `Events_Hour`/`Day`/`Week`/`Month`, and `Events_Archived` rows, transactionally.
 No foreign key cascade covers those, which is why it is centralised.
 
+What zm-next found in the event goes too. Plates and faces also have
+[a limit of their own](analysis-results.md#how-long-they-are-kept).
+
 On-disk paths honour the per-event `Storage` row and ZoneMinder's Deep, Medium,
 and Shallow layout schemes.
 

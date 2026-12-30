@@ -206,6 +206,12 @@ impl AppState {
             }
         }
 
+        // Plates, faces and the rest of what zm-next found go with their event
+        // or when they are old enough, whether or not zm-next is still on.
+        if schema_behind.is_none() {
+            crate::service::zmnext::results::spawn_sweep(db.clone(), config.zmnext.results.clone());
+        }
+
         // Native replacements for the Perl maintenance daemons. Each is
         // independently switchable and all default off, so an existing install
         // keeps running zmstats/zmaudit/zmtelemetry until the operator moves
