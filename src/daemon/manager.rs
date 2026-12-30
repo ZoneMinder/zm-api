@@ -2499,8 +2499,8 @@ impl DaemonManager {
             };
             problems.push(Problem {
                 text: format!(
-                    "Nothing is recorded or detected, because the privacy zone {zone:?} can't be \
-                     placed: {why}."
+                    "Nothing is recorded, detected or shown live, because the privacy zone \
+                     {zone:?} can't be placed: {why}."
                 ),
                 stops_recording: true,
             });
@@ -2585,6 +2585,17 @@ impl DaemonManager {
             },
             None => default(),
         };
+
+        if own_graph {
+            let stages = pipeline::beside_the_mask(&value);
+            if !stages.is_empty() {
+                problems.push(Problem::minor(format!(
+                    "This monitor's own pipeline has stages that don't get its privacy zones: {}. \
+                     Put them below a privacy_mask stage.",
+                    stages.join(", ")
+                )));
+            }
+        }
 
         if let Some(why) = self.no_gpu.read().await.get(&monitor_id) {
             let hw = &rt.config.pipeline.detect_hw;
