@@ -1245,6 +1245,142 @@ async fn a_real_client_connects_and_asks() {
     client.cancel().await.unwrap();
 }
 
+/// `scripts/zm-mcp-bridge.py` in front of a server that lets each token be
+/// used once: it logs in, refreshes when it is turned away, logs in again when
+/// that fails too, and sends what the protocol wants in the headers.
+#[tokio::test]
+async fn the_bridge_keeps_a_client_logged_in() {
+    use axum::extract::{Json, State};
+    use axum::http::HeaderMap;
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::post;
+    use std::process::{Command, Stdio};
+    use std::sync::Mutex;
+
+    let python = Command::new("python3").arg("--version").output();
+    if !python.is_ok_and(|o| o.status.success()) {
+        eprintln!("skipping: no python3");
+        return;
+    }
+
+    type Seen = Arc<Mutex<Vec<String>>>;
+    fn tokens(seen: &Seen, how: String) -> Response {
+        let mut seen = seen.lock().unwrap();
+        seen.push(how);
+        let access = format!("access{}", seen.len());
+        Json(json!({"access_token": access, "refresh_token": "again"})).into_response()
+    }
+    async fn login(State(seen): State<Seen>, Json(body): Json<Value>) -> Response {
+        if body != json!({"username": "helper", "password": "pass"}) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        tokens(&seen, "login".into())
+    }
+    async fn refresh(State(seen): State<Seen>, Json(body): Json<Value>) -> Response {
+        assert_eq!(body, json!({"token": "again"}));
+        if seen.lock().unwrap().iter().any(|s| s == "refresh") {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        tokens(&seen, "refresh".into())
+    }
+    async fn mcp(
+        State(seen): State<Seen>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Response {
+        let header = |name| headers.get(name).map_or("-", |v| v.to_str().unwrap());
+        let token = header("authorization").to_string();
+        let mut seen = seen.lock().unwrap();
+        if seen.iter().any(|s| s.ends_with(&token)) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        let said = format!(
+            "{} {} {} {} {token}",
+            body["method"].as_str().unwrap(),
+            header("mcp-protocol-version"),
+            header("mcp-method"),
+            header("mcp-name"),
+        );
+        seen.push(said);
+        if body.get("id").is_none() {
+            return StatusCode::ACCEPTED.into_response();
+        }
+        let result = json!({"protocolVersion": "2025-11-25", "camera": "Porch\u{2028}"});
+        Json(json!({"jsonrpc": "2.0", "id": body["id"], "result": result})).into_response()
+    }
+
+    let seen = Seen::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let router = axum::Router::new()
+        .route("/api/v3/auth/login", post(login))
+        .route("/api/v3/auth/refresh", post(refresh))
+        .route("/mcp", post(mcp))
+        .with_state(seen.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await });
+
+    let meta = json!({"io.modelcontextprotocol/protocolVersion": "2026-07-28"});
+    let messages = [
+        message("initialize", json!({})),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        message("tools/call", json!({"name": "recap", "_meta": meta})),
+    ];
+    let run = |password: &'static str, messages: Vec<Value>| {
+        let url = url.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut answers = Vec::new();
+            let mut child = Command::new("python3")
+                .arg(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/scripts/zm-mcp-bridge.py"
+                ))
+                .env("ZM_URL", url)
+                .env("ZM_USER", "helper")
+                .env("ZM_PASSWORD", password)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut input = child.stdin.take().unwrap();
+            let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
+            for message in messages {
+                use std::io::{BufRead, Write};
+                writeln!(input, "{message}").unwrap();
+                if message.get("id").is_some() {
+                    let mut line = String::new();
+                    output.read_line(&mut line).unwrap();
+                    answers.push(serde_json::from_str::<Value>(&line).unwrap());
+                } else {
+                    // Nothing answers it, so give it the time to arrive.
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+            }
+            drop(input);
+            assert!(child.wait().unwrap().success());
+            answers
+        })
+    };
+
+    let answers = run("pass", messages.to_vec()).await.unwrap();
+    assert_eq!(answers.len(), 2);
+    assert_eq!(answers[1]["result"]["camera"], "Porch\u{2028}");
+    let expected = [
+        "login",
+        "initialize - - - Bearer access1",
+        "refresh",
+        "notifications/initialized 2025-11-25 - - Bearer access3",
+        "login",
+        "tools/call 2026-07-28 tools/call recap Bearer access5",
+    ];
+    assert_eq!(*seen.lock().unwrap(), expected);
+
+    // A wrong password is an answer the client can show, and nothing repeats it.
+    let answers = run("wrong", messages[..1].to_vec()).await.unwrap();
+    let why = answers[0]["error"]["message"].as_str().unwrap();
+    assert!(why.contains("refused the login of helper"), "{why}");
+}
+
 /// A worker with a vision model, on a real socket: its words come back as
 /// data, and the question reaches it.
 #[tokio::test]
