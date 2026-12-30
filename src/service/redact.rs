@@ -134,13 +134,9 @@ impl Drop for Run<'_> {
 /// `zm-redact`, from beside the zm-next worker, whose plugins it loads.
 fn binary(state: &AppState) -> PathBuf {
     let config = &state.config;
-    let worker = config
+    config
         .daemon
-        .resolve_worker_binary(&config.zmnext.worker.binary);
-    // A link on PATH points into the folder that has the rest.
-    worker
-        .canonicalize()
-        .unwrap_or(worker)
+        .resolve_worker_binary(&config.zmnext.worker.binary)
         .with_file_name("zm-redact")
 }
 

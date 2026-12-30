@@ -180,14 +180,16 @@ impl DaemonConfig {
 
     /// Where a zm-next binary named in config (`[zmnext.worker].binary`) would
     /// be run from: the path itself when absolute, otherwise looked up like
-    /// any other daemon.
+    /// any other daemon. The packages put a link on PATH, and what belongs to the
+    /// worker is beside the file it leads to.
     pub fn resolve_worker_binary(&self, binary: &str) -> PathBuf {
         let configured = Path::new(binary);
-        if configured.is_absolute() {
+        let found = if configured.is_absolute() {
             configured.to_path_buf()
         } else {
             self.resolve_daemon_path(binary)
-        }
+        };
+        found.canonicalize().unwrap_or(found)
     }
 
     /// Where `zm-infer` would be run from: next to the zm-next worker, whose
@@ -278,6 +280,31 @@ fn default_watch_max_delay_seconds() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The packages install zm-next in a folder of its own, with a link to the
+    /// worker on PATH.
+    #[test]
+    fn a_link_to_the_worker_leads_to_the_folder_with_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (bin, lib) = (root.join("bin"), root.join("lib/zm-next"));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&lib).unwrap();
+        for name in ["zm-core", "zm-infer"] {
+            std::fs::write(lib.join(name), "").unwrap();
+        }
+        let link = bin.join("zm-core");
+        std::os::unix::fs::symlink("../lib/zm-next/zm-core", &link).unwrap();
+        let config = DaemonConfig {
+            bin_path: bin,
+            ..DaemonConfig::default()
+        };
+        for named in ["zm-core", link.to_str().unwrap()] {
+            let worker = config.resolve_worker_binary(named);
+            assert_eq!(worker, lib.join("zm-core"), "{named}");
+            assert_eq!(config.resolve_infer_binary(&worker), lib.join("zm-infer"));
+        }
+    }
 
     #[test]
     fn test_default_config() {

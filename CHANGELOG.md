@@ -116,6 +116,8 @@ recognisable path forward.
 - A generated answer no longer cites events that were not in the results.
 - A finished media job keeps its `started_at` on servers without zm-api's
   `media_jobs` table.
+- With zm-next's packages, zm-api took the worker for an old one, found no
+  detector and didn't share inference. It looked beside the link in `/usr/bin`.
 - Motion synopsis had nothing in it for real recordings. zm-next sends boxes with
   fractions of a pixel, which zm-api refused, and the outlines of a minute of
   traffic didn't fit in the message or in the database.
