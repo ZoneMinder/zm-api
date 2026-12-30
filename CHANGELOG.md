@@ -20,6 +20,8 @@ recognisable path forward.
 ### Fixed
 - A finished media job keeps its `started_at` on servers without zm-api's
   `media_jobs` table.
+- A zm-api that starts no longer puts media jobs back in the queue that another
+  server is still running.
 
 ## [3.0.0-alpha.4]
 

@@ -53,7 +53,7 @@ ZoneMinder gives each storage area an optional `ServerId`:
 - **No `ServerId` (or 0): shared storage.** Every server can read and delete its files, over NFS for example. Requests for these events are answered by whichever server was asked.
 - **A `ServerId`: local storage.** Only that server can read its files. A request for one of its events' files goes to that server.
 
-Relayed for an event on another server's storage: playback and HLS, the event's video, thumbnail and frame images, event info, synopsis, generated videos (list, create, download, delete), redacted copies, and `DELETE /api/v3/events/{id}`, so the server that has the files removes them. This server first checks that the caller may see the event's monitor.
+Relayed for an event on another server's storage: playback and HLS, the event's video, thumbnail and frame images, event info, synopsis, generated videos (list, create, download, delete), redacted copies, and `DELETE /api/v3/events/{id}`, so the server that has the files removes them. On shared storage the server that was asked for a redacted copy makes and keeps it, and requests for that job go there. This server first checks that the caller may see the event's monitor.
 
 Not relayed, because the database holds all they need: the event list, an event's row and its edits, tags, notes, and the signed link for playback (the link is valid on every server, and the requests that use it are relayed).
 

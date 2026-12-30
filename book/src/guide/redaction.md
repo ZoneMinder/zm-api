@@ -65,16 +65,28 @@ into the picture stays, unless a privacy zone covers it.
 ## If something goes wrong
 
 The job fails and there is no copy. That includes a missing model, a recording
-with a damaged part, a privacy zone that can't be placed on the picture, and a
-recording in which nothing to cover was found. A frame the detector could not look
-at is covered whole.
+with a damaged part, a recording in which nothing to cover was found, too little disk
+space, and a job that takes too long. `error` says which. A frame the detector could
+not look at is covered whole.
 
-A recording that players turn before they show it is refused for now.
+A few recordings are refused for now:
+
+- One that players turn or flip before they show it.
+- One from a monitor with a privacy zone and an `Orientation` other than `ROTATE_0`.
+  Zones are drawn on the turned picture, and the recording may be stored either way,
+  so zm-api can't tell where the zone is.
+- One from a monitor with a privacy zone in pixels, when the monitor's picture has
+  another size now. Zones in percent are fine.
+
+For the last two, asking gives a 409 that says so.
 
 ## Who may do it
 
 Anyone who may view the event: `Events: View` and access to its monitor. Only the
 user who asked for a copy, or someone who may edit the event, can delete it.
+
+When the event is deleted, its previews and copies are gone too. If you need a copy for
+longer, download it first.
 
 The job keeps who asked, when, what was covered, and the file name and SHA-256 of
 each model. It stays in `GET /api/v3/jobs` after the video itself is gone. Deleting
@@ -86,11 +98,14 @@ the job deletes that record too.
 [redact]
 keep_days = 7      # then the copy is deleted; a preview after one day
 threads = 4
+# max_minutes = 240
 # model_path = "/var/lib/zm-api/models/larger.onnx"
 ```
 
 - **`model_path`.** Copies use the workers' model unless you set one here. A larger
-  model misses fewer people, and nobody waits for a copy live.
+  model misses fewer people, and nobody waits for a copy live. Of the models measured,
+  D-FINE S missed the fewest people. zm-next's `docs/Redacted_Export.md` has the
+  numbers.
 - **`tiles`.** On a picture more than twice as wide as the model's input, the
   detector also looks at four parts of it to find small people. That takes five
   times as long. `tiles = 1` turns it off.
@@ -98,8 +113,21 @@ threads = 4
   covers the plate. Without them it covers the whole vehicle.
 - **`[redact.face]`.** Settings for zm-next's `recognize_face` plugin, to look for
   faces as well. `faces` covers the head of every person found without it.
-- **`dir`.** Where copies and previews are kept, `/var/lib/zm-api/redacted` by default.
-  The folder is only readable by zm-api's own account.
+- **`max_minutes`.** How long a job may run. Unset, it is 15 minutes and 20 times the
+  recording's length, but 12 hours at most.
+- **`dir`.** Where copies and previews are kept, `redacted` in zm-api's state directory
+  by default (`/var/lib/zm-api`). The folder is only readable by zm-api's own account.
+  zm-api makes a folder for each job there and only deletes those.
 
-A copy takes its turn in the media job queue with generated videos, and runs at low
-priority. zm-next's `docs/Redacted_Export.md` has the exact rules for what is covered.
+A copy of an hour of 4K can need 18 GB while it is made, and 9 GB after. A job doesn't
+start unless there is room for it and 1 GB more. There is no limit on all copies
+together.
+
+Redactions run one at a time and at low priority. Generated videos have a queue of
+their own and don't wait for them.
+
+With several servers, the one that holds the event's files makes the copy. On shared
+storage it is the one that was asked. You can ask any server for the job, its pictures
+and its video.
+
+zm-next's `docs/Redacted_Export.md` has the exact rules for what is covered.
