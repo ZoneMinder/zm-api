@@ -110,6 +110,8 @@ recognisable path forward.
 - A finished media job keeps its `started_at` on servers without zm-api's
   `media_jobs` table.
 - Monitors with privacy zones detected nothing on zm-next, and recorded nothing.
+- A zm-api that starts no longer puts media jobs back in the queue that another
+  server is still running.
 
 ### Upgrading
 - The audit log adds one table, `audit_log`, at the first start. Behind a proxy

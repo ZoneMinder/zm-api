@@ -40,6 +40,36 @@ pub struct NewJob {
     pub created_at: sea_orm::prelude::DateTime,
 }
 
+/// Kinds of job that have a queue of their own.
+const REDACTIONS: [&str; 2] = [
+    crate::service::redact::KIND_PREVIEW,
+    crate::service::redact::KIND_COPY,
+];
+
+/// The parameter that says which server runs a job. It is not a column, because
+/// zm-api leaves the tables in ZoneMinder's database as they are, and a response
+/// leaves it out.
+pub const SERVER: &str = "server_id";
+
+/// The server that runs this job, or is the only one that may.
+pub fn server_of(params: &str) -> Option<u32> {
+    let params: serde_json::Value = serde_json::from_str(params).ok()?;
+    params.get(SERVER)?.as_u64()?.try_into().ok()
+}
+
+pub(crate) fn on_server(params: &str, server: Option<u32>) -> String {
+    match (
+        server,
+        serde_json::from_str::<serde_json::Map<_, _>>(params),
+    ) {
+        (Some(server), Ok(mut all)) => {
+            all.insert(SERVER.into(), server.into());
+            serde_json::Value::Object(all).to_string()
+        }
+        _ => params.to_string(),
+    }
+}
+
 /// Which jobs a listing wants.
 #[derive(Default)]
 pub struct JobFilter {
@@ -204,35 +234,47 @@ impl JobStore {
         }
     }
 
-    /// The oldest queued job, leaving out the ids in `skip`: jobs this server
+    /// The oldest queued job, of the redactions or of the rest, leaving out the
+    /// ids in `skip`: jobs this server
     /// has seen and can't run (their event's files are on another server).
     pub async fn next_queued(
         &self,
         db: &DatabaseConnection,
+        redactions: bool,
         skip: &[u32],
     ) -> AppResult<Option<Model>> {
+        let of_kind = if redactions {
+            media_jobs::Column::Kind.is_in(REDACTIONS)
+        } else {
+            media_jobs::Column::Kind.is_not_in(REDACTIONS)
+        };
         match self {
             JobStore::Table => Ok(media_jobs::Entity::find()
                 .filter(media_jobs::Column::Status.eq(QUEUED))
+                .filter(of_kind)
                 .filter(media_jobs::Column::Id.is_not_in(skip.iter().copied()))
                 .order_by_asc(media_jobs::Column::Id)
                 .one(db)
                 .await?),
-            JobStore::File(f) => Ok(f.next_queued(skip).await),
+            JobStore::File(f) => Ok(f.next_queued(redactions, skip).await),
         }
     }
 
-    /// Mark a queued job running; `false` when another worker got it first.
+    /// Mark a queued job running on `server`; `false` when another worker got it
+    /// first.
     pub async fn claim(
         &self,
         db: &DatabaseConnection,
-        id: u32,
+        job: &Model,
+        server: Option<u32>,
         at: sea_orm::prelude::DateTime,
     ) -> AppResult<bool> {
+        let (id, params) = (job.id, on_server(&job.params, server));
         match self {
             JobStore::Table => Ok(media_jobs::Entity::update_many()
                 .col_expr(media_jobs::Column::Status, Expr::value(RUNNING))
                 .col_expr(media_jobs::Column::StartedAt, Expr::value(at))
+                .col_expr(media_jobs::Column::Params, Expr::value(params))
                 .filter(media_jobs::Column::Id.eq(id))
                 .filter(media_jobs::Column::Status.eq(QUEUED))
                 .exec(db)
@@ -244,6 +286,7 @@ impl JobStore {
                     (j.status == QUEUED).then(|| {
                         j.status = RUNNING.into();
                         j.started_at = Some(at);
+                        j.params = params;
                     })
                 })
                 .await
@@ -251,47 +294,67 @@ impl JobStore {
         }
     }
 
-    /// Store a job's result: status, output or error, finish time, and the
-    /// parameters, which a job may add what it did to.
-    pub async fn finish(&self, db: &DatabaseConnection, job: Model) -> AppResult<()> {
+    /// Store a running job's result: status, output or error, finish time, and
+    /// the parameters, which a job may add what it did to. `false` when the job
+    /// isn't running any more, which leaves it as it is.
+    pub async fn finish(&self, db: &DatabaseConnection, job: Model) -> AppResult<bool> {
         match self {
-            JobStore::Table => {
-                let mut am: media_jobs::ActiveModel = job.clone().into();
-                am.params = Set(job.params);
-                am.status = Set(job.status);
-                am.output = Set(job.output);
-                am.error = Set(job.error);
-                am.finished_at = Set(job.finished_at);
-                am.update(db).await?;
-                Ok(())
-            }
-            JobStore::File(f) => f
-                .update(job.id, |j| {
-                    j.params = job.params;
-                    j.status = job.status;
-                    j.output = job.output;
-                    j.error = job.error;
-                    j.finished_at = job.finished_at;
-                    Some(())
+            JobStore::Table => Ok(media_jobs::Entity::update_many()
+                .col_expr(media_jobs::Column::Params, Expr::value(job.params))
+                .col_expr(media_jobs::Column::Status, Expr::value(job.status))
+                .col_expr(media_jobs::Column::Output, Expr::value(job.output))
+                .col_expr(media_jobs::Column::Error, Expr::value(job.error))
+                .col_expr(media_jobs::Column::FinishedAt, Expr::value(job.finished_at))
+                .filter(media_jobs::Column::Id.eq(job.id))
+                .filter(media_jobs::Column::Status.eq(RUNNING))
+                .exec(db)
+                .await?
+                .rows_affected
+                == 1),
+            JobStore::File(f) => {
+                f.update(job.id, |j| {
+                    (j.status == RUNNING).then(|| {
+                        j.params = job.params;
+                        j.status = job.status;
+                        j.output = job.output;
+                        j.error = job.error;
+                        j.finished_at = job.finished_at;
+                    })
                 })
                 .await
-                .map(|_| ()),
+            }
         }
     }
 
-    /// Put jobs a restart interrupted back in the queue.
-    pub async fn requeue_running(&self, db: &DatabaseConnection) -> AppResult<()> {
-        match self {
-            JobStore::Table => {
-                media_jobs::Entity::update_many()
-                    .col_expr(media_jobs::Column::Status, Expr::value(QUEUED))
-                    .filter(media_jobs::Column::Status.eq(RUNNING))
-                    .exec(db)
-                    .await?;
-                Ok(())
-            }
-            JobStore::File(f) => f.requeue_running().await,
+    /// Put jobs a restart interrupted back in the queue. Not those another server
+    /// is running.
+    pub async fn requeue_running(
+        &self,
+        db: &DatabaseConnection,
+        this_server: Option<u32>,
+    ) -> AppResult<()> {
+        // One server has the file to itself.
+        if let JobStore::File(f) = self {
+            return f.requeue_running().await;
         }
+        let running = JobFilter {
+            status: Some(RUNNING.into()),
+            ..Default::default()
+        };
+        for job in self.list(db, &running).await? {
+            if crate::cluster::owner(this_server, server_of(&job.params))
+                != crate::cluster::Owner::Here
+            {
+                continue;
+            }
+            media_jobs::Entity::update_many()
+                .col_expr(media_jobs::Column::Status, Expr::value(QUEUED))
+                .filter(media_jobs::Column::Id.eq(job.id))
+                .filter(media_jobs::Column::Status.eq(RUNNING))
+                .exec(db)
+                .await?;
+        }
+        Ok(())
     }
 }
 
@@ -375,6 +438,10 @@ pub struct FileJobs {
 }
 
 impl FileJobs {
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
     /// Read `path`, or start empty when it's missing or unreadable.
     pub async fn load(path: PathBuf) -> Self {
         let state = match tokio::fs::read(&path).await {
@@ -514,12 +581,16 @@ impl FileJobs {
         self.save(&jobs).await
     }
 
-    async fn next_queued(&self, skip: &[u32]) -> Option<Model> {
+    async fn next_queued(&self, redactions: bool, skip: &[u32]) -> Option<Model> {
         self.jobs
             .lock()
             .await
             .iter()
-            .find(|j| j.status == QUEUED && !skip.contains(&j.id))
+            .find(|j| {
+                j.status == QUEUED
+                    && REDACTIONS.contains(&j.kind.as_str()) == redactions
+                    && !skip.contains(&j.id)
+            })
             .cloned()
     }
 
@@ -568,16 +639,16 @@ mod tests {
         let a = store.insert(&db, new_job(10, 1)).await.unwrap();
         let b = store.insert(&db, new_job(11, 2)).await.unwrap();
         assert_eq!((a.id, b.id), (1, 2));
-        assert!(store.claim(&db, a.id, from_ms(5)).await.unwrap());
+        assert!(store.claim(&db, &a, None, from_ms(5)).await.unwrap());
         assert!(
-            !store.claim(&db, a.id, from_ms(5)).await.unwrap(),
+            !store.claim(&db, &a, None, from_ms(5)).await.unwrap(),
             "claimed once"
         );
 
         // A restart: the running job goes back in the queue, ids continue.
         let store = JobStore::File(FileJobs::load(path).await);
-        store.requeue_running(&db).await.unwrap();
-        let next = store.next_queued(&db, &[]).await.unwrap().unwrap();
+        store.requeue_running(&db, None).await.unwrap();
+        let next = store.next_queued(&db, false, &[]).await.unwrap().unwrap();
         assert_eq!(next.id, a.id);
         assert_eq!(next.created_at, from_ms(1_760_000_000_123));
         let c = store.insert(&db, new_job(12, 1)).await.unwrap();
@@ -591,13 +662,15 @@ mod tests {
         let db = db();
         let a = store.insert(&db, new_job(10, 1)).await.unwrap();
         let b = store.insert(&db, new_job(11, 1)).await.unwrap();
-        let next = store.next_queued(&db, &[a.id]).await.unwrap().unwrap();
+        let next = store.next_queued(&db, false, &[a.id]).await;
+        let next = next.unwrap().unwrap();
         assert_eq!(next.id, b.id);
         assert!(store
-            .next_queued(&db, &[a.id, b.id])
+            .next_queued(&db, false, &[a.id, b.id])
             .await
             .unwrap()
             .is_none());
+        assert!(store.next_queued(&db, true, &[]).await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -631,23 +704,30 @@ mod tests {
         let a = store.insert(&db, new_job(1, 1)).await.unwrap();
         let b = store.insert(&db, new_job(2, 1)).await.unwrap();
         assert!(store.cancel_queued(&db, a.id, from_ms(9)).await.unwrap());
-        assert!(store.claim(&db, b.id, from_ms(9)).await.unwrap());
+        assert!(store.claim(&db, &b, Some(3), from_ms(9)).await.unwrap());
         assert!(!store.cancel_queued(&db, b.id, from_ms(9)).await.unwrap());
         let mut done = store.get(&db, b.id).await.unwrap().unwrap();
+        assert_eq!(server_of(&done.params), Some(3));
+        let mut late = done.clone();
+        late.id = a.id;
+        late.status = "done".into();
+        assert!(!store.finish(&db, late).await.unwrap(), "it was cancelled");
+        let stopped = store.get(&db, a.id).await.unwrap().unwrap();
+        assert_eq!(stopped.status, CANCELLED);
         done.status = "done".into();
         done.output = Some("Event-2.mp4".into());
         done.finished_at = Some(from_ms(10));
         done.params = r#"{"result":1}"#.into();
         // The worker holds the job as it was before it was claimed.
         done.started_at = None;
-        store.finish(&db, done).await.unwrap();
+        assert!(store.finish(&db, done).await.unwrap());
         let got = store.get(&db, b.id).await.unwrap().unwrap();
         assert_eq!(got.params, r#"{"result":1}"#);
         assert_eq!(got.started_at, Some(from_ms(9)));
         assert_eq!(got.output.as_deref(), Some("Event-2.mp4"));
         store.delete(&db, a.id).await.unwrap();
         assert!(store.get(&db, a.id).await.unwrap().is_none());
-        assert!(store.next_queued(&db, &[]).await.unwrap().is_none());
+        assert!(store.next_queued(&db, false, &[]).await.unwrap().is_none());
     }
 
     #[tokio::test]
