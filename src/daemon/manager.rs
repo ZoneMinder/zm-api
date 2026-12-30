@@ -2618,6 +2618,7 @@ impl DaemonManager {
                 plate_log_dir: events_root.join("plate-log").join(monitor_id.to_string()),
                 snapshot_dir: events_root.join("snapshots").join(monitor_id.to_string()),
                 stored: own_graph,
+                record_audio: monitor.record_audio != 0,
             },
         );
 

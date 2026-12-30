@@ -520,6 +520,7 @@ const CFG_KEYS: &[(&str, &[&str])] = &[
             "frame_height",
             "stream_filter",
             "output_stream_id",
+            "output_audio",
         ],
     ),
     ("hello", &[]),
