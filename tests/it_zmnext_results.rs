@@ -35,7 +35,9 @@ use zm_api::entity::{
 use zm_api::repo::zmnext_results::utc_column;
 use zm_api::server::state::{live_services, AppState, LiveServices};
 use zm_api::service::zmnext::results;
-use zm_api::streaming::source::protocol::{build_control_message, MSG_TYPE_WORKER_HELLO};
+use zm_api::streaming::source::protocol::{
+    build_control_message, EVENT_RECORDING_OPENING, MSG_TYPE_WORKER_HELLO,
+};
 use zm_api::util::authz::{Level, UserPermissions};
 use zm_api::util::{datetime_to_utc, utc_to_datetime};
 
@@ -44,6 +46,7 @@ const MSG_TYPE_EVENT: u8 = 0x06;
 const HEADER: usize = 24;
 const TLV_WALL_CLOCK: u8 = 0x01;
 const TLV_MESSAGE: u8 = 0x02;
+const TLV_JSON_DETAIL: u8 = 0x10;
 
 /// When the worker sent each event of the fixture, in seconds of its stream's
 /// clock, which starts at 1000 there. zm-next sends a plate three seconds after
@@ -160,12 +163,23 @@ impl Worker {
 
     /// Any event that has no code of its own, as `WorkerLink` sends it.
     async fn send(&mut self, sent: Timestamp, event: Value) {
+        self.send_as(0, TLV_MESSAGE, sent, event).await;
+    }
+
+    /// Start a recording, whose event stays open.
+    async fn record(&mut self, at: Timestamp) {
+        let event = json!({"clip_token": "t", "trigger": "continuous"});
+        self.send_as(EVENT_RECORDING_OPENING, TLV_JSON_DETAIL, at, event)
+            .await;
+    }
+
+    async fn send_as(&mut self, code: u16, tag: u8, sent: Timestamp, event: Value) {
         let text = event.to_string();
-        let mut payload = 0u16.to_le_bytes().to_vec();
+        let mut payload = code.to_le_bytes().to_vec();
         payload.push(TLV_WALL_CLOCK);
         payload.extend(8u16.to_le_bytes());
         payload.extend((sent.as_microsecond() as u64).to_le_bytes());
-        payload.push(TLV_MESSAGE);
+        payload.push(tag);
         payload.extend((text.len() as u16).to_le_bytes());
         payload.extend(text.as_bytes());
         self.write(&build_control_message(MSG_TYPE_EVENT, 1, &payload))
@@ -448,14 +462,20 @@ async fn what_a_worker_finds_can_be_read_from_the_api() {
     worker.replay(base).await;
     worker.reviews(5).await;
 
-    let events = worker.events().await;
+    // ZoneMinder's own screen shows the last description. Notes are written
+    // after the review is.
+    let last = Some("A silver car turns into the driveway.");
+    let mut events = worker.events().await;
+    for _ in 0..100 {
+        if events[0].notes.as_deref() == last {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        events = worker.events().await;
+    }
     assert_eq!(events.len(), 1, "results open no event of their own");
     let event = &events[0];
-    assert_eq!(
-        event.notes.as_deref(),
-        Some("A silver car turns into the driveway."),
-        "ZoneMinder's own screen shows the last description"
-    );
+    assert_eq!(event.notes.as_deref(), last);
 
     let app = TestApp::spawn().await;
     let path = format!("/api/v3/events/{}/results", event.id);
@@ -543,8 +563,10 @@ async fn a_late_result_goes_to_the_event_its_frame_is_in() {
     let now = ago(0);
     let ago = |seconds: i64| now - SignedDuration::from_secs(seconds);
     let first = insert_event(&db, monitor, ago(100), Some(ago(80))).await;
-    let second = insert_event(&db, monitor, ago(79), None).await;
     worker.tick(ago(100), STREAM_START).await;
+    worker
+        .record(ago(79) + SignedDuration::from_millis(600))
+        .await;
 
     let pass = |pts: f64, text: &str| {
         json!({"type": "plate_pass", "stream_id": 0, "pts_usec": ((STREAM_START as f64 + pts) * 1e6) as i64,
@@ -554,6 +576,8 @@ async fn a_late_result_goes_to_the_event_its_frame_is_in() {
     };
     // Seen in the first event, sent in the second.
     worker.send(ago(77), pass(19.0, "FIRST1")).await;
+    // Seen as the first ended, in the second that the other began.
+    worker.send(ago(76), pass(20.5, "FIRST3")).await;
     // Seen and sent in the second.
     worker.send(ago(60), pass(37.0, "SECND2")).await;
     // From before either.
@@ -580,6 +604,7 @@ async fn a_late_result_goes_to_the_event_its_frame_is_in() {
         [Some(first), Some(first)]
     );
 
+    let second = worker.events().await[1].id;
     let plates = zmnext_plate::Entity::find()
         .filter(zmnext_plate::Column::MonitorId.eq(monitor))
         .order_by_asc(zmnext_plate::Column::Id)
@@ -594,10 +619,128 @@ async fn a_late_result_goes_to_the_event_its_frame_is_in() {
         got,
         [
             ("FIRST1", Some(first)),
+            ("FIRST3", Some(first)),
             ("SECND2", Some(second)),
             ("NOEVNT", None)
         ]
     );
+}
+
+/// A crash leaves an event with no end. Nothing that comes later is part of it,
+/// but a recording that is still running can be as long.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn an_event_a_crash_left_open_takes_no_results() {
+    const HOUR: i64 = 3600;
+    let mut worker = Worker::start("results_crashed", Recording::Always, 0).await;
+    let review = |text: &str| json!({"type": "reasoning", "mode": "single", "stream_id": 0, "track_id": 1, "text": text});
+    insert_event(&worker.db, worker.monitor, ago(21 * HOUR), None).await;
+    worker
+        .send(ago(20 * HOUR), review("After the crash."))
+        .await;
+    worker.record(ago(19 * HOUR)).await;
+    worker.send(ago(5), review("Hours into a recording.")).await;
+    let reviews = worker.reviews(2).await;
+    let running = worker.events().await[1].id;
+    assert_eq!(
+        reviews.iter().map(|r| r.event_id).collect::<Vec<_>>(),
+        [None, Some(running)]
+    );
+}
+
+/// ZoneMinder's tables can be latin1, which has no room for most of the
+/// world's writing. zm-api's own does.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn a_description_that_notes_cannot_hold_is_kept() {
+    use sea_orm::ConnectionTrait;
+    use zm_api::streaming::source::protocol::EVENT_DESCRIPTION;
+    use zm_api::streaming::source::{router::ControlReply, MonitorEvent, MonitorEventEnvelope};
+
+    let iso = IsolatedDb::create().await;
+    let db = Arc::new(iso.connect().await);
+    migrate_test_db(&db).await;
+    db.execute_unprepared("ALTER TABLE Events MODIFY Notes TEXT CHARACTER SET latin1")
+        .await
+        .unwrap();
+    let monitor = insert_monitor(&db, "results_latin1").await.unwrap().id;
+    let _rows = monitor_guard(monitor);
+    let event = insert_event(&db, monitor, ago(60), Some(ago(5))).await;
+    let ingestor = zm_api::service::zmnext::EventIngestor::new(
+        db.clone(),
+        Default::default(),
+        Default::default(),
+        None,
+    );
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    let task = tokio::spawn(ingestor.run(rx));
+    let texts = [
+        "A fox by the bins.",
+        "\u{95e8}\u{53e3}\u{6709}\u{4eba}\u{3002}",
+    ];
+    for text in texts {
+        let detail = json!({"type": "description", "stream_id": 0, "text": text});
+        tx.send(MonitorEventEnvelope {
+            monitor_id: monitor,
+            event: MonitorEvent {
+                code: EVENT_DESCRIPTION,
+                wall_clock_us: Some(ago(30).as_microsecond() as u64),
+                json_detail: Some(detail.to_string()),
+                ..Default::default()
+            },
+            reply: ControlReply::detached(),
+        })
+        .await
+        .unwrap();
+    }
+    drop(tx);
+    task.await.unwrap();
+
+    let kept = zmnext_review::Entity::find()
+        .filter(zmnext_review::Column::EventId.eq(event))
+        .order_by_asc(zmnext_review::Column::Id)
+        .all(&*db)
+        .await
+        .unwrap();
+    let kept: Vec<_> = kept.iter().map(|r| r.summary.as_str()).collect();
+    assert_eq!(kept, texts);
+    let row = events::Entity::find_by_id(event).one(&*db).await.unwrap();
+    assert_eq!(row.unwrap().notes.as_deref(), Some(texts[0]));
+}
+
+/// zm-api can be stopped between two indexes. The next start finishes the
+/// migration, or none after it would ever run.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn the_migration_finishes_after_it_was_cut_short() {
+    use sea_orm::{ConnectionTrait, Statement};
+
+    let iso = IsolatedDb::create().await;
+    let db = iso.connect().await;
+    migrate_test_db(&db).await;
+    let indexes = || async {
+        let sql = "SELECT CAST(COUNT(DISTINCT INDEX_NAME) AS SIGNED) AS n \
+                   FROM information_schema.STATISTICS \
+                   WHERE TABLE_SCHEMA = DATABASE() AND INDEX_NAME LIKE 'idx_zmnext_%'";
+        let row = db
+            .query_one_raw(Statement::from_string(db.get_database_backend(), sql))
+            .await
+            .unwrap()
+            .unwrap();
+        row.try_get::<i64>("", "n").unwrap()
+    };
+    let all = indexes().await;
+    db.execute_unprepared("DROP INDEX idx_zmnext_face_name_time ON zmnext_face")
+        .await
+        .unwrap();
+    db.execute_unprepared(
+        "DELETE FROM seaql_migrations WHERE version = 'm20261230_000001_create_zmnext_results'",
+    )
+    .await
+    .unwrap();
+    assert_eq!(indexes().await, all - 1);
+    migrate_test_db(&db).await;
+    assert_eq!(indexes().await, all);
 }
 
 /// A monitor that records nothing has no events, but its plates are worth
@@ -1090,7 +1233,7 @@ async fn every_review_of_an_event_is_searchable() {
 
     let monitor = insert_monitor(&db, "results_search").await.unwrap().id;
     let _rows = monitor_guard(monitor);
-    let event = insert_event(&db, monitor, ago(60), None).await;
+    let event = insert_event(&db, monitor, ago(60), Some(ago(5))).await;
     let ingestor = zm_api::service::zmnext::EventIngestor::new(
         db.clone(),
         Default::default(),

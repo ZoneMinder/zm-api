@@ -99,8 +99,9 @@ fn review_table(backend: DatabaseBackend) -> TableCreateStatement {
 }
 
 /// Every index: by event, by monitor and time, by time (every monitor, and
-/// the retention sweep), and by what each table is searched for.
-fn indexes() -> Vec<IndexCreateStatement> {
+/// the retention sweep), and by what each table is searched for. With the names
+/// of its table and itself.
+fn indexes() -> Vec<(String, String, IndexCreateStatement)> {
     use Results::*;
     let mut out = Vec::new();
     let mut add = |table: Results, name: &str, columns: &[Results]| {
@@ -109,7 +110,7 @@ fn indexes() -> Vec<IndexCreateStatement> {
         for column in columns {
             index.col(*column);
         }
-        out.push(index);
+        out.push((table.to_string(), name.to_string(), index));
     };
     for (table, name) in [
         (Plate, "plate"),
@@ -151,8 +152,12 @@ impl MigrationTrait for Migration {
         ] {
             manager.create_table(table).await?;
         }
-        for index in indexes() {
-            manager.create_index(index).await?;
+        for (table, name, index) in indexes() {
+            // MySQL has no `IF NOT EXISTS` here, and a migration that was cut
+            // short runs again from the start.
+            if !manager.has_index(table, name).await? {
+                manager.create_index(index).await?;
+            }
         }
         Ok(())
     }
