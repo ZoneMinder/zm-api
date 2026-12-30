@@ -600,6 +600,41 @@ async fn a_late_result_goes_to_the_event_its_frame_is_in() {
     );
 }
 
+/// zm-api can be stopped between two indexes. The next start finishes the
+/// migration, or none after it would ever run.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn the_migration_finishes_after_it_was_cut_short() {
+    use sea_orm::{ConnectionTrait, Statement};
+
+    let iso = IsolatedDb::create().await;
+    let db = iso.connect().await;
+    migrate_test_db(&db).await;
+    let indexes = || async {
+        let sql = "SELECT CAST(COUNT(DISTINCT INDEX_NAME) AS SIGNED) AS n \
+                   FROM information_schema.STATISTICS \
+                   WHERE TABLE_SCHEMA = DATABASE() AND INDEX_NAME LIKE 'idx_zmnext_%'";
+        let row = db
+            .query_one_raw(Statement::from_string(db.get_database_backend(), sql))
+            .await
+            .unwrap()
+            .unwrap();
+        row.try_get::<i64>("", "n").unwrap()
+    };
+    let all = indexes().await;
+    db.execute_unprepared("DROP INDEX idx_zmnext_face_name_time ON zmnext_face")
+        .await
+        .unwrap();
+    db.execute_unprepared(
+        "DELETE FROM seaql_migrations WHERE version = 'm20261230_000001_create_zmnext_results'",
+    )
+    .await
+    .unwrap();
+    assert_eq!(indexes().await, all - 1);
+    migrate_test_db(&db).await;
+    assert_eq!(indexes().await, all);
+}
+
 /// A monitor that records nothing has no events, but its plates are worth
 /// keeping all the same.
 #[tokio::test]
