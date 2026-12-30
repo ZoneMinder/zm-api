@@ -657,6 +657,8 @@ pub struct MonitorFrame {
     pub stored: bool,
     /// `RecordAudio`.
     pub record_audio: bool,
+    /// The installed `store` can record without the sound it gets.
+    pub store_can_leave_sound_out: bool,
 }
 
 /// Whether `node` decodes the pictures for zm-api's own [`software_detector`].
@@ -770,12 +772,16 @@ pub fn fill_monitor_frame(doc: &mut Value, monitor: &MonitorFrame) {
         }
         match kind.as_str() {
             "store_snapshot" => set_cfg(node, "root", json!(monitor.snapshot_dir)),
-            // The recording and the socket take their sound from the encoder too. A
-            // recording has it only when the monitor's is to have sound.
+            // The recording and the socket take their sound from the encoder too.
             "encode_ffmpeg" if is_own_encoder(node) => {
-                if monitor.record_audio || !has_kind(node, "store") {
+                let kept_out = monitor.store_can_leave_sound_out || !has_kind(node, "store");
+                if monitor.record_audio || kept_out {
                     set_cfg(node, "output_audio", json!(true));
                 }
+            }
+            // Only when it is off, since an older store doesn't know the setting.
+            "store" if !monitor.record_audio => {
+                set_cfg(node, "record_audio", json!(false));
             }
             "motion_pixel_diff" if cfg_value(node, "plate_export") == Some(&json!(true)) => {
                 set_cfg(node, "plate_dir", json!(monitor.plate_dir));
@@ -2295,6 +2301,14 @@ pub(crate) mod tests {
             fill_monitor_frame(&mut doc, &monitor);
             let encode = &find(&doc, "encode_ffmpeg").unwrap()["cfg"];
             assert_eq!(encode["output_audio"], sound);
+            // Nor does it have to be silent for a recorder that leaves the sound out.
+            let monitor = MonitorFrame {
+                store_can_leave_sound_out: true,
+                ..monitor
+            };
+            fill_monitor_frame(&mut doc, &monitor);
+            let encode = &find(&doc, "encode_ffmpeg").unwrap()["cfg"];
+            assert_eq!(encode["output_audio"], true);
             // With no recording the sound is only heard live.
             let zone = [privacy_zone()];
             let (cfg, root) = (test_cfg(), Path::new("/e"));
@@ -2303,6 +2317,23 @@ pub(crate) mod tests {
             fill_monitor_frame(&mut doc, &monitor);
             let encode = &find(&doc, "encode_ffmpeg").unwrap()["cfg"];
             assert_eq!(encode["output_audio"], true);
+        }
+    }
+
+    /// The recorder takes the camera's sound by itself, with zones or without.
+    #[test]
+    fn a_recording_has_no_sound_when_the_monitor_records_none() {
+        for zones in [vec![], vec![privacy_zone()]] {
+            for (record_audio, sent) in [(true, Value::Null), (false, json!(false))] {
+                let mut doc = made(&test_cfg(), &zones, Analysis::Detect);
+                let monitor = MonitorFrame {
+                    record_audio,
+                    ..frame(1920, 1080, false)
+                };
+                fill_monitor_frame(&mut doc, &monitor);
+                let store = &find(&doc, "store").unwrap()["cfg"];
+                assert_eq!(store["record_audio"], sent, "{doc}");
+            }
         }
     }
 
@@ -3701,6 +3732,7 @@ pub(crate) mod tests {
             snapshot_dir: "/e/snapshots/3".into(),
             stored,
             record_audio: false,
+            store_can_leave_sound_out: false,
         }
     }
 

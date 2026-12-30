@@ -12,6 +12,7 @@ use axum::http::StatusCode;
 use common::assertions::assert_status;
 use common::fixtures::{insert_monitor, RowGuard};
 use common::harness::{superuser_token, TestApp};
+use common::test_db::migrate_test_db;
 use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
 use zm_api::dto::response::{MonitorResponse, PaginatedMonitorsResponse};
 
@@ -120,6 +121,8 @@ async fn purge_needs_a_deleted_monitor_and_removes_it_with_its_events() {
     use zm_api::entity::events;
 
     let app = TestApp::spawn().await;
+    // The settings are in zm-api's own tables.
+    migrate_test_db(&app.db).await;
     let token = superuser_token();
 
     let m = insert_monitor(&app.db, "DelPurge").await.expect("monitor");

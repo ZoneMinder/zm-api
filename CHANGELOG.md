@@ -119,8 +119,8 @@ recognisable path forward.
   OpenAI unless you say so.
 - An older zm-next is not sent settings it doesn't have.
 - zm-next pipelines with an encoder name the encoded stream for live viewers. Such
-  a camera is shown as H.264, with sound when its recording has sound or when
-  nothing is recorded. It needs the processor time to encode also when it only
+  a camera is shown as H.264, with sound. With a zm-next that can't leave the sound
+  out of a recording, only when the recording has it or nothing is recorded. It needs the processor time to encode also when it only
   shows live video.
 - Adding, editing or deleting a zone goes to the server that runs the monitor, and
   fails when that server doesn't answer.
@@ -145,6 +145,9 @@ recognisable path forward.
   found. It no longer starts a `zmc` for such a monitor.
 - HLS goes on when a camera's video parameters change. WebRTC and RTSP viewers are
   disconnected when its codec changes, and can connect again.
+- **A monitor on zm-next with `RecordAudio` off records no sound.** Its recordings had
+  the camera's sound. This needs a zm-next whose `store` has `record_audio`. With an
+  older one the log says that the setting was left out.
 - Purging a monitor also deletes its zm-next settings, its stored pipeline and the
   secrets in it. They stayed in the database.
 - A zone edit reaches a zm-next worker that refuses the change while it runs. zm-api
@@ -181,7 +184,7 @@ recognisable path forward.
   encoded again, as in the pipelines zm-api makes. That takes about half a processor
   core more for 1080p, and more for larger pictures. The recording has sound only
   when the monitor's `record_audio` is on, and ZoneMinder has that off for a new
-  monitor.
+  monitor. With an older zm-next the live view has none then either.
 - The audit log adds one table, `audit_log`, at the first start. Behind a proxy
   on another host, check that `trusted_proxies` lists it, or every entry shows
   the proxy's address.

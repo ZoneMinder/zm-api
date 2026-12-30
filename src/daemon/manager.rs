@@ -2922,6 +2922,11 @@ impl DaemonManager {
                 snapshot_dir: events_root.join("snapshots").join(monitor_id.to_string()),
                 stored: own_graph,
                 record_audio: monitor.record_audio != 0,
+                store_can_leave_sound_out: crate::service::zmnext::installed::has_setting(
+                    &self.zmcore_binary(rt),
+                    "store",
+                    "record_audio",
+                ),
             },
         );
 
