@@ -85,6 +85,7 @@ const SERVER_PATH_KEYS: &[(&str, &str)] = &[
     ("decode_detect", "decode_path"),
     ("store_snapshot", "root"),
     ("motion_pixel_diff", "plate_dir"),
+    ("privacy_mask", "plan"),
 ];
 
 /// `(kind, key)` settings that have zm-next look a key up in a file or variable
@@ -127,6 +128,7 @@ const CFG_KEYS: &[(&str, &[&str])] = &[
             "hw_decode",
             "hwaccel",
             "gpu_output",
+            "flush_on_stop",
         ],
     ),
     (
@@ -164,6 +166,8 @@ const CFG_KEYS: &[(&str, &[&str])] = &[
             "reid_input_h",
             "ep",
             "openvino_device",
+            "threads",
+            "tiles",
             "class_filter",
             "stream_filter",
             "class_names",
