@@ -154,7 +154,7 @@ async fn every_rule_writes_an_entry_when_its_route_is_called() {
             let found = got.len() == 1 && got[0].action == rule.action;
             // A viewing that was recorded a moment ago isn't again.
             let again = rule.op == Op::View || rule.op == Op::Download;
-            if !found && !(again && got.is_empty()) {
+            if !(found || again && got.is_empty()) {
                 silent.push(format!("{} {path} -> {status}: {got:?}", rule.method));
             }
             if let Some(entry) = got.first() {
