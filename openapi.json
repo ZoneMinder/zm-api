@@ -42831,7 +42831,8 @@
           "monitor_id",
           "use_zmnext",
           "available",
-          "supervised"
+          "supervised",
+          "problems"
         ],
         "properties": {
           "available": {
@@ -42853,6 +42854,13 @@
             "type": "integer",
             "format": "int32",
             "minimum": 0
+          },
+          "problems": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "What the monitor does without and what to do about it, in words for the\noperator. Empty when nothing is wrong."
           },
           "supervised": {
             "type": "boolean",
