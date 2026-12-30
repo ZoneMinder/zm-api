@@ -998,6 +998,9 @@ pub fn compose_pipeline(
             nodes.iter().any(|n| any_node(n, &gives))
         };
         let stream = (MASKED_STREAM..).find(|id| !taken(*id))?;
+        for node in &mut nodes {
+            mask_kept_pictures(node, &given.privacy);
+        }
         nodes.push(encoded_video(stream, given.privacy, store));
         encoded = Some(stream);
     }
@@ -1013,29 +1016,53 @@ pub fn compose_pipeline(
 /// The stages of a composed pipeline that keep or send pictures and get them
 /// without the monitor's privacy zones, by kind. Empty when it has no such zones.
 pub fn beside_the_mask(doc: &Value) -> Vec<String> {
-    fn walk(node: &Value, out: &mut std::collections::BTreeSet<String>) {
-        let on = |key| cfg_value(node, key).is_some_and(|v| *v != json!(false) && *v != json!(""));
-        let kind = node["kind"].as_str().unwrap_or_default();
-        let keeps = match kind {
-            "privacy_mask" => return,
-            "store_snapshot" | "review_export" | vision::DESCRIBE | vision::REVIEW => true,
-            "lpr" => on("log_dir"),
-            "motion_pixel_diff" => on("plate_export"),
-            _ => false,
-        };
-        if keeps {
-            out.insert(kind.into());
-        }
-        for child in node["children"].as_array().into_iter().flatten() {
-            walk(child, out);
-        }
-    }
     let capture = &doc["plugins"][0];
     let mut out = Default::default();
     if any_node(capture, &is_own_encoder) {
-        walk(capture, &mut out);
+        unmasked_keepers(capture, &mut out);
     }
     out.into_iter().collect()
+}
+
+/// The kinds of stages at `node` and below that keep or send pictures and have no
+/// `privacy_mask` above them.
+fn unmasked_keepers(node: &Value, out: &mut std::collections::BTreeSet<String>) {
+    let on = |key| cfg_value(node, key).is_some_and(|v| *v != json!(false) && *v != json!(""));
+    let kind = node["kind"].as_str().unwrap_or_default();
+    let keeps = match kind {
+        "privacy_mask" => return,
+        "store_snapshot" | "review_export" | vision::DESCRIBE | vision::REVIEW => true,
+        "lpr" => on("log_dir"),
+        "motion_pixel_diff" => on("plate_export"),
+        _ => false,
+    };
+    if keeps {
+        out.insert(kind.into());
+    }
+    for child in node["children"].as_array().into_iter().flatten() {
+        unmasked_keepers(child, out);
+    }
+}
+
+/// Put the monitor's zones above the stages of a stored graph that keep or send
+/// pictures, right below the decoder that gives them.
+fn mask_kept_pictures(node: &mut Value, privacy: &[Value]) {
+    let decoder = node["kind"] == "decode_ffmpeg";
+    let mut kinds = Default::default();
+    if decoder {
+        unmasked_keepers(node, &mut kinds);
+    }
+    let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) else {
+        return;
+    };
+    if kinds.is_empty() {
+        for child in children {
+            mask_kept_pictures(child, privacy);
+        }
+    } else {
+        let below = std::mem::take(children);
+        children.push(build_privacy_mask_node(privacy.to_vec(), below));
+    }
 }
 
 /// Whether `node`, or a stage below it, listens for all of AudioSet's sounds.
@@ -2292,28 +2319,57 @@ pub(crate) mod tests {
         assert_eq!(doc["plugins"][0]["worker_stream"], MASKED_STREAM);
     }
 
+    /// A stored pipeline from before the zones has no mask of its own. What it keeps
+    /// or sends gets one, right below the decoder. The rest stays as it was stored.
     #[test]
-    fn stages_beside_the_mask_are_named() {
-        let named = |graph: Value| {
-            let zone = [privacy_zone()];
+    fn kept_pictures_of_a_stored_pipeline_have_the_zones() {
+        let composed = |graph: Value, zones: &[ZoneSpec]| {
             let root = Path::new("/e");
             let mode = StoreMode::Event;
-            let doc = compose_pipeline(7, "", "", "", &graph, &zone, &test_cfg(), mode, root);
-            beside_the_mask(&doc.unwrap())
+            compose_pipeline(7, "", "", "", &graph, zones, &test_cfg(), mode, root).unwrap()
         };
-        let stages = json!([{"kind": "store_snapshot"}, {"kind": "tracker"},
-                            {"kind": "describe_vlm"}, {"kind": "lpr", "cfg": {}}]);
+        let zone = [privacy_zone()];
         let below = |node: Value| json!({"plugins": [{"kind": "decode_ffmpeg", "children": node}]});
+        let first = |doc: &Value| doc["plugins"][0]["children"][0].clone();
+        let stages = json!([{"kind": "store_snapshot"}, {"kind": "tracker"}]);
+
+        let doc = composed(below(stages.clone()), &zone);
+        let mask = first(&doc)["children"][0].clone();
+        assert_eq!(first(&doc)["children"].as_array().unwrap().len(), 1);
+        assert_eq!(mask["kind"], "privacy_mask", "{doc}");
+        assert_eq!(mask["children"], stages);
+        let own = find(&doc["plugins"][0]["children"][1], "privacy_mask").unwrap();
+        assert_eq!(mask["cfg"], own["cfg"]);
+        assert_eq!(beside_the_mask(&doc), [""; 0]);
+        assert_eq!(control_errors(&doc), [], "{doc}");
+
+        let detects = json!([{"kind": "detect_onnx"}, {"kind": "lpr", "cfg": {}}]);
         assert_eq!(
-            named(below(stages.clone())),
-            ["describe_vlm", "store_snapshot"]
+            first(&composed(below(detects.clone()), &zone)),
+            below(detects)["plugins"][0]
+        );
+        assert_eq!(
+            first(&composed(below(stages.clone()), &[])),
+            below(stages.clone())["plugins"][0]
         );
         let masked = json!([{"kind": "privacy_mask", "children": stages}]);
-        assert_eq!(named(below(masked)), [""; 0]);
+        let kept = first(&composed(below(masked), &zone));
         assert_eq!(
-            named(json!({"plugins": [{"kind": "decode_detect"}]})),
-            [""; 0]
+            kept["children"][0]["children"], stages,
+            "one mask is enough"
         );
+    }
+
+    #[test]
+    fn stages_beside_the_mask_are_named() {
+        let zone = [privacy_zone()];
+        let (cfg, root, mode) = (test_cfg(), Path::new("/e"), StoreMode::Event);
+        let graph = json!({"plugins": [{"kind": "decode_detect", "children": [
+            {"kind": "lpr", "cfg": {"log_dir": "/p"}}, {"kind": "describe_vlm"}]}]});
+        let doc = compose_pipeline(7, "", "", "", &graph, &zone, &cfg, mode, root).unwrap();
+        assert_eq!(beside_the_mask(&doc), ["describe_vlm", "lpr"]);
+        let doc = compose_pipeline(7, "", "", "", &graph, &[], &cfg, mode, root).unwrap();
+        assert_eq!(beside_the_mask(&doc), [""; 0]);
     }
 
     fn doc_is_stored(doc: &Value) -> bool {
