@@ -1349,6 +1349,164 @@ async fn a_real_client_connects_and_asks() {
     client.cancel().await.unwrap();
 }
 
+const BRIDGE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/zm-mcp-bridge.py");
+
+fn has_python() -> bool {
+    let python = std::process::Command::new("python3")
+        .arg("--version")
+        .output();
+    let there = python.is_ok_and(|o| o.status.success());
+    if !there {
+        eprintln!("skipping: no python3");
+    }
+    there
+}
+
+/// What the bridge prints for `input`, and how it ends.
+async fn bridged(
+    url: String,
+    input: Vec<u8>,
+    env: &'static [(&str, &str)],
+) -> std::process::Output {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let run = move || {
+        let mut child = Command::new("python3")
+            .arg(BRIDGE)
+            .env("ZM_URL", url)
+            .env("ZM_USER", "helper")
+            .env("ZM_PASSWORD", "pass")
+            .envs(env.iter().copied())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // It may have ended already.
+        let _ = child.stdin.take().unwrap().write_all(&input);
+        child.wait_with_output().unwrap()
+    };
+    tokio::task::spawn_blocking(run).await.unwrap()
+}
+
+/// A server that answers whatever comes with `bytes`, and then hangs up, or
+/// sends one byte of `slow` a second.
+async fn raw_server(bytes: &'static [u8], slow: &'static [u8]) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let _ = stream.read(&mut [0u8; 8192]).await;
+                let _ = stream.write_all(bytes).await;
+                for byte in slow {
+                    let _ = stream.write_all(&[*byte]).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+            });
+        }
+    });
+    url
+}
+
+/// Whatever goes wrong, the client gets an answer: it would wait for ever.
+#[tokio::test]
+async fn the_bridge_answers_whatever_goes_wrong() {
+    if !has_python() {
+        return;
+    }
+    let ask = message("tools/list", json!({}));
+    let mut odd = ask.clone();
+    odd["params"] = json!(["a", "list"]);
+    let list = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n[]";
+    let cut_short = b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n{\"acc";
+    let cases: [(&str, &'static [u8], &Value); 4] = [
+        ("cut short", cut_short, &ask),
+        ("not HTTP", b"\x15\x03\x01\x00\x02\x02\x46", &ask),
+        ("a list for a login", list, &ask),
+        ("params are a list", list, &odd),
+    ];
+    for (what, bytes, message) in cases {
+        let url = raw_server(bytes, b"").await;
+        // Two of them, so one failure does not end it.
+        let input = format!("{message}\n{message}\n").into_bytes();
+        let out = bridged(url, input, &[]).await;
+        let said = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(said.lines().count(), 2, "{what}: {said}");
+        for line in said.lines() {
+            let answer: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(answer["id"], 1, "{what}");
+            assert_eq!(answer["error"]["code"], -32000, "{what}: {answer}");
+        }
+        assert!(out.status.success(), "{what}");
+    }
+}
+
+/// Its time is for the whole answer, not for each piece of it.
+#[tokio::test]
+async fn the_bridge_does_not_wait_for_ever() {
+    if !has_python() {
+        return;
+    }
+    let url = raw_server(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n",
+        &[b' '; 30],
+    )
+    .await;
+    let input = format!("{}\n", message("tools/list", json!({}))).into_bytes();
+    let began = std::time::Instant::now();
+    let out = bridged(url, input, &[("ZM_TIMEOUT", "2")]).await;
+    let took = began.elapsed();
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let why = answer["error"]["message"].as_str().unwrap();
+    assert!(why.contains("2 seconds"), "{why}");
+    assert!(took.as_secs() < 6, "{took:?}");
+
+    let out = bridged(
+        "http://127.0.0.1:9".into(),
+        vec![],
+        &[("ZM_TIMEOUT", "soon")],
+    )
+    .await;
+    let why = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(
+        why.trim(),
+        "zm-mcp-bridge: ZM_TIMEOUT must be a number of seconds"
+    );
+}
+
+/// The protocol is UTF-8, whatever the system's encoding is.
+#[tokio::test]
+async fn the_bridge_reads_utf8_on_windows_too() {
+    use axum::extract::Json;
+    use axum::routing::post;
+    if !has_python() {
+        return;
+    }
+    let echo = |Json(body): Json<Value>| async move {
+        Json(json!({"jsonrpc": "2.0", "id": body["id"], "result": body["params"]}))
+    };
+    let login = || async { Json(json!({"access_token": "a", "refresh_token": "b"})) };
+    let router = axum::Router::new()
+        .route("/api/v3/auth/login", post(login))
+        .route("/mcp", post(echo));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await });
+
+    let params = json!({"name": "Entr\u{e9}e \u{8eca}"});
+    let input = format!("{}\n", message("tools/call", params.clone())).into_bytes();
+    let out = bridged(
+        url,
+        input,
+        &[("PYTHONIOENCODING", "cp1252"), ("PYTHONUTF8", "0")],
+    )
+    .await;
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(answer["result"], params);
+}
+
 /// `scripts/zm-mcp-bridge.py` in front of a server that lets each token be
 /// used once: it logs in, refreshes when it is turned away, logs in again when
 /// that fails too, and sends what the protocol wants in the headers.
@@ -1361,9 +1519,7 @@ async fn the_bridge_keeps_a_client_logged_in() {
     use std::process::{Command, Stdio};
     use std::sync::Mutex;
 
-    let python = Command::new("python3").arg("--version").output();
-    if !python.is_ok_and(|o| o.status.success()) {
-        eprintln!("skipping: no python3");
+    if !has_python() {
         return;
     }
 
@@ -1434,10 +1590,7 @@ async fn the_bridge_keeps_a_client_logged_in() {
         tokio::task::spawn_blocking(move || {
             let mut answers = Vec::new();
             let mut child = Command::new("python3")
-                .arg(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/scripts/zm-mcp-bridge.py"
-                ))
+                .arg(BRIDGE)
                 .env("ZM_URL", url)
                 .env("ZM_USER", "helper")
                 .env("ZM_PASSWORD", password)
