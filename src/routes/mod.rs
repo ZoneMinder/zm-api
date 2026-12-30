@@ -43,6 +43,7 @@ pub mod groups_permissions; // Groups Permissions
 pub mod live; // Live streaming (unified)
 pub mod logs; // Logs
 pub mod manufacturers; // Manufacturers
+pub mod mcp; // MCP server for assistants
 pub mod media_jobs; // generated event videos, media job queue (#187)
 pub mod models; // Models
 pub mod monitor_actions; // MonitorActions (#179)
@@ -109,7 +110,7 @@ async fn fallback_handler(
 const API_PATH_PREFIXES: &[&str] = &["/api/", "/swagger-ui", "/api-docs", "/.well-known/"];
 
 fn is_api_path(path: &str) -> bool {
-    API_PATH_PREFIXES.iter().any(|p| path.starts_with(p))
+    path == mcp::PATH || API_PATH_PREFIXES.iter().any(|p| path.starts_with(p))
 }
 
 /// A fetch of one of the UI's own files, or of a client-side route that
@@ -609,6 +610,22 @@ pub fn create_router_app(state: AppState) -> Router {
     );
     let result_routes = protect(results::add_result_routes(Router::new()), Feature::Events);
 
+    // Assistants ask through here. Each tool checks what its caller may see, as
+    // the routes above do.
+    let mcp_routes = if config.mcp.enabled {
+        let (origins, _) = resolve_allowed_origins(
+            &config.server.allowed_origins,
+            std::env::var(LEGACY_ORIGINS_ENV).ok(),
+        );
+        mcp::add_mcp_routes(
+            Router::new(),
+            state.clone(),
+            parse_origin_rules(&origins.join(",")),
+        )
+    } else {
+        Router::new()
+    };
+
     let control_routes = protect(
         controls::add_control_routes(Router::new()),
         Feature::Control,
@@ -897,6 +914,9 @@ pub fn create_router_app(state: AppState) -> Router {
         state.clone(),
         crate::service::audit_log::layer::audit_layer,
     ));
+    // Outside it: most of a client's messages ask for nothing, so the handler
+    // records the tool calls.
+    let api = api.merge(mcp_routes);
 
     // The JSON API's answers are per-user and often sensitive (accounts,
     // camera addresses, tokens). Unless a handler says otherwise they are not

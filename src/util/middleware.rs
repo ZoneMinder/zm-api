@@ -261,7 +261,10 @@ pub async fn schema_gate(
     use axum::response::IntoResponse;
     let path = req.uri().path();
     match &state.schema_behind {
-        Some(msg) if path.starts_with("/api/v3/") && !SCHEMA_GATE_OPEN.contains(&path) => {
+        Some(msg)
+            if (path.starts_with("/api/v3/") || path == crate::routes::mcp::PATH)
+                && !SCHEMA_GATE_OPEN.contains(&path) =>
+        {
             crate::error::AppError::ServiceUnavailableError(msg.to_string()).into_response()
         }
         _ => next.run(req).await,

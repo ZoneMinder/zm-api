@@ -67,8 +67,9 @@ where
 /// webrtc-rs's mDNS client warns about every A/AAAA answer on the LAN that
 /// has no A record, whether or not it answers one of our queries: about 100
 /// lines a minute on a network with printers and TVs (#258). Its errors
-/// still show. Naming `rtc_mdns` in `RUST_LOG` overrides this.
-const QUIET_TARGETS: &[&str] = &["rtc_mdns=error"];
+/// still show. rmcp writes five lines about every request to `/mcp`. Naming
+/// one of them in `RUST_LOG` overrides this.
+const QUIET_TARGETS: &[&str] = &["rtc_mdns=error", "rmcp=warn"];
 
 /// The filter for `RUST_LOG` (`info` when unset or unparsable), with the
 /// quiet targets added unless `RUST_LOG` names them itself.
@@ -113,10 +114,11 @@ mod log_filter_tests {
     use super::log_filter;
 
     #[test]
-    fn mdns_warnings_are_quiet_by_default() {
+    fn mdns_and_mcp_chatter_is_quiet_by_default() {
         for env in [None, Some(""), Some("info"), Some("debug,hyper=warn")] {
             let f = log_filter(env).to_string();
             assert!(f.contains("rtc_mdns=error"), "{env:?} -> {f}");
+            assert!(f.contains("rmcp=warn"), "{env:?} -> {f}");
         }
     }
 

@@ -1,10 +1,9 @@
 //! The middleware that writes an entry for each request that needs one.
 
-use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use axum::body::{Body, HttpBody};
-use axum::extract::{ConnectInfo, MatchedPath, RawPathParams, Request, State};
+use axum::extract::{MatchedPath, RawPathParams, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::Response;
@@ -55,7 +54,7 @@ pub async fn audit_layer(
             format!("{} {}", request.method(), route.as_str()),
         ),
     };
-    entry.client_ip = client_ip(&log, &request);
+    entry.client_ip = log.client_ip(request.extensions(), request.headers());
     let key = rule
         .map(|rule| key(rule, &params, &entry.actor))
         .unwrap_or_default();
@@ -254,15 +253,6 @@ fn actor(state: &AppState, request: &Request, rule: Option<&Rule>) -> Actor {
         },
         Err(_) => Actor::Unknown,
     }
-}
-
-fn client_ip(log: &AuditLog, request: &Request) -> Option<std::net::IpAddr> {
-    let peer = request
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()?
-        .0
-        .ip();
-    Some(log.clients.client_ip(peer, request.headers()))
 }
 
 fn outcome(status: StatusCode) -> Outcome {

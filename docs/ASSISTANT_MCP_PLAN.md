@@ -1,19 +1,29 @@
 # Assistant and MCP plan
 
-Status: **Plan, not built.** Written 2026-09-13.
+Status: **partly built.** Written 2026-09-13, updated 2026-12-30.
 
-zm-api gets one Rust tool registry and two ways in:
+| Part | State |
+|---|---|
+| Tool registry with 14 read-only tools | Built, `src/service/assistant/` |
+| MCP server at `/mcp` | Built, off by default (`[mcp]`) |
+| Chat endpoint, its loop, streaming and grounding checks | Not built |
+| Image policy for chat models | Not built. `/mcp` has the switch `send_pictures`, off by default |
+| Write tools, approvals and the audit log | Not built |
 
-- `POST /api/v3/chat/completion`: a server-side agent loop against an
+What a user needs to know is in the guide, `book/src/guide/assistants.md`. This
+file is for whoever works on the code.
+
+One tool registry has two ways in:
+
+- `/mcp`: a Model Context Protocol server (the `rmcp` crate) for assistants that
+  bring their own model, such as Claude, IDEs and Home Assistant.
+- `POST /api/v3/chat/completion`, to be built: a server-side agent loop against an
   OpenAI-compatible chat model, streamed as NDJSON.
-- `/mcp`: a Model Context Protocol server (the `rmcp` crate) exposing the same
-  tools to external MCP hosts (Claude Desktop, IDEs, Home Assistant's MCP
-  client).
 
 Both call the same tool code, which calls service functions directly (not HTTP)
 and enforces the same JWT, RBAC and per-monitor ACL as the REST API. Tools are
-read-only by default. Write tools exist only when config turns them on, only for
-admins, and only after an explicit approval.
+read-only. Write tools, if they come, exist only when config turns them on, only
+for admins, and only after an explicit approval.
 
 ## What we're copying and what we aren't
 
@@ -45,64 +55,78 @@ admins, and only after an explicit approval.
   zmNinjaNg can keep its client loop and call the MCP endpoint or the same REST
   API; nothing here forces it to switch.
 
-## Tool registry
+## Tool registry (built)
 
-`src/service/assistant/tools/`. One trait, one registry built at startup from
-config:
+`src/service/assistant/`:
 
-```rust
-pub trait Tool: Send + Sync {
-    fn name(&self) -> &'static str;
-    fn description(&self) -> &str;
-    fn parameters(&self) -> serde_json::Value;   // JSON Schema
-    fn access(&self) -> ToolAccess;               // Read { feature } | Write { feature }
-    async fn call(&self, ctx: &ToolCtx, args: serde_json::Value) -> Result<ToolOutput, ToolError>;
-}
+| File | What is in it |
+|---|---|
+| `mod.rs` | `Tool`, `tools_for` (what this caller is offered), `call` (the one way to run a tool), the instructions for the assistant |
+| `args.rs` | Arguments, time windows, the row limit, and `clean` for text from cameras |
+| `tools/` | The tools, in the constant list `TOOLS` |
+| `src/repo/assistant.rs` | The queries, and every count |
 
-pub struct ToolCtx<'a> {
-    pub state: &'a AppState,
-    pub claims: &'a UserClaims,      // uid, permissions
-    pub scope: &'a MonitorScope,     // resolved once per request
-}
+A tool is a constant, not a trait object: name, description, the permission it
+needs, whether this server can offer it, its JSON Schema and an async function.
+There is nothing to build at startup.
 
-pub struct ToolOutput {
-    pub json: serde_json::Value,     // what the model sees
-    pub summary: String,             // one line for the UI and the grounding fallback
-    pub images: Vec<ToolImage>,      // never inlined into json; see "Images" below
-    pub cited_event_ids: Vec<u64>,   // ids the model may legitimately mention
-}
-```
+`call` does the same for every tool:
 
-Before `call` runs, the dispatcher checks `access` against the caller's
-`UserPermissions` (same `Feature`/`Level` as `util::authz`). Every tool that
-takes a monitor id checks `scope.allows(id, Level::View)` and reports a hidden
-monitor as not found, as the REST handlers do. Arguments are deserialized into
-a typed struct with `garde` limits (lengths, `limit <= 50`, time windows <= 31
-days), so the model can't ask for an unbounded scan.
+1. Checks the caller's permission, the same `Feature` and `Level` as the REST
+   route with that data.
+2. Takes a slot: 4 calls at a time for one user, 16 in all.
+3. Resolves `MonitorScope` afresh, so a permission change applies to the next
+   call.
+4. Stops the tool after `call_timeout_seconds` (10 by default).
+5. Logs the user, the tool, the outcome and the time it took, without the
+   arguments, which can hold a name or a plate.
 
-### Read-only tools
+**An audit log belongs at the end of `call`.** The user, tool, outcome and time
+are known there, and every way in goes through it.
 
-| Tool | Parameters | Backed by | Feature |
-|---|---|---|---|
-| `list_monitors` | `group_id?` | `service::monitor::list_all` | Monitors:View |
-| `count_events` | `monitor_id?`, `after`, `before`, `object?` | `service::events::get_event_counts` / `get_event_counts_by_monitor`; with `object`, a filtered `store.count()` in `service::search` | Events:View |
-| `search_events` | `query?`, `monitor_id?`, `after?`, `before?`, `object?`, `limit` | `SearchService::search` (hybrid ANN + FTS + rerank) when `query` is set, else `service::events::list` | Events:View |
-| `find_similar` | `event_id`, `limit` | `SearchService::similar` | Events:View |
-| `get_event` | `event_id` | `service::events::get_by_id` plus tags, notes (zm-next description), cause and top detections | Events:View |
-| `get_event_image` | `event_id` | the image `GET /api/v3/events/{id}/thumbnail` serves (`handlers::events_playback::get_event_thumbnail`), moved into a service fn; alarm-frame and frame-by-id selection later | Events:View |
-| `get_live_context` | `monitor_id`, `with_image?`, `describe?` | `service::zmnext::ondemand::snapshot` (fresh JPEG), the latest detection from the open or last event, and `ondemand::describe` when `describe` is set; for non-zm-next monitors, `SnapshotService::get_snapshot` and no describe | Stream:View |
-| `recap` | `after`, `before`, `monitor_id?` | new `service::events::recap`: events in the window grouped by monitor, each with start/end, cause, notes, peak score and top objects; the model writes the prose from that | Events:View |
+Rules for a new tool:
+
+- A monitor or event the caller may not see gets the same answer as one that
+  doesn't exist. `no_tool_shows_a_hidden_monitor` in `tests/it_mcp.rs` runs every
+  tool in `TOOLS` as a restricted user, and fails for a tool it has no arguments
+  for.
+- A number comes from SQL (`total`, `total_events`), never from the length of a
+  list. A list has at most 50 rows and one call covers at most 31 days. When
+  something was cut off, `caveats` says so.
+- Text from cameras, models and users goes through `args::clean` into a field of
+  its own. It never goes into an error, a caveat or a description.
+- Say in the description which questions the tool is for. Model tests showed that
+  a small model fills in optional arguments it was not asked about, so `null`, an
+  empty string and `false` must mean the same as leaving the argument out.
+
+### The tools
+
+| Tool | Backed by | Needs View on |
+|---|---|---|
+| `list_monitors`, `get_monitor` | `repo::assistant::monitors`, the status row and the open events | Monitors, or for `get_monitor` the monitor itself |
+| `describe_live_view` | `service::zmnext::ondemand::describe`; only with zm-next | Stream |
+| `recap` | totals per monitor and object, plates, people, ratings, and the events with the most motion | Events |
+| `count_events` | `repo::assistant::event_totals`, by monitor, day or hour | Events |
+| `search_events` | `SearchService::search` when there is a query and event search is on, else SQL | Events |
+| `get_event` | the event row, tags and `zmnext_*` results | Events |
+| `get_event_picture` | the picture `GET /api/v3/events/{id}/thumbnail` serves; only with `send_pictures` | Events |
+| `find_similar` | `SearchService::similar`; only with event search | Events |
+| `find_plates`, `list_speeds`, `list_faces`, `list_reviews` | the `zmnext_*` tables, through the filters of `/plates` and the others | Events |
+| `disk_space` | `service::storage` | System |
 
 `recap` stays deterministic on purpose. The model summarises rows it was given;
-it never gets to pick which rows exist. Time words ("last night", "since I
-left") are resolved by the model into `after`/`before`, and the tool echoes the
-resolved window back so the answer can state it.
+it never gets to pick which rows exist. Time words ("last night") can go into
+`when` as they are, and `service::search::understand` reads them. The result
+states the window it covers, so the answer can say it.
 
-### Write tools (later, off by default)
+Objects come from the search index when event search is on, and from the words in
+notes and tags when it is off. The result says which.
+
+### Write tools (not built, off by default)
 
 Candidates: `set_monitor_function` (Monitor/Record/None), `trigger_alarm`,
 `set_event_archived`, `tag_event`. They're listed so the gate gets designed
-now, not so they get built in phase 1.
+first.
 
 A write tool is registered only when **all** of these hold:
 
@@ -114,7 +138,7 @@ Otherwise it's absent from the tool list sent to the model. If a model names it
 anyway, the dispatcher returns the fixed refusal (zmNinjaNg's
 `WITHHELD_TOOL_REFUSAL` idea).
 
-## Chat endpoint
+## Chat endpoint (not built)
 
 `POST /api/v3/chat/completion`, JWT, `Feature::Events` at View to reach it at
 all. Individual tools check their own features.
@@ -138,8 +162,7 @@ Loop (in `src/service/assistant/loop.rs`):
    grounding rules.
 2. Call the model with the caller's allowed tools.
 3. If it returns tool calls: run read tools concurrently (each with a timeout:
-   `get_live_context` uses the command timeouts from `[zmnext.commands]`,
-   everything else 10 s); append `role: tool` messages carrying `json` only.
+   `call` sets it); append `role: tool` messages carrying `json` only.
    Handle images as below. Go round again.
 4. If a call is a write tool with no matching approval, stop the loop and emit
    `approval_required` (below). The client asks the user and re-POSTs the same
@@ -200,35 +223,46 @@ Stateless, so it survives a restart and needs no session table:
 - Approval covers that single call. A second write in the same turn needs its
   own approval.
 - Every executed write tool logs an audit line: user, tool, arguments, result.
+  The place for it is the end of `assistant::call`.
 
-## MCP server
+## MCP server (built)
 
-`/mcp`, Streamable HTTP transport, using `rmcp`'s server and axum integration.
-Needs a spike to confirm the current `rmcp` API and how it mounts into an axum
-0.8 `Router` (check with Context7 before building).
+`src/handlers/mcp.rs` and `src/routes/mcp.rs`: `/mcp`, Streamable HTTP, `rmcp` 3.
 
-- **Auth:** `Authorization: Bearer <zm-api JWT>`, the same access token as the
-  REST API, checked by the existing revocation-aware middleware. Each MCP
-  session resolves `UserClaims` and `MonitorScope` once, then re-resolves the
-  scope per call so permission changes apply immediately. No anonymous MCP.
-- **Tools:** the registry, filtered by the caller's permissions exactly as for
-  chat. Each tool's JSON Schema becomes its MCP `inputSchema`. Annotations:
-  `readOnlyHint: true` on read tools, `destructiveHint` and
-  `readOnlyHint: false` on write tools.
-- **Results:** `json` goes out as text content (and `structuredContent` where
-  the client supports it); images go out as MCP `ImageContent` (base64 JPEG),
-  subject to the image policy below, since the MCP host decides which model
-  sees them.
-- **Writes over MCP:** MCP hosts show their own confirmation for tool calls,
-  but zm-api can't verify that happened. So the server-side conditions still
-  apply (config, per-tool enable, admin), and `[assistant].mcp_write_tools`
-  (default false) must also be on. The HMAC approval flow doesn't apply to MCP.
-- **Resources (later):** `zm://monitors/{id}/snapshot`, `zm://events/{id}` as
-  read-only resources if hosts find them useful. Not phase 1.
+- **Protocol:** 2026-07-28, which is stateless, and the earlier versions that
+  begin with `initialize` (2025-03-26 to 2025-11-25). Most clients still use an
+  earlier one. There are no sessions, so every request carries its token, and a
+  restart of zm-api breaks no client.
+- **Auth:** `Authorization: Bearer <zm-api access token>`, with revocation, and
+  never a token in the URL. A browser's `Origin` must be in
+  `server.allowed_origins`. There is no OAuth server.
+- **The bridge:** access tokens last 10 minutes and most clients can only keep a
+  fixed one. `scripts/zm-mcp-bridge.py` runs beside the client as a stdio server,
+  logs in and renews the token.
+- **Results:** one text block holding JSON, and a picture as `ImageContent` when
+  it is allowed. No `structuredContent`: it is optional, and clients that pass
+  both to the model would pay for every result twice.
+- **Pictures:** `[mcp] send_pictures`, off by default. zm-api can't see where the
+  client's model runs, so it treats every client as a cloud one. Pictures are at
+  most 1024 px and re-encoded, which drops EXIF and GPS data.
 
-## Images and cloud models
+Not built:
 
-This is where privacy is decided, so the rules are explicit:
+- **Resources:** `zm://monitors/{id}/snapshot` and `zm://events/{id}`, if hosts
+  find them useful.
+- **Writes over MCP:** MCP hosts show their own confirmation for tool calls, but
+  zm-api can't verify that happened. So the server-side conditions still apply
+  (config, per-tool enable, admin), and a switch of its own must also be on. The
+  HMAC approval flow doesn't apply to MCP.
+- **Several servers:** `get_event_picture`, the live picture and
+  `describe_live_view` work only for what this server stores or captures. For the
+  rest the tool says that there is no picture. REST sends the client on to the
+  other server; a tool would have to fetch it.
+- **OAuth:** Claude's own connectors and Home Assistant without a proxy need it.
+
+## Images and cloud models (not built)
+
+This is for the chat endpoint. This is where privacy is decided, so the rules are explicit:
 
 1. **Tool messages carry text only.** An image a tool produced is held aside
    and, when allowed, attached to a following `user` message as an `image_url`
@@ -239,8 +273,8 @@ This is where privacy is decided, so the rules are explicit:
 3. **`image_policy`**, checked against the host in `chat_url`:
    - `local_only` (default): attach only when `chat_url` resolves to loopback,
      RFC 1918, or link-local. For a remote model, use the zm-next VLM instead:
-     `get_live_context` calls `describe_now` and returns the description as text,
-     and `get_event_image` returns the event's stored description (notes). The
+     `describe_live_view` returns the description as text, and `get_event` the
+     event's stored description. The
      frame never leaves the site; the cloud model gets words.
    - `allow_remote`: attach for any host. The operator has opted in; the
      response carries a `"remote_images": true` flag so a UI can show it.
@@ -248,11 +282,8 @@ This is where privacy is decided, so the rules are explicit:
 4. **Before attaching:** downscale to at most 1024 px on the long side,
    re-encode JPEG (which drops EXIF/GPS), attach at most 4 images per turn, and
    log each attachment (event or monitor id, never the bytes).
-5. **MCP** follows the same policy. zm-api can't see which model an MCP host
-   uses, so `local_only` treats every MCP client as remote unless
-   `[assistant].mcp_images = true`.
 
-## Grounding checks
+## Grounding checks (not built)
 
 Server-side, adapted from zmNinjaNg's `grounding.ts`:
 
@@ -265,26 +296,20 @@ Server-side, adapted from zmNinjaNg's `grounding.ts`:
 
 On failure: one corrective retry, then the fallback of joined tool summaries.
 
-## Phases
+## What is left, in order
 
-1. Tool trait, registry and the eight read tools, with unit tests per tool
-   against the mock DB and ACL tests (restricted user can't see a hidden
-   monitor through any tool). No LLM yet: expose `POST /api/v3/chat/tools/{name}`
-   (admin-only, debugging) so the tools can be exercised directly.
-2. Chat loop, non-streaming first, against a scripted fake OpenAI server in
-   tests (tool call → result → answer; iteration cap; grounding retry), then
-   NDJSON streaming.
-3. Image policy and vision handling, with tests for each policy and host type.
-4. MCP endpoint over the same registry; an `rmcp` client test that lists tools
-   and calls `list_monitors` with and without a token.
-5. Write tools, approval tokens and audit, behind the config switches.
+1. Chat loop, non-streaming first, against a scripted fake OpenAI server in
+   tests (tool call, result, answer; iteration cap; grounding retry), then
+   NDJSON streaming. The tools may need a one-line summary for the UI and a list
+   of the event ids they gave, for the grounding checks.
+2. Image policy and vision handling, with tests for each policy and host type.
+3. Write tools, approval tokens and audit, behind the config switches.
 
 ## Open questions
 
-- Which local model to default docs to for tool calling: needs a short bake-off
-  on the MariaDB-backed search data (Qwen3 and Llama 3.x instruct sizes that fit
-  alongside the VLM).
-- Whether `recap` should also use zm-next's `llm_event_review` summaries once
-  those land in the DB, instead of per-event notes.
-- Rate limiting per user for `get_live_context` with `describe`, since each call
-  costs a VLM inference.
+- Which local model the docs should name for tool calling. Qwen3 8B (Apache-2.0,
+  Q4_K_M, about 7 GB of video memory with a 16k context) answered 26 of 27
+  questions about made-up events as SQL did. For the other one it sent broken
+  arguments until it ran out of turns. No other model has been tried.
+- Rate limiting per user for `describe_live_view`, since each call costs a VLM
+  inference. The 4 calls at a time are the only limit now.

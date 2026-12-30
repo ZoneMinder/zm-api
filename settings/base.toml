@@ -286,6 +286,18 @@ router_model = "local"                       # model name for the router endpoin
 timeout_seconds = 30   # for one request to any of these servers
 image_embed = false    # also embed on-disk crop JPEGs (off = text-only)
 
+# Let an assistant such as Claude or Home Assistant ask about the cameras, over
+# the Model Context Protocol (MCP) at /mcp on this server's own port. It can only
+# read, and only what the user it logs in as may see. See the guide's
+# "Assistants".
+[mcp]
+enabled = false
+# Let it have pictures from events and live cameras too. An assistant that runs
+# in the cloud, such as Claude, then receives the picture. Without this it gets
+# words and numbers only, and those go to the cloud just the same.
+send_pictures = false
+call_timeout_seconds = 10   # for one tool call
+
 # Daemon controller configuration (replaces zmdc.pl/zmpkg.pl)
 [daemon]
 # Passive by default so a fresh install cannot disturb a running ZoneMinder.

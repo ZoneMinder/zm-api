@@ -27,6 +27,8 @@ and tidies events.
 - PTZ moves and presets. The stop that ends a move is left out
 - Deleting, archiving, exporting and redacting events, and downloading their video
 - Making a link that opens a camera or a recording without an account
+- Tools an [assistant](assistants.md) used for a user, without what it asked. The
+  same tool adds at most one entry every ten minutes
 - Events that [recording retention](retention.md) deleted, as one entry for each
   storage and pass
 

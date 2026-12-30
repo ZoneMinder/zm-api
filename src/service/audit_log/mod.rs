@@ -18,11 +18,13 @@ pub mod rules;
 mod snapshot;
 mod writer;
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use axum::extract::ConnectInfo;
+use axum::http::{Extensions, HeaderMap};
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -243,6 +245,13 @@ impl AuditLog {
     pub fn for_test(config: &AuditLogConfig, clients: IpKeyExtractor) -> (Arc<Self>, TestEntries) {
         let (log, entries) = Self::new(config, clients);
         (log, TestEntries(entries))
+    }
+
+    /// Who a request comes from, past the proxies we trust. Its headers are
+    /// not believed from anyone else.
+    pub fn client_ip(&self, extensions: &Extensions, headers: &HeaderMap) -> Option<IpAddr> {
+        let peer = extensions.get::<ConnectInfo<SocketAddr>>()?.0.ip();
+        Some(self.clients.client_ip(peer, headers))
     }
 
     /// Whether watching live and recorded video is recorded.

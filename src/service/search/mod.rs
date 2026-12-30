@@ -278,6 +278,12 @@ impl SearchService {
         }
     }
 
+    /// Whether events `filter` would cover are not in the index yet, so that a
+    /// count of objects may be too low.
+    pub async fn incomplete(&self, filter: &Filter) -> SearchResult<bool> {
+        self.store.incomplete(filter).await
+    }
+
     /// Add to what was detected in an event, so that it is found and counted by its
     /// objects once it is indexed.
     pub async fn save_labels(&self, event_id: u64, labels: &[String]) -> SearchResult<()> {
