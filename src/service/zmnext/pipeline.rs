@@ -1191,6 +1191,19 @@ fn stream_json(id: u64, url: &str, username: &str, password: &str, transport: &s
     stream
 }
 
+fn takes_second_stream(node: &Value) -> bool {
+    cfg_value(node, "stream_filter")
+        .and_then(Value::as_array)
+        .is_some_and(|ids| ids.contains(&json!(SUB_STREAM)))
+}
+
+/// Whether the detector was told to look at the second stream.
+pub fn detects_on_second_stream(doc: &Value) -> bool {
+    any_node(&doc["plugins"][0], &|node| {
+        node["kind"] == "decode_detect" && takes_second_stream(node)
+    })
+}
+
 /// Whether the worker should open the monitor's sub stream too, for `doc`.
 ///
 /// The generated pipeline detects on it: zm-next's `decode_detect` takes the
@@ -1205,20 +1218,15 @@ fn stream_json(id: u64, url: &str, username: &str, password: &str, transport: &s
 /// generated pipeline whose detector was given a stream.
 pub fn wants_sub_stream(doc: &Value, stored: bool) -> bool {
     use any_node as any;
-    let names_it = |node: &Value| {
-        cfg_value(node, "stream_filter")
-            .and_then(Value::as_array)
-            .is_some_and(|ids| ids.contains(&json!(SUB_STREAM)))
-    };
     let Some(capture) = doc.pointer("/plugins/0") else {
         return false;
     };
     if stored {
-        return any(capture, &names_it);
+        return any(capture, &takes_second_stream);
     }
     let takes_it = |node: &Value| {
         (node["kind"] == "decode_detect" || is_detectors_decoder(node))
-            && (names_it(node)
+            && (takes_second_stream(node)
                 || cfg_value(node, "stream_filter")
                     .and_then(Value::as_array)
                     .is_none_or(Vec::is_empty))

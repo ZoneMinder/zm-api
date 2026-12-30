@@ -2331,3 +2331,63 @@ async fn the_setting_says_how_many_cameras_use_it() {
     }
     rig.finish().await;
 }
+
+/// What the setting changes besides, and the real reason when a stage is left out.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn the_reasons_about_events_are_the_real_ones() {
+    use zm_api::entity::{sea_orm_active_enums::Units, zones};
+    let _one = VISION.lock().await;
+    let rig = Rig::new("worker_vision_why", |_| {}).await;
+    install_plugins(&rig);
+    install_vision(&rig);
+    let provider = json!({"provider": "local", "model": "eye"});
+    rig.send(Method::PUT, PROVIDER, provider).await;
+    let monitor = format!("/monitors/{}", rig.monitor);
+    let second = json!({ "second_path": "rtsp://camera.invalid/sub" });
+    rig.send(Method::PATCH, &monitor, second).await;
+    let (status, body) = put_detection(&rig, json!({"stream_filter": [1]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let switches = format!("{monitor}/vision");
+    let on = |review: bool| json!({"describe_events": true, "review_events": review});
+    rig.send(Method::PUT, &switches, on(false)).await;
+    rig.enable().await;
+    let problems = async || {
+        let status = format!("{monitor}/zmnext");
+        rig.send(Method::GET, &status, json!({})).await["problems"].clone()
+    };
+    let described = rig.pipeline(0).await;
+    assert_eq!(detector(&described)["cfg"]["stream_filter"], json!([1]));
+    assert_eq!(problems().await, json!([]));
+
+    rig.send(Method::PUT, &switches, on(true)).await;
+    let reviewed = rig.pipeline(1).await;
+    assert_eq!(detector(&reviewed)["cfg"]["stream_filter"], json!([0]));
+    let said = problems().await;
+    assert_eq!(said.as_array().unwrap().len(), 1, "{said}");
+    assert!(
+        said[0].as_str().unwrap().contains("second stream"),
+        "{said}"
+    );
+
+    let id = rig.add_zone("Privacy", "0,0 50,0 50,50 0,50").await;
+    rig.pipeline(2).await;
+    let unreadable = zones::ActiveModel {
+        id: Set(id as u32),
+        units: Set(Units::Percent),
+        coords: Set("here".into()),
+        ..Default::default()
+    };
+    unreadable.update(&rig.db).await.unwrap();
+    rig.manager.restart_monitor(rig.monitor).await.unwrap();
+    let blind = rig.pipeline(3).await;
+    assert!(stage(&blind, "describe_vlm").is_none(), "{blind}");
+    let said = problems().await;
+    assert_eq!(said.as_array().unwrap().len(), 2, "{said}");
+    let why = said[1].as_str().unwrap();
+    assert!(why.contains("privacy zone"), "{said}");
+    assert!(!why.contains("nothing is detected"), "{said}");
+    forget_detection(&rig).await;
+    rig.send(Method::DELETE, PROVIDER, json!({})).await;
+    rig.finish().await;
+}

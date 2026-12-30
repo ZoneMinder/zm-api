@@ -2491,7 +2491,9 @@ impl DaemonManager {
         );
         let (width, height) = (u32::from(width), u32::from(height));
         let zone_specs = pipeline::zone_specs_from_models(&zones, width, height);
-        if let Err(zone) = pipeline::privacy_regions(&zone_specs) {
+        let privacy = pipeline::privacy_regions(&zone_specs);
+        let zones_lie = privacy.is_ok();
+        if let Err(zone) = privacy {
             let why = if width == 0 || height == 0 {
                 "the size of the camera's picture isn't known. Set the monitor's width and height"
             } else {
@@ -2632,7 +2634,7 @@ impl DaemonManager {
 
         if let (Some(db), false) = (&self.db, own_graph) {
             let added = self
-                .add_vision(db.as_ref(), rt, monitor_id, analysis, &mut value)
+                .add_vision(db.as_ref(), rt, monitor_id, analysis, zones_lie, &mut value)
                 .await;
             // The camera goes on without it.
             let plan = added.unwrap_or_else(|e| {
@@ -2715,13 +2717,15 @@ impl DaemonManager {
     }
 
     /// Add what the monitor wants of the vision provider to a pipeline zm-api made
-    /// for it, with a reference to the key.
+    /// for it, with a reference to the key. `zones_lie`: its privacy zones can be
+    /// placed.
     async fn add_vision(
         &self,
         db: &sea_orm::DatabaseConnection,
         rt: &ZmNextRuntime,
         monitor_id: u32,
         analysis: pipeline::Analysis,
+        zones_lie: bool,
         doc: &mut serde_json::Value,
     ) -> AppResult<AddedVision> {
         let wanted = crate::repo::zmnext_vision::of_monitor(db, monitor_id).await?;
@@ -2741,10 +2745,21 @@ impl DaemonManager {
             &|kind| crate::service::zmnext::installed::schema(&worker, kind),
         );
         let planned = plan.wanted();
+        let on_second = pipeline::detects_on_second_stream(doc);
         let placed = planned.any() && pipeline::add_vision(doc, &plan);
         if planned.any() && !placed {
-            plan.problems
-                .push(planned.problem("nothing is detected on this camera"));
+            plan.problems.push(planned.problem(if zones_lie {
+                "nothing is detected on this camera"
+            } else {
+                "a privacy zone can't be placed"
+            }));
+        }
+        if on_second && !pipeline::detects_on_second_stream(doc) {
+            plan.problems.push(
+                "The detector looks at the main stream and not at the second stream that was \
+                 set for it, because a review of events needs the main one."
+                    .into(),
+            );
         }
         Ok(AddedVision {
             key: key.filter(|_| placed),
