@@ -453,6 +453,9 @@ pub async fn enqueue_video(
 
 /// Queue a job, unless its user has too many waiting.
 pub(crate) async fn enqueue(state: &AppState, job: NewJob) -> AppResult<MediaJobResponse> {
+    // Requests sent together would all count before any of them is in the queue.
+    static COUNT_AND_QUEUE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one_at_a_time = COUNT_AND_QUEUE.lock().await;
     let store = jobs(state).await;
     let mut waiting = 0;
     for status in [QUEUED, RUNNING] {

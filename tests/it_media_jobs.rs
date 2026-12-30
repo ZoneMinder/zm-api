@@ -343,3 +343,37 @@ async fn a_job_for_another_servers_storage_is_left_queued() {
     );
     assert_ne!(status().await, "queued");
 }
+
+/// Four jobs a user, also when the requests come together.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn requests_sent_together_share_the_limit() {
+    let iso = common::isolated::IsolatedDb::create().await;
+    let app = TestApp::spawn_on(&iso).await;
+    common::test_db::migrate_test_db(&app.db).await;
+    let monitor = insert_monitor(&app.db, "Together").await.unwrap();
+    let event = zm_api::entity::events::ActiveModel {
+        monitor_id: Set(monitor.id),
+        state_id: Set(1),
+        name: Set(unique_name("Together")),
+        length: Set(Decimal::new(100, 2)),
+        width: Set(64),
+        height: Set(48),
+        default_video: Set(String::new()),
+        ..Default::default()
+    }
+    .insert(&app.db)
+    .await
+    .unwrap();
+    let (app, token) = (&app, &superuser_token());
+    let url = &format!("/api/v3/events/{}/videos", event.id);
+    let answers = futures_util::future::join_all((0..20).map(|_| async move {
+        app.post_json(url, token, &json!({})).await.status()
+    }))
+    .await;
+    let queued = answers
+        .iter()
+        .filter(|s| **s == StatusCode::ACCEPTED)
+        .count();
+    assert_eq!(queued, zm_api::service::media_jobs::MAX_WAITING_PER_USER);
+}
