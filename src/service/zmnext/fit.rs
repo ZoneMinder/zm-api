@@ -17,10 +17,20 @@ use super::onnx_info;
 const KINDS: &[&str] = &[
     "decode_detect",
     "detect_onnx",
+    "motion_gate",
     "describe_vlm",
     "llm_event_review",
     "audio_detect",
     "analytics_rules",
+];
+
+/// Settings zm-api adds to its own detector where they help. A zm-next without
+/// them worked before, and there is nothing for the operator to do about it.
+const EXTRAS: &[(&str, &str)] = &[
+    ("detect_onnx", "low_priority"),
+    ("motion_gate", "background_seconds"),
+    ("motion_gate", "probe_interval"),
+    ("motion_gate", "motion_events"),
 ];
 
 /// Kind to settings schema, as a worker or its files give them.
@@ -48,7 +58,7 @@ fn walk(nodes: &mut Vec<Value>, schemas: &Schemas, left_out: &mut Vec<String>) {
         });
         let cfg = node.get_mut("cfg").and_then(Value::as_object_mut);
         if let (Some(schema), Some(cfg)) = (schema, cfg) {
-            if let Some(provider) = unknown_provider(cfg, schema) {
+            if let Some(provider) = unknown_provider(&kind, cfg, schema) {
                 // Without it the pictures and the key go to another server.
                 left_out.push(format!("the `{kind}` stage, which needs `{provider}`"));
                 if let Some(Value::Array(children)) = node.get_mut("children").map(Value::take) {
@@ -58,7 +68,7 @@ fn walk(nodes: &mut Vec<Value>, schemas: &Schemas, left_out: &mut Vec<String>) {
             }
             cfg.retain(|key, _| {
                 let known = schema["properties"].get(key).is_some();
-                if !known {
+                if !known && !EXTRAS.contains(&(kind.as_str(), key)) {
                     left_out.push(format!("`{kind}` setting `{key}`"));
                 }
                 known
@@ -84,14 +94,19 @@ fn walk(nodes: &mut Vec<Value>, schemas: &Schemas, left_out: &mut Vec<String>) {
 
 /// The company a vision stage is meant for, when its plugin can't reach it.
 /// Before zm-next had providers, `llm_event_review` took any name and used its
-/// `server_url` whatever it was. `openai` meant a server that speaks like one.
-fn unknown_provider(cfg: &Map<String, Value>, schema: &Value) -> Option<String> {
+/// `server_url` whatever it was, or a server on this machine without one. `openai`
+/// meant a server that speaks like OpenAI's.
+fn unknown_provider(kind: &str, cfg: &Map<String, Value>, schema: &Value) -> Option<String> {
     let provider = cfg.get("provider")?.as_str().filter(|p| *p != "local")?;
+    let address = cfg.get("server_url").and_then(Value::as_str);
     let known = match schema["properties"].get("provider") {
         None => false,
         Some(rules) => match rules["enum"].as_array() {
             Some(names) => names.iter().any(|name| name == provider),
-            None => provider == "openai",
+            None => {
+                provider == "openai"
+                    || kind == "llm_event_review" && address.is_some_and(|url| !url.is_empty())
+            }
         },
     };
     (!known).then(|| provider.to_string())
@@ -184,6 +199,24 @@ mod tests {
         assert_eq!(doc, before);
     }
 
+    /// What zm-api adds by itself goes without a word, what was asked for doesn't.
+    #[test]
+    fn the_extras_of_zm_apis_own_detector_are_left_out_quietly() {
+        let old = schemas(json!({"motion_gate": {"gate": {}}, "detect_onnx": {"model_path": {}}}));
+        let mut doc = json!({"plugins": [{"kind": "motion_gate",
+            "cfg": {"gate": true, "probe_interval": 5, "background_seconds": 2,
+                    "motion_events": false},
+            "children": [{"kind": "detect_onnx",
+                "cfg": {"model_path": "m", "low_priority": true, "max_fps": 5}}]}]});
+        let left_out = leave_out_unknown(&mut doc, &old);
+        assert_eq!(left_out, ["`detect_onnx` setting `max_fps`"]);
+        assert_eq!(
+            doc,
+            json!({"plugins": [{"kind": "motion_gate", "cfg": {"gate": true}, "children": [
+                {"kind": "detect_onnx", "cfg": {"model_path": "m"}}]}]})
+        );
+    }
+
     /// An older `describe_vlm` would send the pictures to its default server.
     #[test]
     fn a_vision_stage_never_goes_to_another_server() {
@@ -200,6 +233,12 @@ mod tests {
         assert_eq!(run("describe_vlm", "local", &old), "describe_vlm");
         assert_eq!(run("llm_event_review", "gemini", &old), "output_mqtt");
         assert_eq!(run("llm_event_review", "openai", &old), "llm_event_review");
+        // It goes where it is sent, by whatever name.
+        let named = json!({"plugins": [{"kind": "llm_event_review",
+            "cfg": {"provider": "ollama", "server_url": "http://nas:11434/v1"}}]});
+        let mut kept = named.clone();
+        assert!(leave_out_unknown(&mut kept, &old).is_empty());
+        assert_eq!(kept, named);
         let new = schemas(json!({"describe_vlm": {
             "provider": {"enum": ["local", "openai"]}, "server_url": {}}}));
         assert_eq!(run("describe_vlm", "openai", &new), "describe_vlm");

@@ -85,6 +85,7 @@ const SERVER_PATH_KEYS: &[(&str, &str)] = &[
     ("decode_detect", "decode_path"),
     ("store_snapshot", "root"),
     ("motion_pixel_diff", "plate_dir"),
+    ("privacy_mask", "plan"),
 ];
 
 /// `(kind, key)` settings that have zm-next look a key up in a file or variable
@@ -127,6 +128,7 @@ const CFG_KEYS: &[(&str, &[&str])] = &[
             "hw_decode",
             "hwaccel",
             "gpu_output",
+            "flush_on_stop",
         ],
     ),
     (
@@ -155,6 +157,10 @@ const CFG_KEYS: &[(&str, &[&str])] = &[
             "model_path",
             "model_format",
             "input_size",
+            "max_fps",
+            "still_after",
+            "zones",
+            "low_priority",
             "conf_threshold",
             "frame_width",
             "frame_height",
@@ -164,6 +170,8 @@ const CFG_KEYS: &[(&str, &[&str])] = &[
             "reid_input_h",
             "ep",
             "openvino_device",
+            "threads",
+            "tiles",
             "class_filter",
             "stream_filter",
             "class_names",
@@ -224,18 +232,22 @@ const CFG_KEYS: &[(&str, &[&str])] = &[
             "num_classes",
             "soft_mask_max_edge",
             "stream_filter",
+            "zones",
         ],
     ),
     (
         "motion_gate",
         &[
+            "background_seconds",
             "cooldown_frames",
             "downscale",
             "frame_width",
             "frame_height",
             "gate",
             "min_changed_pixels",
+            "motion_events",
             "pixel_threshold",
+            "probe_interval",
             "stream_filter",
         ],
     ),
