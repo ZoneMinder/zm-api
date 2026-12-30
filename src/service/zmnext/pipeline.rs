@@ -1141,6 +1141,19 @@ fn build_privacy_mask_node(privacy: PrivacyMask, children: Vec<Value>) -> Value 
     })
 }
 
+/// `detect_onnx`'s name for the hardware `decode_detect` calls `hw`. It has no
+/// `auto`, and loads no model when it is told to use a GPU that isn't there.
+fn execution_provider(hw: &str, gpu_works: impl FnOnce() -> bool) -> &'static str {
+    match hw {
+        "auto" if cfg!(target_os = "macos") => "coreml",
+        "auto" if gpu_works() => "cuda",
+        "cuda" => "cuda",
+        "metal" => "coreml",
+        "openvino" => "openvino",
+        _ => "cpu",
+    }
+}
+
 /// Build the **transcode** pipeline used when a monitor has `Privacy` zones:
 /// `capture → decode_ffmpeg → privacy_mask → { detect_onnx, encode_ffmpeg →
 /// store }`. The mask is applied to decoded frames, so it reaches detection,
@@ -1170,7 +1183,7 @@ fn build_privacy_transcode_pipeline(
         "kind": "detect_onnx",
         "cfg": {
             "model_path": cfg.model_path.to_string_lossy(),
-            "ep": cfg.detect_hw,
+            "ep": execution_provider(&cfg.detect_hw, || crate::configure::zmnext::nvidia_gpu_works(0)),
         },
         "queue_depth": 2,
     });
@@ -1308,6 +1321,22 @@ mod tests {
             detect["cfg"]["infer_endpoint"],
             "/run/zm/zm_infer_gpu0.sock"
         );
+    }
+
+    #[test]
+    fn hardware_goes_by_detect_onnxs_names() {
+        let own = ["cpu", "coreml", "cuda", "dml", "directml", "openvino"];
+        for hw in [
+            "auto", "cpu", "cuda", "metal", "vaapi", "vulkan", "openvino",
+        ] {
+            assert!(own.contains(&execution_provider(hw, || true)), "{hw}");
+        }
+        let auto = |works| execution_provider("auto", || works);
+        if cfg!(target_os = "macos") {
+            assert_eq!(auto(false), "coreml");
+        } else {
+            assert_eq!((auto(true), auto(false)), ("cuda", "cpu"));
+        }
     }
 
     /// A sound model that names everything would have the recorder run all day.
