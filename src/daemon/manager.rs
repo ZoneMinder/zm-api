@@ -2501,6 +2501,10 @@ impl DaemonManager {
             )
             .await?;
             pipeline::set_detection(&mut value, &detection.for_worker());
+            if let Some(outliner) = &detection.outliner {
+                let file = serde_json::json!(outliner.file.to_string_lossy());
+                pipeline::outline_objects(&mut value, outliner, file);
+            }
         }
 
         if let Some(second) = pipeline::second_stream(monitor) {

@@ -22,6 +22,11 @@ recognisable path forward.
 - Search results have a `monitor_id`.
 - `timeout_seconds` under `[search]` limits a request to a model server. It is 30
   seconds, where it was a fixed 120.
+- **Motion synopsis has objects in it** when a model that finds outlines, such as
+  YOLO-seg, is in the model registry. zm-next's `detect_seg` then takes the place
+  of the detector on the monitors in `[synopsis] enabled_monitors`, and a tracker
+  follows it. It runs on the processor, and monitors whose zones leave out part of
+  the picture keep their detector.
 
 ### Changed
 - `count` in a search response follows the question. When a word can't be counted

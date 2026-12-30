@@ -395,7 +395,7 @@ pub fn generate_pipeline(
     pipeline_doc(monitor_id, capture)
 }
 
-/// The synopsis ingredient stages (#128), as zm-next's
+/// The synopsis ingredient stages (#128) that need no other model, as zm-next's
 /// `pipelines/synopsis_smoke.template.json` lays them out, with cfg keys from
 /// the plugins' schemas:
 ///
@@ -404,6 +404,8 @@ pub fn generate_pipeline(
 ///   the cutouts and the latest plate under the event and emits 0x0306
 ///   `review_assets`. (Under `capture` it was fed compressed packets and
 ///   produced nothing.)
+/// * The outlines it cuts along come from [`outline_objects`], on a server that has
+///   a model for them.
 /// * Background plates come from `motion_pixel_diff`'s `plate_export`, behind
 ///   a `decode_ffmpeg(gray)`.
 ///
@@ -437,6 +439,88 @@ fn synopsis_nodes(monitor_id: u32) -> [Value; 2] {
             }],
         }),
     ]
+}
+
+/// Let `outliner` find the objects of a pipeline with the synopsis stages, in
+/// place of its detector: synopsis cuts objects out by their outlines, and
+/// `review_export` takes only what a `tracker` has given a number. One model does
+/// both, as in zm-next's `pipelines/synopsis_smoke.template.json`, since a second
+/// detector would double the work. A pipeline of any other shape is left alone.
+///
+/// `model` is the model as `doc` takes it, a path or a `{"$model": name}`.
+pub fn outline_objects(doc: &mut Value, outliner: &super::detection::Outliner, model: Value) {
+    fn stages(nodes: &mut Vec<Value>, outliner: &super::detection::Outliner, model: Value) {
+        let Some(at) = nodes.iter().position(|n| n["kind"] == "decode_detect") else {
+            return;
+        };
+        let Some(review) = nodes.iter().position(|n| {
+            n["kind"] == "decode_ffmpeg" && n["children"][0]["kind"] == "review_export"
+        }) else {
+            return;
+        };
+        let detector = nodes[at].clone();
+        let mut cfg = json!({
+            "model_path": model,
+            // The mask rides in the detection event the tracker passes on.
+            "event_type": "detection",
+            "emit_soft_mask": true,
+            "soft_mask_max_edge": 64,
+            // It runs on nothing else yet.
+            "ep": if cfg_value(&detector, "hw") == Some(&json!("coreml")) { "coreml" } else { "cpu" },
+        });
+        if let Some(side) = outliner.info.input_size {
+            cfg["input_size"] = json!(side);
+        }
+        if let Some(names) = &outliner.info.class_names {
+            cfg["class_names"] = json!(names);
+        }
+        if let Some(least) = cfg_value(&detector, "conf_threshold") {
+            cfg["conf_threshold"] = least.clone();
+        }
+        if let Some(classes) =
+            cfg_value(&detector, "class_filter").filter(|_| outliner.same_classes)
+        {
+            cfg["class_filter"] = classes.clone();
+        }
+        let stage = json!({
+            "id": detector["id"],
+            "kind": "detect_seg",
+            "cfg": cfg,
+            "queue_depth": 2,
+            "children": [{
+                "id": "track",
+                "kind": "tracker",
+                "cfg": { "iou_threshold": 0.3, "max_age": 30, "min_hits": 3 },
+                "queue_depth": 2,
+            }],
+        });
+        if let Some(children) = nodes[review]["children"].as_array_mut() {
+            children.insert(0, stage);
+            nodes.remove(at);
+        }
+    }
+
+    let capture = doc["plugins"][0]["kind"] == "capture_rtsp_multi";
+    let nodes = if capture {
+        doc.pointer_mut("/plugins/0/children")
+    } else {
+        doc.get_mut("plugins")
+    };
+    if let Some(nodes) = nodes.and_then(Value::as_array_mut) {
+        stages(nodes, outliner, model);
+    }
+}
+
+/// Whether a monitor's zones keep any part of the picture from raising an
+/// alarm. ZoneMinder gives a new monitor one zone that covers it all.
+pub fn zones_restrict(zones: &[zones::Model]) -> bool {
+    let whole = |z: &zones::Model| {
+        matches!(z.units, Units::Percent)
+            && polygon_area(&parse_coords(&z.coords)) >= 0.99 * 100.0 * 100.0
+    };
+    let adds = |z: &zones::Model| matches!(z.r#type, ZoneType::Active | ZoneType::Inclusive);
+    let open = zones.iter().all(adds) && zones.iter().any(whole);
+    !(zones.is_empty() || open)
 }
 
 /// What only the monitor knows about a pipeline made for it.
@@ -489,7 +573,7 @@ pub fn fill_monitor_frame(doc: &mut Value, monitor: &MonitorFrame) {
     /// `lpr` and `privacy_mask` stages find it out themselves.
     fn needs_size(kind: &str, stored: bool) -> bool {
         match kind {
-            "review_export" | "motion_pixel_diff" => true,
+            "review_export" | "motion_pixel_diff" | "detect_seg" => true,
             "lpr" | "privacy_mask" => false,
             _ => stored && super::graph::may_set(kind, "frame_width"),
         }
@@ -619,6 +703,9 @@ pub fn monitor_processing_graph(
         settings.insert("stream_filter".into(), json!([SUB_STREAM]));
     }
     set_detection(&mut graph, &settings);
+    if let Some(outliner) = &detection.outliner {
+        outline_objects(&mut graph, outliner, json!({ "$model": outliner.name }));
+    }
     graph
 }
 
@@ -1224,6 +1311,8 @@ fn mqtt_host_port(url: Option<&str>) -> Option<(String, u16)> {
 mod tests {
     use super::*;
     use crate::entity::sea_orm_active_enums::CheckMethod;
+    use crate::service::zmnext::detection::Outliner;
+    use crate::service::zmnext::onnx_info::ModelInfo;
 
     fn test_cfg() -> PipelineConfig {
         PipelineConfig {
@@ -1858,6 +1947,108 @@ mod tests {
         let plates = under("gray");
         assert_eq!(plates["kind"], "motion_pixel_diff");
         assert_eq!(plates["cfg"]["plate_export"], true);
+    }
+
+    fn outliner(class_names: Option<Vec<String>>, same_classes: bool) -> Outliner {
+        Outliner {
+            name: "yolo-seg".into(),
+            file: "/models/seg.onnx".into(),
+            info: ModelInfo {
+                input_size: Some(320),
+                class_names,
+                outlines: true,
+            },
+            same_classes,
+        }
+    }
+
+    /// Synopsis had no outlines and, with no tracker, no objects at all.
+    #[test]
+    fn the_outlines_stage_takes_the_detectors_place() {
+        let mut doc = generated(&[], StoreMode::Event, Analysis::Synopsis);
+        let settings = json!({"class_filter": [0, 2], "conf_threshold": 0.6});
+        set_detection(&mut doc, settings.as_object().unwrap());
+        let before = doc.clone();
+        outline_objects(&mut doc, &outliner(None, true), json!("/models/seg.onnx"));
+        fill_monitor_frame(&mut doc, &frame(1920, 1080, false));
+
+        let children = doc["plugins"][0]["children"].as_array().unwrap();
+        assert!(children.iter().all(|c| c["kind"] != "decode_detect"));
+        let decode = children
+            .iter()
+            .find(|c| c["cfg"]["output_format"] == "rgb24")
+            .unwrap();
+        let kinds: Vec<&Value> = decode["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| &c["kind"])
+            .collect();
+        assert_eq!(kinds, ["detect_seg", "review_export"]);
+        let seg = &decode["children"][0];
+        assert_eq!(seg["children"][0]["kind"], "tracker");
+        assert_eq!(
+            seg["cfg"],
+            json!({
+                "model_path": "/models/seg.onnx", "input_size": 320, "ep": "cpu",
+                "event_type": "detection", "emit_soft_mask": true, "soft_mask_max_edge": 64,
+                "conf_threshold": 0.6, "class_filter": [0, 2],
+                "frame_width": 1920, "frame_height": 1080,
+            })
+        );
+
+        // Class 2 is something else in this one.
+        let mut other = before;
+        let names = Some(vec!["deer".to_string()]);
+        outline_objects(
+            &mut other,
+            &outliner(names, false),
+            json!("/models/seg.onnx"),
+        );
+        let cfg = other
+            .pointer("/plugins/0/children/1/children/0/cfg")
+            .unwrap();
+        assert_eq!(cfg["class_names"], json!(["deer"]));
+        assert_eq!(cfg.get("class_filter"), None);
+
+        // Without the synopsis stages there is nothing to cut out.
+        let mut plain = generated(&[], StoreMode::Event, Analysis::Detect);
+        let as_it_was = plain.clone();
+        outline_objects(&mut plain, &outliner(None, true), json!("/models/seg.onnx"));
+        assert_eq!(plain, as_it_was);
+    }
+
+    #[test]
+    fn a_seeded_synopsis_graph_names_the_outlines_model() {
+        let mut g = default_processing_graph(&test_cfg(), Analysis::Synopsis);
+        outline_objects(
+            &mut g,
+            &outliner(None, true),
+            json!({ "$model": "yolo-seg" }),
+        );
+        let seg = g.pointer("/plugins/0/children/0").unwrap();
+        assert_eq!(seg["kind"], "detect_seg", "{g}");
+        assert_eq!(seg["cfg"]["model_path"], json!({ "$model": "yolo-seg" }));
+        let checked = crate::service::zmnext::graph::validate_graph(&g);
+        assert!(checked.is_ok(), "{checked:?}");
+    }
+
+    #[test]
+    fn only_zones_that_leave_something_out_restrict() {
+        let zone = |r#type, coords| zone_model(Units::Percent, r#type, coords);
+        const ALL: &str = "0.00,0.00 99.99,0.00 99.99,99.99 0.00,99.99";
+        const HALF: &str = "0,0 50,0 50,100 0,100";
+        assert!(!zones_restrict(&[]));
+        assert!(!zones_restrict(&[zone(ZoneType::Active, ALL)]));
+        assert!(!zones_restrict(&[
+            zone(ZoneType::Active, HALF),
+            zone(ZoneType::Active, ALL)
+        ]));
+        assert!(zones_restrict(&[zone(ZoneType::Active, HALF)]));
+        assert!(zones_restrict(&[
+            zone(ZoneType::Active, ALL),
+            zone(ZoneType::Inactive, HALF)
+        ]));
     }
 
     /// The keys each synopsis plugin's schema declares (zm-next
