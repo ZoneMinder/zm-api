@@ -63,6 +63,7 @@ mod it_locale;
 mod it_logs;
 mod it_maintenance;
 mod it_manufacturers;
+mod it_mcp;
 mod it_media_jobs;
 mod it_media_links;
 mod it_menu_reset;

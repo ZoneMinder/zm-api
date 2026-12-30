@@ -64,7 +64,7 @@ fn event_exists<E: ResultTable>() -> SimpleExpr {
     )
 }
 
-fn select<E: ResultTable>(filter: &ResultFilter, matching: Condition) -> Select<E> {
+pub(crate) fn select<E: ResultTable>(filter: &ResultFilter, matching: Condition) -> Select<E> {
     let mut query = E::find().filter(matching).filter(
         Condition::any()
             .add(E::EVENT_ID.is_null())

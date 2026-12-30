@@ -8,9 +8,9 @@ use crate::util::dir::get_project_root;
 
 use self::{
     daemon::DaemonConfig, db::DatabaseConfig, http::HttpClientConfig,
-    maintenance::MaintenanceConfig, retention::RetentionConfig, search::SearchConfig,
-    secret::SecretConfig, sentry::SentryConfig, server::ServerConfig, streaming::StreamingConfig,
-    synopsis::SynopsisConfig, web::WebConfig, zmnext::ZmNextConfig,
+    maintenance::MaintenanceConfig, mcp::McpConfig, retention::RetentionConfig,
+    search::SearchConfig, secret::SecretConfig, sentry::SentryConfig, server::ServerConfig,
+    streaming::StreamingConfig, synopsis::SynopsisConfig, web::WebConfig, zmnext::ZmNextConfig,
 };
 
 pub mod cluster;
@@ -19,6 +19,7 @@ pub mod db;
 pub mod env;
 pub mod http;
 pub mod maintenance;
+pub mod mcp;
 pub mod retention;
 pub mod search;
 pub mod secret;
@@ -67,6 +68,9 @@ pub struct AppConfig {
     /// Multi-server installs: reaching the zm-api on the other servers.
     #[serde(default)]
     pub cluster: cluster::ClusterConfig,
+    /// The MCP server for assistants, at `/mcp`. Off by default.
+    #[serde(default)]
+    pub mcp: McpConfig,
 }
 
 impl AppConfig {

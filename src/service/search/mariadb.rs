@@ -17,7 +17,7 @@ use super::store::{Embedding, EventPage, EventText, Filter, Hit, UpsertItem, Vec
 use super::{SearchError, SearchResult};
 
 /// The zm-api-owned vector index table (additive — never touches ZM's tables).
-const TABLE: &str = "zmnext_event_vectors";
+pub(crate) const TABLE: &str = "zmnext_event_vectors";
 
 /// How many nearest rows to read for each one wanted. The vector index can't
 /// apply a filter, so rows the filter or a deleted event rules out are dropped
@@ -48,7 +48,7 @@ fn class_list(classes: &[String]) -> String {
 
 /// The condition that the `classes` column holds a label, whole: "dog" is not
 /// in "hot dog". Takes the label twice.
-fn has_class(col: &str) -> String {
+pub(crate) fn has_class(col: &str) -> String {
     format!(
         "(FIND_IN_SET(?, {col}) > 0 OR ({col} NOT LIKE '%,%' \
          AND LOCATE(CONCAT(' ', ?, ' '), CONCAT(' ', {col}, ' ')) > 0))"

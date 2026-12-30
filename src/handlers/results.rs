@@ -60,7 +60,7 @@ where
 
 /// The monitors to look in: the one asked for or all, as far as the caller may
 /// view them. `None` is no limit; an empty list finds nothing.
-fn visible_monitors(scope: &MonitorScope, asked: Option<u32>) -> Option<Vec<u32>> {
+pub(crate) fn visible_monitors(scope: &MonitorScope, asked: Option<u32>) -> Option<Vec<u32>> {
     match asked {
         Some(id) if scope.allows(id, Level::View) => Some(vec![id]),
         Some(_) => Some(Vec::new()),
@@ -110,7 +110,7 @@ pub async fn list_plates(
 }
 
 /// `plate` is letters and digits only, so it holds no wildcard of its own.
-fn plate_condition(plate: &str, how: PlateMatch) -> Condition {
+pub(crate) fn plate_condition(plate: &str, how: PlateMatch) -> Condition {
     use zmnext_plate::Column::Plate;
     match how {
         PlateMatch::Exact => Condition::all().add(Plate.eq(plate)),
