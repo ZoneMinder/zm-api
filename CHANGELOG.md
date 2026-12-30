@@ -19,17 +19,25 @@ recognisable path forward.
 - **Detection on zm-next works on a server without a GPU.** zm-api finds out
   whether zm-next can use one and otherwise detects on the processor. A camera
   takes about one core while something moves and a tenth of one while nothing does.
+  A camera whose GPU fails goes to the processor too.
+- `GET /api/v3/monitors/{id}/zmnext` has `problems`: what the monitor does without,
+  and what to do about it.
 
 ### Changed
 - **New installs no longer default to YOLO26.** zm-api takes D-FINE S on a GPU and
   YOLOX S on a processor when they are installed. An install that already uses
   zm-next keeps its model.
-- A CED sound model listens to 2 seconds of sound every second, and its sounds no
-  longer start a recording by themselves. Rules in `analytics_rules` do.
+- A CED sound model listens to 2 seconds of sound every second. In a pipeline with
+  a `sound` rule, only the rules start a recording, no longer each sound.
+- A saved pipeline that reviews events with a provider and no address gets the
+  address an older zm-next used, a server on the same machine. Nothing goes to
+  OpenAI unless you say so.
 - An older zm-next is not sent settings it doesn't have.
 
 ### Fixed
 - Monitors with privacy zones detected nothing on zm-next, and recorded nothing.
+- Zones of a monitor with an Orientation were in the wrong place on zm-next.
+- `degraded` in a zm-next worker's status kept a detector that worked again.
 
 ## [3.0.0-alpha.4]
 
