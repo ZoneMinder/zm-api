@@ -2,9 +2,11 @@
 //!
 //! All model inference is **local HTTP**, selected by URL — no in-process ONNX.
 //! The HTTP impl speaks the common shapes: TEI-style `/embed` + `/rerank`, and
-//! an OpenAI-compatible `/chat/completions` for the router. The traits keep the
+//! OpenAI's `/v1/embeddings` and `/chat/completions`. The traits keep the
 //! rest of the search code provider-agnostic and let tests inject canned
 //! responses (no live endpoint needed in CI).
+
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -40,12 +42,17 @@ pub trait ChatProvider: Send + Sync {
 pub struct HttpInference {
     client: reqwest::Client,
     embed_url: String,
+    /// `embed_url` is OpenAI's endpoint, not TEI's.
+    embed_openai: bool,
+    embed_model: String,
     rerank_url: String,
+    rerank_model: String,
     chat_url: String,
     router_model: String,
     /// Matryoshka-truncate embeddings to this width to match `VECTOR(dim)`.
     dim: usize,
     chat_configured: bool,
+    timeout: Duration,
 }
 
 impl HttpInference {
@@ -53,7 +60,10 @@ impl HttpInference {
         Self {
             client,
             embed_url: cfg.embed_url.clone(),
+            embed_openai: is_openai(&cfg.embed_url),
+            embed_model: cfg.embed_model.clone(),
             rerank_url: cfg.rerank_url.clone(),
+            rerank_model: cfg.rerank_model.clone(),
             // OpenAI-compatible base → /chat/completions.
             chat_url: format!("{}/chat/completions", cfg.router_url.trim_end_matches('/')),
             router_model: if cfg.router_model.is_empty() {
@@ -63,12 +73,49 @@ impl HttpInference {
             },
             dim: cfg.embed_dim as usize,
             chat_configured: !cfg.router_url.is_empty(),
+            timeout: Duration::from_secs(cfg.timeout_seconds.max(1)),
         }
+    }
+
+    fn post(&self, url: &str) -> reqwest::RequestBuilder {
+        self.client.post(url).timeout(self.timeout)
     }
 
     fn provider_err(stage: &str) -> impl Fn(reqwest::Error) -> SearchError + '_ {
         move |e| SearchError::Provider(format!("{stage}: {e}"))
     }
+}
+
+/// Whether an embeddings URL is OpenAI's: `/v1/embeddings`, where TEI has
+/// `/embed`.
+fn is_openai(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or_default();
+    path.trim_end_matches('/').ends_with("/embeddings")
+}
+
+/// What an OpenAI-style server is sent of a text. It refuses one that is longer
+/// than its model takes, where TEI cuts it. About 512 tokens of English, the
+/// limit of the small models.
+const OPENAI_MAX_CHARS: usize = 2000;
+
+#[derive(Serialize)]
+struct OpenAiEmbedReq<'a> {
+    input: Vec<&'a str>,
+    /// Ollama and a llama.cpp router choose the model by it.
+    #[serde(skip_serializing_if = "str::is_empty")]
+    model: &'a str,
+    encoding_format: &'a str,
+}
+
+#[derive(Deserialize)]
+struct OpenAiEmbedResp {
+    data: Vec<OpenAiEmbedding>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiEmbedding {
+    index: usize,
+    embedding: Vec<f32>,
 }
 
 #[derive(Serialize)]
@@ -81,6 +128,8 @@ struct EmbedReq<'a> {
 struct RerankReq<'a> {
     query: &'a str,
     texts: &'a [String],
+    #[serde(skip_serializing_if = "str::is_empty")]
+    model: &'a str,
 }
 
 #[derive(Deserialize)]
@@ -117,27 +166,56 @@ struct ChatRespMsg {
     content: String,
 }
 
+/// The first `max` characters.
+fn cut(text: &str, max: usize) -> &str {
+    text.char_indices()
+        .nth(max)
+        .map_or(text, |(end, _)| &text[..end])
+}
+
 #[async_trait]
 impl EmbeddingProvider for HttpInference {
     async fn embed(&self, texts: &[String]) -> SearchResult<Vec<Embedding>> {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
-        let raw: Vec<Vec<f32>> = self
-            .client
-            .post(&self.embed_url)
-            .json(&EmbedReq {
+        let request = self.post(&self.embed_url);
+        let response = if self.embed_openai {
+            request.json(&OpenAiEmbedReq {
+                input: texts.iter().map(|t| cut(t, OPENAI_MAX_CHARS)).collect(),
+                model: &self.embed_model,
+                encoding_format: "float",
+            })
+        } else {
+            request.json(&EmbedReq {
                 inputs: texts,
                 truncate: true,
             })
-            .send()
-            .await
-            .map_err(Self::provider_err("embed request"))?
-            .error_for_status()
-            .map_err(Self::provider_err("embed status"))?
-            .json()
-            .await
-            .map_err(Self::provider_err("embed decode"))?;
+        }
+        .send()
+        .await
+        .map_err(Self::provider_err("embed request"))?
+        .error_for_status()
+        .map_err(Self::provider_err("embed status"))?;
+        let decode = Self::provider_err("embed decode");
+        let raw: Vec<Vec<f32>> = if self.embed_openai {
+            let mut data = response
+                .json::<OpenAiEmbedResp>()
+                .await
+                .map_err(decode)?
+                .data;
+            data.sort_by_key(|d| d.index);
+            data.into_iter().map(|d| d.embedding).collect()
+        } else {
+            response.json().await.map_err(decode)?
+        };
+        if raw.len() != texts.len() {
+            return Err(SearchError::Provider(format!(
+                "embed: {} vectors for {} texts",
+                raw.len(),
+                texts.len()
+            )));
+        }
 
         // Matryoshka-truncate to the index width; reject too-short vectors (a
         // model/dim misconfig) rather than persisting a wrong-width VECTOR.
@@ -164,9 +242,12 @@ impl RerankProvider for HttpInference {
             return Ok(Vec::new());
         }
         let items: Vec<RerankItem> = self
-            .client
             .post(&self.rerank_url)
-            .json(&RerankReq { query, texts: docs })
+            .json(&RerankReq {
+                query,
+                texts: docs,
+                model: &self.rerank_model,
+            })
             .send()
             .await
             .map_err(Self::provider_err("rerank request"))?
@@ -191,7 +272,6 @@ impl RerankProvider for HttpInference {
 impl ChatProvider for HttpInference {
     async fn complete(&self, system: &str, user: &str) -> SearchResult<String> {
         let resp: ChatResp = self
-            .client
             .post(&self.chat_url)
             .json(&ChatReq {
                 model: &self.router_model,
@@ -225,6 +305,149 @@ impl ChatProvider for HttpInference {
 
     fn available(&self) -> bool {
         self.chat_configured
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{extract::State, routing::post, Json, Router};
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
+
+    /// A server that answers every POST with `answer` and keeps the bodies.
+    async fn server(answer: Value) -> (String, Arc<Mutex<Vec<Value>>>) {
+        type Kept = (Value, Arc<Mutex<Vec<Value>>>);
+        async fn handle(
+            State((answer, seen)): State<Kept>,
+            Json(body): Json<Value>,
+        ) -> Json<Value> {
+            seen.lock().unwrap().push(body);
+            Json(answer)
+        }
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route("/{*path}", post(handle))
+            .with_state((answer, seen.clone()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (url, seen)
+    }
+
+    /// A server that takes the request and says nothing.
+    #[tokio::test]
+    async fn a_server_that_hangs_is_given_up_on() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let c = client(SearchConfig {
+            embed_url: format!("{url}/embed"),
+            rerank_url: format!("{url}/rerank"),
+            router_url: url,
+            timeout_seconds: 1,
+            ..Default::default()
+        });
+        let texts = ["a car".to_string()];
+        let all = async {
+            tokio::join!(
+                c.embed(&texts),
+                c.rerank("a car", &texts),
+                c.complete("", "")
+            )
+        };
+        let (embed, rerank, chat) = tokio::time::timeout(Duration::from_secs(5), all)
+            .await
+            .expect("the requests end by themselves");
+        assert!(embed.is_err() && rerank.is_err() && chat.is_err());
+    }
+
+    fn client(cfg: SearchConfig) -> HttpInference {
+        HttpInference::new(
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+            &SearchConfig {
+                embed_dim: 2,
+                ..cfg
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn embeds_with_an_openai_endpoint() {
+        // OpenAI says where each vector belongs, and not that they are in order.
+        let (url, seen) = server(json!({"object": "list", "model": "m", "data": [
+            {"object": "embedding", "index": 1, "embedding": [3.0, 4.0, 9.0]},
+            {"object": "embedding", "index": 0, "embedding": [1.0, 2.0, 9.0]},
+        ]}))
+        .await;
+        let c = client(SearchConfig {
+            embed_url: format!("{url}/v1/embeddings"),
+            embed_model: "bge".into(),
+            ..Default::default()
+        });
+        let long = "\u{e9}".repeat(5000);
+        let out = c.embed(&["a".into(), long]).await.unwrap();
+        assert_eq!(
+            out,
+            [Embedding(vec![1.0, 2.0]), Embedding(vec![3.0, 4.0])],
+            "in the order of the texts, cut to embed_dim"
+        );
+        let body = seen.lock().unwrap()[0].clone();
+        assert_eq!(body["model"], "bge");
+        assert_eq!(body["input"][0], "a");
+        assert_eq!(
+            body["input"][1].as_str().unwrap().chars().count(),
+            OPENAI_MAX_CHARS
+        );
+        assert!(body.get("inputs").is_none());
+    }
+
+    #[tokio::test]
+    async fn embeds_with_a_tei_endpoint() {
+        let (url, seen) = server(json!([[1.0, 2.0, 9.0]])).await;
+        let c = client(SearchConfig {
+            embed_url: format!("{url}/embed"),
+            ..Default::default()
+        });
+        let out = c.embed(&["a".into()]).await.unwrap();
+        assert_eq!(out, [Embedding(vec![1.0, 2.0])]);
+        assert_eq!(
+            seen.lock().unwrap()[0],
+            json!({"inputs": ["a"], "truncate": true})
+        );
+        // One vector for two texts would index the second under the first.
+        assert!(c.embed(&["a".into(), "b".into()]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_reranker_is_told_its_model_only_when_there_is_one() {
+        let (url, seen) =
+            server(json!([{"index": 1, "score": 0.9}, {"index": 0, "score": 0.1}])).await;
+        for model in ["", "reranker"] {
+            let c = client(SearchConfig {
+                rerank_url: format!("{url}/rerank"),
+                rerank_model: model.into(),
+                ..Default::default()
+            });
+            let docs = ["a".to_string(), "b".to_string()];
+            assert_eq!(c.rerank("q", &docs).await.unwrap(), [0.1, 0.9]);
+        }
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0], json!({"query": "q", "texts": ["a", "b"]}));
+        assert_eq!(seen[1]["model"], "reranker");
+    }
+
+    #[test]
+    fn the_url_says_which_api_it_is() {
+        for url in [
+            "http://h:8080/v1/embeddings",
+            "http://h/v1/embeddings/",
+            "http://h/openai/embeddings?api-version=1",
+        ] {
+            assert!(is_openai(url), "{url}");
+        }
+        for url in ["http://h:8090/embed", "http://embeddings/embed", ""] {
+            assert!(!is_openai(url), "{url}");
+        }
     }
 }
 

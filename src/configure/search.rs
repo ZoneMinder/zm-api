@@ -28,14 +28,14 @@ pub enum SearchEnabled {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BackendPref {
-    /// Probe: mariadb-native → sqlite (→ postgres later).
+    /// Probe for MariaDB's native `VECTOR`; search is off without it.
     #[default]
     Auto,
-    /// Force sqlite-vec (the universal floor; works on MySQL 8.0).
+    /// Not built: search is off.
     Sqlite,
     /// Require MariaDB 11.8+ native `VECTOR`; disable search if absent.
     Mariadb,
-    /// Require pgvector; disable search if absent.
+    /// Not built: search is off.
     Postgres,
     /// Explicitly disabled.
     None,
@@ -48,18 +48,26 @@ pub struct SearchConfig {
     pub backend: BackendPref,
     /// Embedding width; Matryoshka-truncate to 256–384.
     pub embed_dim: u32,
-    /// Vector-index sqlite file (the sqlite-vec backend's store).
+    /// Vector-index sqlite file. Not used: there is no sqlite backend.
     pub sqlite_path: PathBuf,
     /// Cross-encoder rerank of the fused top-M (highest-ROI RAG lever).
     pub rerank: bool,
-    /// Local text(+image) embeddings endpoint (TEI / llama.cpp / Ollama).
+    /// Local text embeddings endpoint: OpenAI's API when the path ends in
+    /// `/embeddings` (llama.cpp, Ollama), else TEI's `/embed`.
     pub embed_url: String,
+    /// Model name sent to an OpenAI-style embeddings endpoint; empty sends none.
+    pub embed_model: String,
     /// Local cross-encoder reranker endpoint.
     pub rerank_url: String,
+    /// Model name sent to the reranker; empty sends none.
+    pub rerank_model: String,
     /// Local OpenAI-compatible LLM for the query router.
     pub router_url: String,
     /// Model name sent to the router endpoint (many local servers ignore it).
     pub router_model: String,
+    /// How long one request to a model server may take. A search without its
+    /// answer or its reranking still gives results; without its embedding it fails.
+    pub timeout_seconds: u64,
     /// Also embed the on-disk crop JPEGs (off = text-only).
     pub image_embed: bool,
 }
@@ -73,9 +81,12 @@ impl Default for SearchConfig {
             sqlite_path: PathBuf::from("/var/lib/zm-api/search.db"),
             rerank: true,
             embed_url: "http://127.0.0.1:8090/embed".to_string(),
+            embed_model: String::new(),
             rerank_url: "http://127.0.0.1:8090/rerank".to_string(),
+            rerank_model: String::new(),
             router_url: "http://127.0.0.1:8091/v1".to_string(),
             router_model: "local".to_string(),
+            timeout_seconds: 30,
             image_embed: false,
         }
     }

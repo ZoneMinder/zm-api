@@ -246,18 +246,22 @@ mask_feather_px = 1
 # tracker + review_export + plate_export). Empty = none; other cameras pay nothing.
 enabled_monitors = []
 
-# Natural-language / semantic event search over zm-next events. Off by default.
-# All model inference is external local HTTP (chosen by URL, not in-process ONNX).
+# Event search in plain words. Off by default. It needs MariaDB 11.8 or newer and
+# a local server for the models, chosen by URL. See the guide's "Event search".
 [search]
 enabled = "off"        # off | auto | on  (auto = enable iff a vector backend is found)
-backend = "auto"       # auto -> sqlite today (MySQL 8.0 has no native VECTOR); mariadb|postgres later
-embed_dim = 384        # Matryoshka-truncate to 256-384
-sqlite_path = "/var/lib/zm-api/search.db"
+backend = "auto"       # auto | mariadb | none
+embed_dim = 384        # longer vectors are cut to this; shorter ones are refused
 rerank = true
-embed_url = "http://127.0.0.1:8090/embed"    # text(+image) embeddings (TEI/llama.cpp/Ollama)
-rerank_url = "http://127.0.0.1:8090/rerank"  # cross-encoder reranker
+# A path ending in /embeddings is OpenAI's API (llama.cpp and Ollama have
+# /v1/embeddings); anything else is Text Embeddings Inference's /embed.
+embed_url = "http://127.0.0.1:8090/embed"
+embed_model = ""                             # for a server that has several
+rerank_url = "http://127.0.0.1:8090/rerank"  # cross-encoder reranker (TEI or llama.cpp)
+rerank_model = ""
 router_url = "http://127.0.0.1:8091/v1"      # OpenAI-compatible LLM for the query router
 router_model = "local"                       # model name for the router endpoint (often ignored)
+timeout_seconds = 30   # for one request to any of these servers
 image_embed = false    # also embed on-disk crop JPEGs (off = text-only)
 
 # Daemon controller configuration (replaces zmdc.pl/zmpkg.pl)
