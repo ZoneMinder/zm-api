@@ -296,6 +296,29 @@ pub fn zones_changed(state: &AppState, monitor_id: u32) {
     refresh_soon(state, monitor_id, "zones");
 }
 
+/// Look at the zones of this server's zm-next workers every minute: another program,
+/// or a server that can't reach this one, may have changed them.
+pub async fn watch_zones(state: AppState) {
+    let mut every = tokio::time::interval(std::time::Duration::from_secs(60));
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        every.tick().await;
+        if let Err(e) = look_at_zones(&state).await {
+            tracing::warn!("couldn't look at the zones of the cameras on zm-next: {e}");
+        }
+    }
+}
+
+/// Give a worker its monitor's zones if they aren't the ones it was given last.
+pub async fn look_at_zones(state: &AppState) -> AppResult<()> {
+    if let Some(mgr) = &state.daemon_manager {
+        for monitor_id in mgr.with_other_zones().await? {
+            zones_changed(state, monitor_id);
+        }
+    }
+    Ok(())
+}
+
 /// Give the monitor's zm-next worker, if it has one, a pipeline made anew because
 /// `what` changed. Shortly and in the background, and again until it works. The
 /// worker's status says so while it doesn't.
@@ -356,6 +379,8 @@ async fn refresh(
         }
     }
     tracing::info!("monitor {monitor_id}: {what} changed; updating its zm-next worker");
+    let noted = mgr.note_zones(monitor_id).await;
+    noted.map_err(|e| e.to_string())?;
     match try_apply(state, monitor_id).await? {
         WorkerApply::Configured | WorkerApply::Restarted => Ok(()),
         WorkerApply::Refused(errors) => {

@@ -153,6 +153,8 @@ pub struct DaemonManager {
     /// Held while a monitor's worker is given a pipeline, from reading what goes in
     /// it to the end, so that the newest one comes last.
     turns: Arc<DashMap<u32, Arc<tokio::sync::Mutex<()>>>>,
+    /// The zones each monitor had when its worker was last given a pipeline.
+    zones_given: Arc<DashMap<u32, Vec<zones::Model>>>,
     /// Changes the worker still has to be given.
     pub(crate) changes: Arc<PipelineChanges>,
 }
@@ -219,6 +221,7 @@ impl DaemonManager {
             zmnext_problems: Default::default(),
             on_zmnext: Default::default(),
             turns: Default::default(),
+            zones_given: Default::default(),
             changes: Default::default(),
         }
     }
@@ -298,6 +301,7 @@ impl DaemonManager {
             zmnext_problems: Default::default(),
             on_zmnext: Default::default(),
             turns: Default::default(),
+            zones_given: Default::default(),
             changes: Default::default(),
         }
     }
@@ -2315,7 +2319,12 @@ impl DaemonManager {
             Ok(monitor_id) => monitor_id?,
             Err(e) => return Some(Err(e)),
         };
+        let runs = match self.should_run(monitor_id).await {
+            Ok(runs) => runs,
+            Err(e) => return Some(Err(e)),
+        };
         Some(match command {
+            _ if !runs => self.stop_monitor(monitor_id).await,
             Start { .. } => {
                 // The console restarts with a stop and a start right after it.
                 self.wait_for_stop(&zmnext_daemon_id(monitor_id)).await;
@@ -2329,6 +2338,16 @@ impl DaemonManager {
             }
             _ => self.restart_monitor(monitor_id).await,
         })
+    }
+
+    /// Whether the monitor is set to capture.
+    async fn should_run(&self, monitor_id: u32) -> AppResult<bool> {
+        let Some(db) = &self.db else {
+            return Ok(false);
+        };
+        let row = monitors::Entity::find_by_id(monitor_id).one(db.as_ref());
+        let row = row.await?;
+        Ok(row.is_some_and(|m| crate::service::monitor_daemons::should_run(&m)))
     }
 
     /// Ensure the per-GPU `zm-infer` daemon is running (idempotent). Called before
@@ -2559,6 +2578,37 @@ impl DaemonManager {
             .is_some_and(|p| p.is_running())
     }
 
+    /// Remember the zones a pipeline is about to be made with.
+    pub(crate) async fn note_zones(&self, monitor_id: u32) -> AppResult<()> {
+        if let Some(db) = &self.db {
+            let now = crate::repo::zones::of_monitors(db.as_ref(), [monitor_id]).await?;
+            self.zones_given.insert(monitor_id, now);
+        }
+        Ok(())
+    }
+
+    /// The monitors whose worker runs with other zones than the database has.
+    pub(crate) async fn with_other_zones(&self) -> AppResult<Vec<u32>> {
+        let Some(db) = &self.db else {
+            return Ok(Vec::new());
+        };
+        let running: Vec<u32> = {
+            let processes = self.processes.read().await;
+            let up = processes.iter().filter(|(_, p)| p.is_running());
+            up.filter_map(|(id, _)| zmnext_monitor_id_from_id(id))
+                .collect()
+        };
+        let mut now: HashMap<u32, Vec<zones::Model>> = HashMap::new();
+        for zone in crate::repo::zones::of_monitors(db.as_ref(), running.clone()).await? {
+            now.entry(zone.monitor_id).or_default().push(zone);
+        }
+        let changed = |id: &u32| {
+            let given = self.zones_given.get(id);
+            given.is_none_or(|given| *given != now.remove(id).unwrap_or_default())
+        };
+        Ok(running.into_iter().filter(changed).collect())
+    }
+
     /// Rebuild the pipeline the monitor's worker is given when the supervisor
     /// restarts it. `false` when it has no process entry, or doesn't exist.
     pub async fn refresh_zmnext_payload(&self, monitor_id: u32) -> AppResult<bool> {
@@ -2591,6 +2641,7 @@ impl DaemonManager {
         monitor: &monitors::Model,
         rt: &ZmNextRuntime,
     ) -> AppResult<Vec<u8>> {
+        self.note_zones(monitor.id).await?;
         let (value, _) = self.build_zmnext_pipeline(monitor, rt, false).await?;
         serde_json::to_vec(&value).map_err(|e| {
             crate::error::AppError::InternalServerError(format!(

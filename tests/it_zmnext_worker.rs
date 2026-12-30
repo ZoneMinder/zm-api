@@ -2343,6 +2343,7 @@ async fn the_setting_says_how_many_cameras_use_it() {
 #[tokio::test]
 #[ignore = "requires the test database (APP_PROFILE=test-db)"]
 async fn the_consoles_commands_for_zmc_reach_the_worker() {
+    use zm_api::entity::sea_orm_active_enums::Capturing;
     let rig = Rig::new("worker_console", |_| {}).await;
     rig.enable().await;
     let has_mask = |p: &Value| p.to_string().contains("privacy_mask");
@@ -2382,6 +2383,27 @@ async fn the_consoles_commands_for_zmc_reach_the_worker() {
     let answer = tell("start").await;
     assert!(answer.starts_with("OK"), "{answer}");
     assert!(!has_mask(&rig.pipeline(2).await));
+
+    // A camera that isn't to capture is stopped, whatever the console asks for.
+    let capturing = async |to: Capturing| {
+        let row = monitors::ActiveModel {
+            id: Set(rig.monitor),
+            capturing: Set(to),
+            ..Default::default()
+        };
+        row.update(&rig.db).await.unwrap();
+    };
+    capturing(Capturing::None).await;
+    for command in ["reload", "restart", "start"] {
+        let answer = tell(command).await;
+        assert!(answer.starts_with("OK"), "{command}: {answer}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(given(rig.dir.path(), 3).is_none(), "{command}");
+        assert!(!rig.manager.zmnext_worker_running(rig.monitor).await);
+    }
+    capturing(Capturing::Always).await;
+    assert!(tell("start").await.starts_with("OK"));
+    rig.pipeline(3).await;
 
     let zmc = format!("zmc -m {}", rig.monitor);
     let answer = rig.manager.start_daemon(&zmc, &[]).await.unwrap();
@@ -2774,6 +2796,72 @@ async fn a_zone_is_applied_once_it_can_be() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     panic!("{}", said().await);
+}
+
+/// Zones another program saved, or a server that can't reach this one, get to the
+/// worker as well.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn zones_saved_elsewhere_reach_the_worker() {
+    use zm_api::service::monitor_pipeline::look_at_zones;
+    let own = common::isolated::IsolatedDb::create().await;
+    let rig = Rig::on(own.connect().await, "worker_elsewhere", |_| {}).await;
+    rig.enable().await;
+    rig.pipeline(0).await;
+    look_at_zones(&rig.state).await.unwrap();
+
+    let door = json!({"name": "door", "type": "Privacy", "units": "Percent",
+        "coords": "0,0 50,0 50,50 0,50"});
+    let door = serde_json::from_value(door).unwrap();
+    zm_api::repo::zones::create_for_monitor(&rig.db, rig.monitor, &door)
+        .await
+        .unwrap();
+    look_at_zones(&rig.state).await.unwrap();
+    last_given(&rig, hides).await;
+
+    // Nothing new, also after a zone that went to the worker right away.
+    let given_so_far = || (0..).map_while(|n| given(rig.dir.path(), n)).count();
+    look_at_zones(&rig.state).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let before = given_so_far();
+    rig.add_zone("Privacy", "60,60 90,60 90,90 60,90").await;
+    let both = |p: &Value| p.to_string().contains("[60,60]");
+    last_given(&rig, both).await;
+    look_at_zones(&rig.state).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(given_so_far(), before + 1);
+    rig.finish().await;
+}
+
+/// A change of the provider that couldn't be given to the workers is given to them at
+/// the next look.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn a_provider_is_told_until_it_worked() {
+    use zm_api::service::vision::look_again;
+    let own = common::isolated::IsolatedDb::create().await;
+    let rig = Rig::on(own.connect().await, "worker_vision_later", |_| {}).await;
+    install_plugins(&rig);
+    install_vision(&rig);
+    let provider = json!({"provider": "openai", "model": "eye", "api_key": "sk-old"});
+    rig.send(Method::PUT, PROVIDER, provider).await;
+    let on = json!({"describe_events": true, "review_events": false});
+    let switches = format!("/monitors/{}/vision", rig.monitor);
+    rig.send(Method::PUT, &switches, on).await;
+    rig.enable().await;
+    let describes = |p: &Value| stage(p, "describe_vlm").is_some();
+    last_given(&rig, describes).await;
+    look_again(&rig.state).await.unwrap();
+
+    zm_api::repo::zmnext_vision::delete_provider(&rig.db)
+        .await
+        .unwrap();
+    sql(&rig.db, "RENAME TABLE Monitors TO away").await;
+    look_again(&rig.state).await.unwrap_err();
+    sql(&rig.db, "RENAME TABLE away TO Monitors").await;
+    look_again(&rig.state).await.unwrap();
+    last_given(&rig, |p| !describes(p)).await;
+    rig.finish().await;
 }
 
 /// A worker that takes long to start gets a zone that was saved meanwhile.

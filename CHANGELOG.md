@@ -132,6 +132,11 @@ recognisable path forward.
   now is given later, and changes arrive in order. `problems` says so meanwhile.
 - A monitor on zm-next stays on it, and its worker goes on, when the database can't
   be read for a moment.
+- Zones that another program or an unreachable server saved go to the zm-next worker
+  within a minute. They waited for its next start.
+- A stored pipeline keeps the areas of its own `privacy_mask` stages, and its
+  detectors get the pictures they got before, when its monitor has privacy zones.
+- ZoneMinder's console can't start the worker of a camera whose Capturing is off.
 - A viewer who connects just after a zm-next pipeline changed, or while its worker
   is away, starts with a picture from the new one. HLS playlists and snapshots start
   anew too.
@@ -172,6 +177,11 @@ recognisable path forward.
   server is still running.
 
 ### Upgrading
+- **If a monitor with privacy zones runs a saved zm-next pipeline**, its video is
+  encoded again, as in the pipelines zm-api makes. That takes about half a processor
+  core more for 1080p, and more for larger pictures. The recording has sound only
+  when the monitor's `record_audio` is on, and ZoneMinder has that off for a new
+  monitor.
 - The audit log adds one table, `audit_log`, at the first start. Behind a proxy
   on another host, check that `trusted_proxies` lists it, or every entry shows
   the proxy's address.

@@ -14,6 +14,17 @@ pub async fn find_by_monitor(
     Ok(zones)
 }
 
+/// The zones of all these monitors, in the order they were made.
+pub async fn of_monitors(
+    db: &DatabaseConnection,
+    monitors: impl IntoIterator<Item = u32>,
+) -> AppResult<Vec<ZoneModel>> {
+    let zones = Zones::find()
+        .filter(crate::entity::zones::Column::MonitorId.is_in(monitors))
+        .order_by_asc(crate::entity::zones::Column::Id);
+    Ok(zones.all(db).await?)
+}
+
 pub async fn find_by_monitor_paginated(
     db: &DatabaseConnection,
     monitor_id: u32,

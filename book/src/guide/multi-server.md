@@ -128,4 +128,4 @@ Run states are not aimed at one server. `server_id=all` is the same as leaving i
 - **A logout takes up to ten seconds to reach the other servers.** Each server re-reads the token floors from the database on that interval.
 - **Rate limits see the relaying server.** A relayed request arrives from another server's address, with the client's own appended to `X-Forwarded-For`. The global limiter is off by default. If you turn it on, set `trust_proxy_headers = true` and list the other servers in `trusted_proxies`, so each client is counted on its own. The [audit log](audit-log.md#several-servers) needs the same two settings to record the client's address.
 
-Turning relaying off with `cluster.enabled = false` restores the old behaviour, where requests for another server's monitor fail locally.
+Turning relaying off with `cluster.enabled = false` restores the old behaviour, where requests for another server's monitor fail locally. A zone is saved all the same then. The server that runs the monitor looks every minute, so its zm-next worker gets the zone up to a minute later.
