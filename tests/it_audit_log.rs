@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
+use common::fixtures::insert_monitor;
 use common::harness::{superuser_token, token_for, TestApp};
 use common::isolated::IsolatedDb;
 use sea_orm::{ConnectionTrait, DatabaseConnection};
@@ -26,6 +27,7 @@ struct Fixture {
     db: DatabaseConnection,
     log: Arc<AuditLog>,
     _own: IsolatedDb,
+    _keys: tempfile::TempDir,
 }
 
 impl Fixture {
@@ -40,6 +42,8 @@ impl Fixture {
         let mut state = AppState::for_test_with_db(own.connect().await);
         let mut settings = (*state.config).clone();
         settings.server.middleware.auth_rate_limit_period_secs = 0;
+        let keys = tempfile::tempdir().unwrap();
+        settings.zmnext.secrets.key_file = keys.path().join("key");
         state.config = Arc::new(settings);
         let proxies: Vec<String> = proxies.iter().map(|p| p.to_string()).collect();
         let clients = IpKeyExtractor::new(!proxies.is_empty(), &proxies);
@@ -50,6 +54,7 @@ impl Fixture {
             db,
             log,
             _own: own,
+            _keys: keys,
         }
     }
 
@@ -493,6 +498,47 @@ async fn the_rest_of_the_system() {
         "{all}"
     );
     assert!(!all.contains(link["token"].as_str().unwrap()), "{all}");
+}
+
+/// The keys of a vision provider and of the other plugins go in with a pipeline.
+/// The log says that the pipeline changed and nothing of what is in it.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn a_pipeline_with_a_provider_key() {
+    let f = Fixture::new().await;
+    let m = insert_monitor(&f.db, "Door").await.unwrap().id;
+    let path = format!("/api/v3/monitors/{m}/pipeline");
+    let graph = |provider: &str, key: Value| {
+        json!({"plugins": [
+            {"id": "see", "kind": "describe_vlm", "cfg": {"provider": provider, "api_key": key}},
+            {"id": "review", "kind": "llm_event_review",
+             "cfg": {"provider": provider, "api_key": "sk-hunter2-review"}},
+            {"id": "mqtt", "kind": "output_mqtt",
+             "cfg": {"username": "cam", "password": "hunter2-mqtt"}},
+        ]})
+    };
+    f.put(&path, graph("anthropic", json!("sk-hunter2-one")))
+        .await;
+    f.put(&path, graph("openai", json!("sk-hunter2-two"))).await;
+    // Refused: a kept key may not go to another provider.
+    let kept = f.app.get(&path, &superuser_token()).await.json::<Value>();
+    let mut graph = kept["graph"].clone();
+    graph["plugins"][0]["cfg"]["provider"] = json!("anthropic");
+    let r = f.app.put_json(&path, &superuser_token(), &graph).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    f.delete(&path).await;
+
+    let entries = f.audit("action=monitor_pipeline.update").await;
+    assert_eq!(entries.len(), 3, "{entries:#?}");
+    let changed = change(&entries[1], "graph_json");
+    assert_eq!(
+        (&changed["old"], &changed["new"], &changed["masked"]),
+        (&Value::Null, &Value::Null, &json!(true))
+    );
+    let all = f.stored().await;
+    for part in ["hunter2", "$secret", "anthropic", "openai"] {
+        assert!(!all.contains(part), "{part}: {all}");
+    }
 }
 
 #[tokio::test]
