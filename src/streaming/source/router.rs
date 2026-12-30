@@ -1086,10 +1086,13 @@ impl SourceRouter {
                             );
                             hello_seen.store(true, Ordering::Relaxed);
                             gets_media = Some(true);
-                            let change = worker_status
-                                .entry(monitor_id)
-                                .or_default()
-                                .apply_hello(monitor_id, &hello);
+                            let mut status = worker_status.entry(monitor_id).or_default();
+                            let before = status.pipeline();
+                            let change = status.apply_hello(monitor_id, &hello);
+                            if status.pipeline() != before {
+                                let _ = keyframe_cache_tx.send(None);
+                            }
+                            drop(status);
                             let _ = status_tx.send(change);
                             let _ = hello_tx.send(Some((conn_id, hello)));
                         }
@@ -1106,11 +1109,16 @@ impl SourceRouter {
                         Ok(SocketEvent::MonitorEvent(event)) => {
                             // Worker status for the API and SSE. zmc's lifecycle
                             // codes count too: the same health, one model.
-                            if let Some(change) = worker_status
-                                .entry(monitor_id)
-                                .or_default()
-                                .apply(monitor_id, &event)
-                            {
+                            let mut status = worker_status.entry(monitor_id).or_default();
+                            let before = status.pipeline();
+                            let change = status.apply(monitor_id, &event);
+                            // The last keyframe is the old pipeline's, and the new
+                            // one may make no video at all.
+                            if status.pipeline() != before {
+                                let _ = keyframe_cache_tx.send(None);
+                            }
+                            drop(status);
+                            if let Some(change) = change {
                                 let _ = status_tx.send(change);
                             }
                             // Forward to DB ingest. `try_send` keeps the media
@@ -2857,6 +2865,44 @@ mod tests {
         worker.send.send(connect_script(false)).await.unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(source.cached_keyframe().is_none());
+        worker.task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A picture from before a change of the pipeline is not what the camera shows now,
+    /// and when the new pipeline makes no video, none would ever replace it.
+    #[tokio::test]
+    async fn a_keyframe_is_forgotten_when_the_pipeline_changes() {
+        use super::super::protocol::EVENT_WORKER_STATE;
+        let dir = test_sock_dir("router_pipeline_keyframe");
+        let router = SourceRouter::from_zoneminder_config(test_zm_config(&dir));
+        let worker = ScriptedWorker::spawn(dir.join("stream_50.sock"));
+        let source = router.get_source(50).await.unwrap();
+        let mut cache = source.subscribe_keyframe_cache();
+        let state = |detail: &str| {
+            let event = event_payload(EVENT_WORKER_STATE, &tlv(0x10, detail.as_bytes()));
+            encode_message(0x06, 2, 0, 0, 0, 0, &event)
+        };
+        let steps = [
+            (r#"{"state":"configuring","pipeline_hash":"b"}"#, true),
+            (
+                r#"{"state":"running","pipeline_hash":"b","reason":"configured"}"#,
+                true,
+            ),
+            (r#"{"state":"running","pipeline_hash":"b"}"#, false),
+        ];
+        for (detail, forgets) in steps {
+            worker.send.send(connect_script(false)).await.unwrap();
+            let wait = Duration::from_secs(3);
+            tokio::time::timeout(wait, cache.wait_for(Option::is_some))
+                .await
+                .expect("a keyframe is cached")
+                .unwrap();
+            worker.send.send(state(detail)).await.unwrap();
+            let wait = Duration::from_millis(500);
+            let gone = tokio::time::timeout(wait, cache.wait_for(Option::is_none)).await;
+            assert_eq!(gone.is_ok(), forgets, "{detail}");
+        }
         worker.task.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }

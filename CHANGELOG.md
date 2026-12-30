@@ -124,6 +124,8 @@ recognisable path forward.
 ### Fixed
 - A stored pipeline that keeps or sends single pictures takes zone changes while it
   runs. It needed a restart for each.
+- A viewer who connects just after a zm-next pipeline changed starts with a picture
+  from the new one.
 - Saving a zone or a monitor in ZoneMinder's own console restarts the worker of a
   monitor on zm-next with the new settings. zm-api used to answer that `zmc` wasn't
   found. It no longer starts a `zmc` for such a monitor.

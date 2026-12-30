@@ -142,6 +142,11 @@ fn str_field(d: &Map<String, Value>, k: &str) -> Option<String> {
 }
 
 impl WorkerStatus {
+    /// Which pipeline runs, and whether it does. Both change when one is applied.
+    pub fn pipeline(&self) -> (Option<String>, Option<String>) {
+        (self.pipeline_hash.clone(), self.state.clone())
+    }
+
     /// Record a hello from a fresh connection. What the last connection said
     /// is dropped: this may be a new worker, which reports a stream only once
     /// something goes wrong with it. One that was running all along replays
