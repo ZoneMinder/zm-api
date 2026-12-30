@@ -19,7 +19,8 @@ const FRAMEWORKS: [&str; 6] = [
     "Other",
 ];
 
-const COCO: [&str; 80] = [
+/// COCO's classes in the order detectors number them.
+pub(crate) const COCO: [&str; 80] = [
     "person",
     "bicycle",
     "car",

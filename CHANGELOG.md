@@ -67,6 +67,16 @@ recognisable path forward.
   zm-next with `zm-redact`. A person must watch each copy before it leaves the
   building. See [Redacted copies](https://zoneminder.github.io/zm-api/guide/redaction.html).
 - Media jobs have `progress`, `result` and `expires_at`. Only redactions set them.
+- **D-FINE, RF-DETR and YOLOX detectors on zm-next**, all Apache-2.0. zm-api
+  recognises them by their files and gives each the picture size and confidence
+  that suit it. `GET /api/v3/zmnext/models` shows the licence and settings of each
+  model. When none is installed, it gives the command that fetches one.
+- The vision plugins take a `provider`. Their API keys are stored encrypted, and a
+  stored key never goes to another provider.
+- Detectors fetched with zm-next's script can be used without registering them.
+- **Detection on zm-next works on a server without a GPU.** zm-api finds out
+  whether zm-next can use one and otherwise detects on the processor. A camera
+  takes about one core while something moves and a tenth of one while nothing does.
 
 ### Changed
 - zm-next: every description of an event is kept, where a new one used to replace
@@ -76,6 +86,12 @@ recognisable path forward.
   by, as in "how many red cars", `count` is null and `approximate_count` has the
   number and the words it leaves out. The same goes for a count of objects while
   events it would cover are not in the index.
+- **New installs no longer default to YOLO26.** zm-api takes D-FINE S on a GPU and
+  YOLOX S on a processor when they are installed. An install that already uses
+  zm-next keeps its model.
+- A CED sound model listens to 2 seconds of sound every second, and its sounds no
+  longer start a recording by themselves. Rules in `analytics_rules` do.
+- An older zm-next is not sent settings it doesn't have.
 
 ### Fixed
 - A slow model server for event search held up the recordings of every camera.
@@ -93,6 +109,7 @@ recognisable path forward.
 - A generated answer no longer cites events that were not in the results.
 - A finished media job keeps its `started_at` on servers without zm-api's
   `media_jobs` table.
+- Monitors with privacy zones detected nothing on zm-next, and recorded nothing.
 
 ### Upgrading
 - The audit log adds one table, `audit_log`, at the first start. Behind a proxy

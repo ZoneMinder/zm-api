@@ -16,7 +16,7 @@ use serde_json::{json, Map, Value};
 
 use super::control::{check, PathError, SecretRule};
 use super::models::Models;
-use super::{installed, onnx_info, pipeline};
+use super::{fit, installed, onnx_info, pipeline};
 use crate::configure::zmnext::PipelineConfig;
 use crate::entity::sea_orm_active_enums::ZoneType;
 use crate::entity::{monitors, zones};
@@ -27,6 +27,7 @@ pub type Settings = Map<String, Value>;
 /// What may be set for a monitor. zm-api fills in the plugin's others itself.
 pub const SETTINGS: &[&str] = &[
     "model_path",
+    "model_format",
     "input_size",
     "conf_threshold",
     "class_filter",
@@ -40,29 +41,35 @@ pub const SETTINGS: &[&str] = &[
 ];
 
 /// Whether a `kind` detector takes the setting `key`. A monitor with privacy
-/// zones runs `detect_onnx`, which gets masked pictures from the stages above it
-/// and has no say in how they are decoded or which are looked at.
+/// zones, and every monitor on a server with no GPU, runs `detect_onnx`. That one
+/// gets its pictures from the stages above it and has no say in how they are
+/// decoded, only whether it sees those in which nothing moved.
 pub fn applies(kind: &str, key: &str) -> bool {
     match kind {
         "decode_detect" => SETTINGS.contains(&key),
         "detect_onnx" => matches!(
             key,
-            "model_path" | "input_size" | "conf_threshold" | "class_filter"
+            "model_path"
+                | "model_format"
+                | "input_size"
+                | "conf_threshold"
+                | "class_filter"
+                | "roi_motion"
         ),
         _ => false,
     }
 }
 
 /// The first two layers, without the model. `fps_limit` is the monitor's
-/// `AnalysisFPSLimit`.
-pub fn defaults(cfg: &PipelineConfig, fps_limit: Option<f64>) -> Settings {
+/// `AnalysisFPSLimit`, and `suited` the settings its model brings.
+pub fn defaults(cfg: &PipelineConfig, fps_limit: Option<f64>, suited: Settings) -> Settings {
     let mut out = Settings::new();
     out.insert("hw".into(), json!(cfg.detect_hw));
-    out.insert("input_size".into(), json!(cfg.detect_input_size));
-    out.insert(
-        "conf_threshold".into(),
-        json!(shortest(cfg.detect_conf_threshold)),
-    );
+    let side = cfg.detect_input_size.unwrap_or(640);
+    out.insert("input_size".into(), json!(side));
+    let confidence = shortest(cfg.detect_conf_threshold.unwrap_or(0.35));
+    out.insert("conf_threshold".into(), json!(confidence));
+    out.extend(suited);
     out.insert("roi_motion".into(), json!(true));
     if let Some(fps) = fps_limit.filter(|fps| *fps > 0.0) {
         out.insert("max_fps".into(), json!(fps));
@@ -222,38 +229,35 @@ impl Detection {
         around: Around,
         settings: Settings,
     ) -> Self {
-        let mut defaults = defaults(cfg, around.fps_limit);
-        defaults.insert("model_path".into(), json!(models.default_name()));
         let mut own = settings.clone();
         let chosen = own.get("model_path").and_then(Value::as_str);
         let model = match chosen.map(|name| models.file(name)) {
-            Some(Ok(file)) => {
-                let file = PathBuf::from(file);
-                // The configured size is for the configured model.
-                if file != models.default_file() {
-                    if let Some(side) = onnx_info::read(&file).input_size {
-                        defaults.insert("input_size".into(), json!(side));
-                    }
-                }
-                file
-            }
+            Some(Ok(file)) => PathBuf::from(file),
             Some(Err(why)) => {
                 tracing::error!(
                     "monitor {}: {why}; it detects with the server's model",
                     around.monitor_id
                 );
-                // Its size went with it.
-                own.remove("model_path");
-                own.remove("input_size");
+                // What only that model takes went with it.
+                for key in ["model_path", "model_format", "input_size"] {
+                    own.remove(key);
+                }
                 models.default_file().to_path_buf()
             }
             None => models.default_file().to_path_buf(),
         };
+        let mut suited = onnx_info::read(&model).settings();
+        // The configured threshold is for the configured model.
+        if model == models.default_file() && cfg.detect_conf_threshold.is_some() {
+            suited.remove("conf_threshold");
+        }
+        let mut defaults = defaults(cfg, around.fps_limit, suited);
+        defaults.insert("model_path".into(), json!(models.default_name()));
         if wants_second_stream(&own) && !around.second_stream {
             own.remove("stream_filter");
         }
 
-        let kind = if around.masked {
+        let kind = if around.masked || cfg.software_detect {
             "detect_onnx"
         } else {
             "decode_detect"
@@ -298,7 +302,13 @@ impl Detection {
     }
 
     /// What is wrong with the choice of model or stream, which no schema says.
-    pub fn conflicts(settings: &Settings, models: &Models, second_stream: bool) -> Vec<PathError> {
+    /// `schema` is the installed `decode_detect`'s.
+    pub fn conflicts(
+        settings: &Settings,
+        models: &Models,
+        schema: &Value,
+        second_stream: bool,
+    ) -> Vec<PathError> {
         let mut errors = Vec::new();
         let file = match settings.get("model_path").and_then(Value::as_str) {
             Some(name) => models.file(name).map(PathBuf::from),
@@ -306,6 +316,10 @@ impl Detection {
         };
         match file {
             Ok(file) => {
+                if settings.contains_key("model_path") {
+                    let why = fit::unreadable(&file, schema);
+                    errors.extend(why.map(|why| PathError::new("model_path", why)));
+                }
                 let set = settings.get("input_size").and_then(Value::as_u64);
                 let takes = set.and_then(|_| onnx_info::read(&file).input_size);
                 if let Some(side) = takes.filter(|side| set != Some(u64::from(*side))) {
@@ -367,11 +381,14 @@ mod tests {
     fn the_defaults_are_the_configuration_and_the_monitors_limit() {
         let cfg = PipelineConfig::default();
         assert_eq!(
-            Value::Object(defaults(&cfg, None)),
+            Value::Object(defaults(&cfg, None, Settings::new())),
             json!({"hw": "auto", "input_size": 640, "conf_threshold": 0.35, "roi_motion": true})
         );
-        assert_eq!(defaults(&cfg, Some(5.0))["max_fps"], json!(5.0));
-        assert!(!defaults(&cfg, Some(0.0)).contains_key("max_fps"));
+        assert_eq!(
+            defaults(&cfg, Some(5.0), Settings::new())["max_fps"],
+            json!(5.0)
+        );
+        assert!(!defaults(&cfg, Some(0.0), Settings::new()).contains_key("max_fps"));
     }
 
     #[test]
@@ -420,8 +437,15 @@ mod tests {
         let (applies, _) = layer(None, false);
         assert!(applies.contains(&"hw") && !applies.contains(&"motion"));
         let (applies, effective) = layer(Some(&schema()), true);
-        assert_eq!(applies, ["model_path", "input_size", "conf_threshold"]);
+        let takes = ["model_path", "input_size", "conf_threshold", "roi_motion"];
+        assert_eq!(applies, takes);
         assert_eq!(effective["conf_threshold"], 0.5);
+        let software = PipelineConfig {
+            software_detect: true,
+            ..Default::default()
+        };
+        let d = Detection::layer(&software, &models, Some(&schema()), PLAIN, own.clone());
+        assert_eq!(d.applies, takes, "a server with no GPU");
     }
 
     #[test]
@@ -440,8 +464,53 @@ mod tests {
     };
 
     #[test]
+    fn a_model_brings_the_settings_that_suit_it() {
+        use super::onnx_info::fake;
+        let dir = tempfile::tempdir().unwrap();
+        for (name, bytes) in [
+            ("default", fake::d_fine()),
+            ("tiny", fake::yolox(416)),
+            ("yolo", fake::yolo26("")),
+        ] {
+            std::fs::write(dir.path().join(format!("{name}.onnx")), bytes).unwrap();
+        }
+        let mut cfg = PipelineConfig {
+            model_path: dir.path().join("default.onnx"),
+            ..Default::default()
+        };
+        let schema = json!({"properties": {"model_format": {}}});
+        let runs = |cfg: &PipelineConfig, schema: Option<&Value>, settings: Value| {
+            let names = ["tiny", "yolo", "gone"].map(|n| (n.to_string(), format!("{n}.onnx")));
+            let models = Models::new(cfg, names.to_vec());
+            let d = Detection::layer(cfg, &models, schema, PLAIN, map(settings));
+            let get = |key| d.effective.get(key).cloned().unwrap_or_default();
+            json!([
+                get("input_size"),
+                get("conf_threshold"),
+                get("model_format")
+            ])
+        };
+        let new = Some(&schema);
+        assert_eq!(runs(&cfg, new, json!({})), json!([640, 0.5, "d_fine"]));
+        let tiny = json!({"model_path": "tiny"});
+        assert_eq!(runs(&cfg, new, tiny.clone()), json!([416, 0.5, "yolox"]));
+        let yolo = json!({"model_path": "yolo"});
+        assert_eq!(runs(&cfg, new, yolo), json!([640, 0.35, "nms_free"]));
+        // An older zm-next doesn't have the format.
+        assert_eq!(runs(&cfg, None, json!({})), json!([640, 0.5, null]));
+        // A person's own choice wins, for a monitor and for the server.
+        let own = json!({"conf_threshold": 0.25});
+        assert_eq!(runs(&cfg, new, own), json!([640, 0.25, "d_fine"]));
+        let gone = json!({"model_path": "gone", "input_size": 320, "model_format": "yolox"});
+        assert_eq!(runs(&cfg, new, gone), json!([640, 0.5, "d_fine"]));
+        cfg.detect_conf_threshold = Some(0.3);
+        assert_eq!(runs(&cfg, new, json!({})), json!([640, 0.3, "d_fine"]));
+        assert_eq!(runs(&cfg, new, tiny), json!([416, 0.5, "yolox"]));
+    }
+
+    #[test]
     fn a_model_brings_its_input_size_along() {
-        use super::onnx_info::fake_model;
+        use super::onnx_info::fake::picture_model;
         use std::path::Path;
         let dir = tempfile::tempdir().unwrap();
         let cfg = PipelineConfig {
@@ -450,7 +519,7 @@ mod tests {
         };
         for (file, side) in [("default", None), ("small", Some(320)), ("any", None)] {
             let file = dir.path().join(format!("{file}.onnx"));
-            std::fs::write(file, fake_model(side, None)).unwrap();
+            std::fs::write(file, picture_model(side, None)).unwrap();
         }
         let names = ["small", "any", "gone"];
         let registered = names.map(|n| (n.to_string(), format!("{n}.onnx")));
@@ -474,7 +543,7 @@ mod tests {
         assert_eq!(worker["model_path"], json!(cfg.model_path));
 
         let wrong = |settings: Value| -> Vec<String> {
-            let found = Detection::conflicts(&map(settings), &models, false);
+            let found = Detection::conflicts(&map(settings), &models, &Value::Null, false);
             found.into_iter().map(|e| e.path).collect()
         };
         assert_eq!(
@@ -489,7 +558,7 @@ mod tests {
 
     #[test]
     fn a_model_that_finds_outlines_is_found_among_the_others() {
-        use super::onnx_info::{fake_model, fake_model_with_outputs};
+        use super::onnx_info::fake::{picture_model, with_outputs};
         let dir = tempfile::tempdir().unwrap();
         let cfg = PipelineConfig {
             model_path: dir.path().join("default.onnx"),
@@ -497,20 +566,17 @@ mod tests {
         };
         let coco = Some("{0: 'person', 1: 'bicycle'}");
         let write = |name: &str, bytes| std::fs::write(dir.path().join(name), bytes).unwrap();
-        write("default.onnx", fake_model(Some(640), coco));
-        write("pose.onnx", fake_model(Some(640), coco));
+        write("default.onnx", picture_model(Some(640), coco));
+        write("pose.onnx", picture_model(Some(640), coco));
         let names = ["pose", "seg"].map(|n| (n.to_string(), format!("{n}.onnx")));
         let models = Models::new(&cfg, names.to_vec());
         assert!(outliner(&models, &cfg.model_path).is_none());
 
-        write(
-            "seg.onnx",
-            fake_model_with_outputs(Some(320), coco, &[3, 4]),
-        );
+        write("seg.onnx", with_outputs(Some(320), coco, &[3, 4]));
         let found = outliner(&models, &cfg.model_path).unwrap();
         assert_eq!((found.name.as_str(), found.same_classes), ("seg", true));
         assert_eq!(found.info.input_size, Some(320));
-        write("default.onnx", fake_model(None, Some("{0: 'deer'}")));
+        write("default.onnx", picture_model(None, Some("{0: 'deer'}")));
         assert!(!outliner(&models, &cfg.model_path).unwrap().same_classes);
     }
 }

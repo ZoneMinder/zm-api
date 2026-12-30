@@ -517,12 +517,14 @@ fn task(state: &AppState, input: &Path, dir: &Path) -> Value {
     // The configured size is for the worker's model.
     let size = onnx_info::read(model)
         .input_size
-        .unwrap_or(worker.detect_input_size);
+        .or(worker.detect_input_size);
     let mut objects = json!({
         "model_path": model,
-        "input_size": size,
         "ep": worker.detect_hw,
     });
+    if let Some(size) = size {
+        objects["input_size"] = json!(size);
+    }
     if let Some(tiles) = cfg.tiles {
         objects["tiles"] = json!(tiles);
     }

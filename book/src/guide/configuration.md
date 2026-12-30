@@ -117,8 +117,10 @@ zm-api's own `zmnext_monitor` table, so ZoneMinder's schema needs no change. zm-
 | --- | --- | --- |
 | `zmnext.enabled` | `"auto"` | `"auto"` turns zm-next on when the worker binary is installed; `true` or `false` overrides that |
 | `zmnext.worker.binary` | `zm-core` | The worker executable: an absolute path, or a name looked up like the other daemons. Its directory must contain the `plugins/` it loads |
-| `zmnext.pipeline.model_path` | `/var/lib/zm-api/models/yolo26n.onnx` | The object detection model used where a monitor's pipeline names none |
-| `zmnext.pipeline.models_dir` | the directory `model_path` is in | Where the models a pipeline may name have to be. A registered model outside it isn't loaded |
+| `zmnext.pipeline.model_path` | chosen at startup, see [Detection models](#detection-models) | The object detection model used where a monitor's pipeline names none |
+| `zmnext.pipeline.models_dir` | the directory `model_path` is in, else `/var/lib/zm-api/models` | Where the models a pipeline may name have to be. A registered model outside it isn't loaded |
+| `zmnext.pipeline.detect_conf_threshold` | what suits the model | How sure the model at `model_path` must be, 0 to 1 |
+| `zmnext.pipeline.detect_input_size` | `640` | Side of the picture a model gets, if its file doesn't fix one |
 | `zmnext.share_inference.enabled` | `"auto"` | Whether workers share one detection model, held by `zm-infer`, instead of each loading its own. `"auto"` does so when `zm-infer` is installed and zm-api can open the NVIDIA GPU, and gives a worker its own model if `zm-infer` fails it for two minutes. With `true` there is no such fallback |
 | `zmnext.share_inference.gpu_id` | `0` | The GPU `zm-infer` runs on |
 | `zmnext.ingest.idle_finalize_seconds` | `60` | How long after its last detection an event with no recording is closed; `0` leaves it open |
@@ -130,7 +132,9 @@ A monitor's stored pipeline names its models and never gives a path:
 `/api/v3/ai/models`, which takes System permission to change. It has to be
 enabled, and its file has to be an `.onnx` file inside `zmnext.pipeline.models_dir`
 (symbolic links are followed first). Both are checked when the pipeline is saved
-and each time the worker starts.
+and each time the worker starts. The detectors in the table below can also be
+named by file, such as `yolox_s.onnx`, without registering them. To keep one from
+being used, register it and switch it off.
 
 To change the detector of one monitor, send only the settings that differ to
 `PUT /api/v3/monitors/{id}/detection`, such as `{"conf_threshold": 0.5}`.
@@ -139,6 +143,91 @@ limit. `GET` on the same path shows what was set, what the detector runs with, a
 what it would have without. `GET /api/v3/zmnext/models` lists the models that can be
 named there. A monitor with a stored pipeline doesn't use these settings: its
 pipeline has its own.
+
+#### Detection models
+
+zm-next comes without models. Its source has a script that downloads the first
+six of these. The folder is `zmnext.pipeline.models_dir`.
+
+```bash
+tools/fetch_detectors.sh /var/lib/zm-api/models yolox_s
+```
+
+| File | Licence | Picture | Confidence |
+| --- | --- | --- | --- |
+| `d_fine_s.onnx`, `d_fine_n.onnx` | Apache-2.0 | 640 | 0.5 |
+| `rf_detr_small.onnx`, `rf_detr_nano.onnx` | Apache-2.0 | 512, 384 | 0.4 |
+| `yolox_s.onnx` | Apache-2.0 | 640 | 0.25 |
+| `yolox_tiny.onnx` | Apache-2.0 | 416 | 0.5 |
+| `yolo26n.onnx` | AGPL-3.0 | any, 640 by default | 0.35 |
+
+With no `model_path` set, zm-api picks one when it starts:
+
+- On a GPU it takes D-FINE S, then YOLOX S, D-FINE N and YOLO26.
+- On a processor it takes YOLOX S, then D-FINE N, D-FINE S and YOLO26.
+- Once a monitor has used zm-next, the model stays as it is, also when a better
+  one is installed later. Installs from before zm-api chose keep YOLO26. The
+  choice is in `default-detector` in `zmnext.pipeline.dir`. Set `model_path` to
+  use another model.
+- An older zm-next reads only YOLO26, so there it is always `yolo26n.onnx`.
+
+`GET /api/v3/zmnext/models` gives the default, the licence of each model where it
+is known, and the settings each one brings. When the default isn't installed, it
+gives the command that fetches one. So does the log at startup.
+
+zm-api tells what a model is from the file, not the name, and gives the detector
+the picture size and confidence that suit it. A confidence set for the monitor or
+in its pipeline wins.
+
+#### Detection without a GPU
+
+When zm-api starts, it asks zm-next which hardware it was built for and looks
+for that hardware. Where there is none, or with `detect_hw` set to `"cpu"`, the
+detector runs on the processor. The log says so. Nothing has to be set.
+
+- The detector rests while nothing moves in the picture. While something moves,
+  it takes the newest picture each time it is ready. It uses one processor core
+  at most.
+- One 1080p camera at 25 pictures a second took about 10% of a core while nothing
+  moved and 115% while something did, on a Ryzen 7 9700X with YOLOX S. It looked
+  at about 10 pictures a second.
+- If the monitor has a second stream, the detector uses that one. It saves most
+  of the cost of decoding.
+- Detection zones and the analysis FPS limit have no effect here, because
+  zm-next's `detect_onnx` has neither. A parked car counts whenever something else
+  moves.
+- With a zm-next built for OpenVINO, `detect_hw = "openvino"` looks at more
+  pictures, but it takes every core it can get: on the same machine, up to 6 cores
+  for one camera.
+
+A stored pipeline that uses `decode_detect` finds nothing on such a server. Delete
+it, and the one zm-api makes there is a good start for a new one.
+
+Monitors with privacy zones use the same stages below the mask, on a GPU where
+there is one. So detection zones have no effect there either. Their recording is
+encoded again at the monitor's size, which takes about half a core more for 1080p. Set the
+monitor's width and height: without them it is recorded at 1920x1080.
+
+#### Sound models
+
+A CED sound model gets 2 seconds of sound every second unless the pipeline says
+otherwise. It names 527 sounds, so it always hears something. Beside such a
+model, a sound doesn't start a recording by itself. Add a `sound` rule to
+`analytics_rules` with the names that should. Such a rule needs a tracked object
+near in time to the sound. To record on every sound, set
+`zmnext.pipeline.trigger_types` yourself. To record only what the rules name, and
+not each detection, set it to `["analytics"]`. Detections then still make events,
+but with no video.
+
+#### Vision providers
+
+`describe_vlm` and `llm_event_review` can send pictures to a company, by
+`provider`. The `api_key` is stored encrypted and never returned. A stored key is
+kept only while the provider and address stay the same. Give it again when you
+change either. With an older zm-next that can't reach the provider, zm-api leaves
+the stage out and says so in the log.
+
+#### Running monitors
 
 A worker follows the monitor's own settings: `Recording` and `Analysing` decide
 what is recorded and whether anything is detected, and zone changes reach a

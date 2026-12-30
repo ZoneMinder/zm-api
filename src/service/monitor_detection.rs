@@ -13,9 +13,11 @@ use crate::dto::response::monitor_detection::*;
 use crate::entity::monitors;
 use crate::entity::sea_orm_active_enums::Analysing;
 use crate::error::{AppError, AppResult, Resource, ResourceType};
+use crate::migration::upstream::zm_1_39_17::COCO;
 use crate::repo;
 use crate::server::state::AppState;
 use crate::service::zmnext::detection::{problems, Detection, Settings};
+use crate::service::zmnext::models::no_model;
 use crate::service::zmnext::{control::PathError, graph, installed, onnx_info, pipeline};
 
 async fn visible(
@@ -109,6 +111,7 @@ pub async fn replace(
         errors = Detection::conflicts(
             &settings,
             &models(state).await?,
+            &schema,
             pipeline::second_stream(&monitor).is_some(),
         );
     }
@@ -236,21 +239,30 @@ async fn running_version(state: &AppState) -> Option<String> {
 /// The models a detector can be given.
 pub async fn available_models(state: &AppState) -> AppResult<ZmNextModelsResponse> {
     available(state).map_err(AppError::ServiceUnavailableError)?;
+    let installed = models(state).await?;
     let mut out = Vec::new();
-    for (name, file) in models(state).await?.usable() {
-        let info = onnx_info::read(&file);
-        let class_names = match info.class_names {
+    for (name, file) in installed.usable() {
+        let mut info = onnx_info::read(&file);
+        let class_names = match info.class_names.take() {
             Some(names) => Some(names),
             None => repo::ai::class_names_of_model(state.db(), &name).await?,
         };
+        // What zm-next calls the classes of a detector it isn't told about.
+        let coco = || info.format.map(|_| COCO.map(str::to_string).to_vec());
         out.push(ZmNextModel {
             name,
             size: std::fs::metadata(&file).ok().map(|m| m.len()),
             input_size: info.input_size,
-            class_names,
+            class_names: class_names.or_else(coco),
+            settings: info.settings(),
+            license: info.license,
         });
     }
-    Ok(ZmNextModelsResponse { models: out })
+    Ok(ZmNextModelsResponse {
+        models: out,
+        default: installed.default_name(),
+        no_model: worker(state).and_then(|worker| no_model(&state.config.zmnext.pipeline, &worker)),
+    })
 }
 
 #[cfg(test)]

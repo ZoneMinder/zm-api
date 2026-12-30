@@ -1,7 +1,7 @@
 //! Secrets in stored zm-next processing graphs.
 //!
 //! A few plugin settings are credentials: `output_mqtt.password`,
-//! `output_webhook.auth_header` and `llm_event_review.api_key`. They are never
+//! `output_webhook.auth_header` and the vision plugins' `api_key`. They are never
 //! kept in `monitor_pipeline.graph_json` and never returned by the API. When a
 //! graph is saved, each literal value is encrypted into the `zmnext_secret`
 //! table and replaced in the graph by a reference:
@@ -36,6 +36,7 @@ use crate::error::{AppError, AppResult};
 pub const SECRET_KEYS: &[(&str, &str)] = &[
     ("output_mqtt", "password"),
     ("output_webhook", "auth_header"),
+    ("describe_vlm", "api_key"),
     ("llm_event_review", "api_key"),
 ];
 
@@ -120,8 +121,106 @@ pub fn extract_literals(graph: &mut Value) -> Vec<(String, String)> {
 const DESTINATION_KEYS: &[(&str, &[&str])] = &[
     ("output_mqtt", &["host", "port"]),
     ("output_webhook", &["url"]),
-    ("llm_event_review", &["server_url"]),
+    ("describe_vlm", &["provider", "server_url"]),
+    ("llm_event_review", &["provider", "server_url"]),
 ];
+
+/// The provider a vision plugin has when none is set: a server of one's own.
+const LOCAL_PROVIDER: &str = "local";
+
+/// Where zm-next sends the pictures and the key when a vision plugin has no
+/// `server_url`, by provider (`presets()` in its `vision_format.hpp`). `custom`
+/// has no address of its own.
+const PROVIDER_ADDRESSES: &[(&str, &str)] = &[
+    (LOCAL_PROVIDER, "http://localhost:8080/v1/chat/completions"),
+    ("openai", "https://api.openai.com/v1/chat/completions"),
+    ("anthropic", "https://api.anthropic.com/v1/messages"),
+    (
+        "gemini",
+        "https://generativelanguage.googleapis.com/v1beta/interactions",
+    ),
+    (
+        "openrouter",
+        "https://openrouter.ai/api/v1/chat/completions",
+    ),
+    (
+        "huggingface",
+        "https://router.huggingface.co/v1/chat/completions",
+    ),
+    ("together", "https://api.together.ai/v1/chat/completions"),
+    (
+        "fireworks",
+        "https://api.fireworks.ai/inference/v1/chat/completions",
+    ),
+    (
+        "deepinfra",
+        "https://api.deepinfra.com/v1/openai/chat/completions",
+    ),
+];
+
+/// Whether `address` is the one `provider` has anyway. zm-next takes it with and
+/// without the end of the path.
+fn is_own_address(provider: &str, address: &str) -> bool {
+    fn base(url: &str) -> &str {
+        let url = url.trim_end_matches('/');
+        url.strip_suffix("/chat/completions").unwrap_or(url)
+    }
+    PROVIDER_ADDRESSES
+        .iter()
+        .any(|(name, own)| *name == provider && base(own) == base(address))
+}
+
+/// The provider of a node that has one.
+fn provider_of<'a>(kind: &str, cfg: &'a serde_json::Map<String, Value>) -> Option<&'a str> {
+    let has_one = DESTINATION_KEYS
+        .iter()
+        .any(|(k, keys)| *k == kind && keys.contains(&"provider"));
+    has_one.then(|| match cfg.get("provider") {
+        Some(name) => name.as_str().unwrap_or_default(),
+        None => LOCAL_PROVIDER,
+    })
+}
+
+/// Where a node sends its secret, the same for every way to write it.
+fn destination(kind: &str, cfg: &serde_json::Map<String, Value>) -> Vec<Value> {
+    let provider = provider_of(kind, cfg);
+    DESTINATION_KEYS
+        .iter()
+        .filter(|(k, _)| *k == kind)
+        .flat_map(|(_, keys)| *keys)
+        .map(|key| match (provider, *key) {
+            (Some(provider), "provider") => json!(provider),
+            (Some(provider), "server_url") => match cfg.get("server_url") {
+                Some(Value::String(url)) if !is_own_address(provider, url) => json!(url),
+                None | Some(Value::String(_)) => json!(""),
+                Some(other) => other.clone(),
+            },
+            _ => cfg.get(*key).cloned().unwrap_or(Value::Null),
+        })
+        .collect()
+}
+
+/// Take out of `graph` a `server_url` that is only the address of the provider
+/// the plugin had in `previous`. A form that writes every setting out would
+/// otherwise keep sending the pictures there after the provider is changed.
+pub fn forget_old_address(previous: &Value, graph: &mut Value) {
+    let mut before = BTreeMap::new();
+    for_each_cfg(&mut previous.clone(), &mut |kind, ident, cfg| {
+        if let Some(provider) = provider_of(kind, cfg) {
+            before.insert((kind.to_string(), ident.to_string()), provider.to_string());
+        }
+    });
+    for_each_cfg(graph, &mut |kind, ident, cfg| {
+        let Some(old) = before.get(&(kind.to_string(), ident.to_string())) else {
+            return;
+        };
+        let changed = provider_of(kind, cfg).is_some_and(|now| now != old && now != "custom");
+        let address = cfg.get("server_url").and_then(Value::as_str);
+        if changed && address.is_some_and(|url| is_own_address(old, url)) {
+            cfg.remove("server_url");
+        }
+    });
+}
 
 /// One place a graph uses a secret.
 #[derive(PartialEq)]
@@ -130,7 +229,7 @@ struct SecretUse {
     /// The plugin's kind and the setting that holds the secret.
     kind: String,
     key: String,
-    /// The plugin's values for its [`DESTINATION_KEYS`].
+    /// See [`destination`].
     destination: Vec<Value>,
 }
 
@@ -138,12 +237,7 @@ struct SecretUse {
 fn uses(graph: &Value) -> Vec<SecretUse> {
     let mut out = Vec::new();
     for_each_cfg(&mut graph.clone(), &mut |kind, _, cfg| {
-        let destination: Vec<Value> = DESTINATION_KEYS
-            .iter()
-            .filter(|(k, _)| *k == kind)
-            .flat_map(|(_, keys)| *keys)
-            .map(|key| cfg.get(*key).cloned().unwrap_or(Value::Null))
-            .collect();
+        let destination = destination(kind, cfg);
         for (key, value) in cfg.iter() {
             if let Some(name) = reference_name(value) {
                 out.push(SecretUse {
@@ -604,6 +698,116 @@ mod tests {
             .unwrap();
         config["plugins"][0]["config"] = cfg;
         assert_eq!(redirected(Some(&config), &saved), None);
+    }
+
+    const VISION: [&str; 2] = ["describe_vlm", "llm_event_review"];
+    const LOCAL: &str = "http://localhost:8080/v1/chat/completions";
+
+    fn vision(kind: &str, cfg: Value) -> Value {
+        json!({ "plugins": [ { "kind": "decode_ffmpeg", "children": [
+            { "id": "ai", "kind": kind, "cfg": cfg } ] } ] })
+    }
+
+    #[test]
+    fn both_vision_plugins_keep_their_key_secret() {
+        for kind in VISION {
+            let mut g = vision(kind, json!({ "provider": "openai", "api_key": "sk-1" }));
+            assert_eq!(
+                extract_literals(&mut g),
+                [("ai.api_key".to_string(), "sk-1".to_string())]
+            );
+            assert!(!g.to_string().contains("sk-1"));
+        }
+    }
+
+    /// The provider decides which company gets the key.
+    #[test]
+    fn a_kept_key_never_goes_to_another_provider() {
+        let kept = json!({ "$secret": "ai.api_key" });
+        for kind in VISION {
+            let with = |cfg: Value| {
+                let mut g = vision(kind, cfg);
+                g["plugins"][0]["children"][0]["cfg"]["api_key"] = kept.clone();
+                g
+            };
+            let saved = with(json!({ "provider": "openai", "model": "a" }));
+            let same = with(json!({ "provider": "openai", "model": "b", "server_url": "" }));
+            assert_eq!(redirected(Some(&saved), &same), None);
+            for elsewhere in [
+                json!({ "provider": "anthropic" }),
+                json!({ "provider": "local" }),
+                json!({}),
+                json!({ "provider": "openai", "server_url": "https://proxy.example/v1" }),
+                json!({ "provider": "custom", "server_url": "https://api.openai.com/v1" }),
+            ] {
+                let moved = with(elsewhere.clone());
+                assert!(redirected(Some(&saved), &moved).is_some(), "{elsewhere}");
+            }
+            let mut given = with(json!({ "provider": "anthropic" }));
+            given["plugins"][0]["children"][0]["cfg"]["api_key"] = json!("sk-2");
+            assert_eq!(redirected(Some(&saved), &given), None);
+
+            // Saved before there were providers. A form that spells out the
+            // defaults changes nothing.
+            let old = with(json!({ "server_url": LOCAL }));
+            for same in [
+                json!({ "provider": "local", "server_url": LOCAL }),
+                json!({ "provider": "local", "server_url": "" }),
+                json!({}),
+            ] {
+                assert_eq!(redirected(Some(&old), &with(same.clone())), None, "{same}");
+            }
+            assert!(redirected(Some(&old), &with(json!({ "provider": "openai" }))).is_some());
+        }
+    }
+
+    #[test]
+    fn changing_the_provider_drops_the_old_ones_address() {
+        let after = |kind: &str, before: Value, now: Value| {
+            let mut g = vision(kind, now);
+            forget_old_address(&vision(kind, before), &mut g);
+            g["plugins"][0]["children"][0]["cfg"].clone()
+        };
+        for kind in VISION {
+            let openai = "https://api.openai.com/v1";
+            assert_eq!(
+                after(
+                    kind,
+                    json!({ "server_url": LOCAL }),
+                    json!({ "provider": "anthropic", "server_url": LOCAL, "model": "m" }),
+                ),
+                json!({ "provider": "anthropic", "model": "m" })
+            );
+            // Back to a local model: pictures must not keep going to the company.
+            assert_eq!(
+                after(
+                    kind,
+                    json!({ "provider": "openai", "server_url": openai }),
+                    json!({ "provider": "local", "server_url": openai }),
+                ),
+                json!({ "provider": "local" })
+            );
+            for (before, kept) in [
+                // The provider stays: `openai` used to be the name for any
+                // server that speaks its format, at the default address too.
+                (
+                    json!({ "provider": "openai", "server_url": LOCAL }),
+                    json!({ "provider": "openai", "server_url": LOCAL }),
+                ),
+                // An address of the person's own.
+                (
+                    json!({}),
+                    json!({ "provider": "openai", "server_url": "http://proxy.lan/v1" }),
+                ),
+                // `custom` has no address without this.
+                (
+                    json!({ "server_url": LOCAL }),
+                    json!({ "provider": "custom", "server_url": LOCAL }),
+                ),
+            ] {
+                assert_eq!(after(kind, before, kept.clone()), kept);
+            }
+        }
     }
 
     #[test]

@@ -343,7 +343,7 @@ pub fn generate_pipeline(
     }
     let synopsis = analysis == Analysis::Synopsis;
 
-    let mut detect_cfg = Value::Object(super::detection::defaults(cfg, None));
+    let mut detect_cfg = Value::Object(super::detection::defaults(cfg, None, Default::default()));
     detect_cfg["model_path"] = json!(cfg.model_path.to_string_lossy());
     let zone_specs = detect_zones(zones);
     if !zone_specs.is_empty() {
@@ -361,7 +361,9 @@ pub fn generate_pipeline(
     // (main) stream, so it hangs off `capture`; were it under `decode_detect` it
     // would record whatever that stage is fed (the low-res substream).
     let mut capture_children = Vec::new();
-    if analysis != Analysis::Off {
+    if analysis != Analysis::Off && cfg.software_detect {
+        capture_children.push(software_detector(cfg, None));
+    } else if analysis != Analysis::Off {
         capture_children.push(json!({
             "id": "detect",
             "kind": "decode_detect",
@@ -369,13 +371,15 @@ pub fn generate_pipeline(
             "queue_depth": 2,
         }));
     }
+    let synopsis = synopsis.then(|| synopsis_nodes(monitor_id));
     // `StoreMode::None` records nothing — omit the store node.
     if mode.records() {
-        capture_children.push(build_store_node(monitor_id, cfg, mode, events_root));
+        let mut nodes = capture_children.clone();
+        nodes.extend(synopsis.iter().flatten().cloned());
+        let store = build_store_node(monitor_id, cfg, mode, events_root, &nodes);
+        capture_children.push(store);
     }
-    if synopsis {
-        capture_children.extend(synopsis_nodes(monitor_id));
-    }
+    capture_children.extend(synopsis.into_iter().flatten());
     if let Some((host, port)) = mqtt_host_port(cfg.mqtt_url.as_deref()) {
         capture_children.push(json!({
             "id": "notify",
@@ -537,6 +541,42 @@ pub struct MonitorFrame {
     pub stored: bool,
 }
 
+/// Whether `node` decodes the pictures for zm-api's own [`software_detector`].
+fn is_detectors_decoder(node: &Value) -> bool {
+    node["kind"] == "decode_ffmpeg" && any_node(node, &is_detector_gate)
+}
+
+/// The `input_size` of the detector below `node`.
+fn model_side(node: &Value) -> u32 {
+    let below = || {
+        let children = node["children"].as_array().into_iter().flatten();
+        children.map(model_side).max()
+    };
+    cfg_value(node, "input_size")
+        .and_then(Value::as_u64)
+        .and_then(|side| u32::try_from(side).ok())
+        .or_else(below)
+        .filter(|side| *side > 0)
+        .unwrap_or(640)
+}
+
+/// The size to decode a camera's pictures at for a model that looks at `side`
+/// pixels: no bigger than it uses, and in the camera's shape. A camera whose size
+/// isn't known yet is taken for a wide one; the detector finds things all the
+/// same, a little squashed when it isn't.
+fn detector_picture(camera: Option<(u32, u32)>, side: u32) -> (u32, u32) {
+    let (width, height) = camera.unwrap_or((1920, 1080));
+    let longest = width.max(height);
+    if longest <= side {
+        return (width, height);
+    }
+    let fit = |length: u32| {
+        let halved = f64::from(length) * f64::from(side) / f64::from(longest) / 2.0;
+        (halved.round() as u32).max(1) * 2
+    };
+    (fit(width), fit(height))
+}
+
 /// Give the stages of a pipeline what only the monitor knows: the size of the
 /// pictures they get, their directories, and the name `output_mqtt` gives the
 /// broker (which drops a client when another connects by the same name). A size
@@ -575,14 +615,22 @@ pub fn fill_monitor_frame(doc: &mut Value, monitor: &MonitorFrame) {
         match kind {
             "review_export" | "motion_pixel_diff" | "detect_seg" => true,
             "lpr" | "privacy_mask" => false,
+            "motion_gate" | "detect_onnx" | "encode_ffmpeg" => true,
             _ => stored && super::graph::may_set(kind, "frame_width"),
         }
     }
 
-    fn walk(node: &mut Value, size: Size, main: Size, streams: usize, monitor: &MonitorFrame) {
+    fn walk(
+        node: &mut Value,
+        size: Size,
+        main: Size,
+        streams: usize,
+        own_size: bool,
+        monitor: &MonitorFrame,
+    ) {
         let kind = node["kind"].as_str().unwrap_or_default().to_string();
         let is_unset = |node: &Value, key: &str| {
-            !cfg_value(node, key).is_some_and(|v| v.as_u64().unwrap_or(0) > 0)
+            cfg_value(node, key).is_none_or(|v| v.as_u64().unwrap_or(0) == 0)
         };
         // The one stage zm-next won't start without a size. 0: not known.
         let size_or_none = size.or((kind == "review_export").then_some((0, 0)));
@@ -616,13 +664,39 @@ pub fn fill_monitor_frame(doc: &mut Value, monitor: &MonitorFrame) {
             }
             _ => {}
         }
+        // The synopsis (not `own_size`) cuts its pictures out by the detector's
+        // boxes, so there the detector keeps the size of the main stream.
+        if own_size && is_detectors_decoder(node) && cfg_value(node, "scale").is_none() {
+            let (width, height) = detector_picture(main, model_side(node));
+            set_cfg(node, "scale", json!(format!("{width}x{height}")));
+        }
+        // An encoder has to know the size beforehand, so its pictures are made that
+        // size, whatever the camera sends.
+        if !monitor.stored
+            && kind == "decode_ffmpeg"
+            && any_node(node, &|n| n["kind"] == "encode_ffmpeg")
+        {
+            let (width, height) = main.unwrap_or_else(|| {
+                tracing::warn!(
+                    "monitor {} has privacy zones and no known size, so it is recorded at \
+                     1920x1080. Set its width and height to the camera's",
+                    monitor.monitor_id
+                );
+                (1920, 1080)
+            });
+            set_cfg(
+                node,
+                "scale",
+                json!(format!("{}x{}", width & !1, height & !1)),
+            );
+        }
         let size = match kind.as_str() {
             "decode_ffmpeg" => decoded(node, main, streams),
             _ => size,
         };
         let children = node.get_mut("children").and_then(Value::as_array_mut);
         for child in children.into_iter().flatten() {
-            walk(child, size, main, streams, monitor);
+            walk(child, size, main, streams, own_size, monitor);
         }
     }
 
@@ -631,9 +705,10 @@ pub fn fill_monitor_frame(doc: &mut Value, monitor: &MonitorFrame) {
         .pointer("/plugins/0/cfg/streams")
         .and_then(Value::as_array)
         .map_or(1, Vec::len);
+    let own_size = !any_node(&doc["plugins"][0], &|n| n["kind"] == "review_export");
     let plugins = doc.get_mut("plugins").and_then(Value::as_array_mut);
     for node in plugins.into_iter().flatten() {
-        walk(node, main, main, streams, monitor);
+        walk(node, main, main, streams, own_size, monitor);
     }
 }
 
@@ -702,6 +777,12 @@ pub fn monitor_processing_graph(
     {
         settings.insert("stream_filter".into(), json!([SUB_STREAM]));
     }
+    if sub_stream && wants_sub_stream(&generated, false) {
+        let nodes = graph["plugins"].as_array_mut().into_iter().flatten();
+        for node in nodes.filter(|node| is_detectors_decoder(node)) {
+            set_cfg(node, "stream_filter", json!([SUB_STREAM]));
+        }
+    }
     set_detection(&mut graph, &settings);
     if let Some(outliner) = &detection.outliner {
         outline_objects(&mut graph, outliner, json!({ "$model": outliner.name }));
@@ -753,19 +834,72 @@ pub fn compose_pipeline(
     // The recorder is composed from the monitor's settings, never stored.
     // `StoreMode::None` records nothing — omit the store node.
     if mode.records() {
-        nodes.push(build_store_node(monitor_id, cfg, mode, events_root));
+        let store = build_store_node(monitor_id, cfg, mode, events_root, &nodes);
+        nodes.push(store);
     }
 
     let capture = build_capture_node(source_url, username, password, &cfg.rtsp_transport, nodes);
     Some(pipeline_doc(monitor_id, capture))
 }
 
+/// Whether `node`, or a stage below it, listens for all of AudioSet's sounds.
+fn names_every_sound(node: &Value) -> bool {
+    let file = node["cfg"]["model_path"].as_str().map(Path::new);
+    let model = file.filter(|_| node["kind"] == "audio_detect");
+    model.is_some_and(|file| super::onnx_info::read(file).sound.is_some())
+        || node["children"]
+            .as_array()
+            .is_some_and(|nodes| nodes.iter().any(names_every_sound))
+}
+
+/// What the recorder records on beside a stage that names every sound. Such a
+/// stage always hears something, a passing car or a breeze, so the sounds don't
+/// count by themselves. An `analytics_rules` rule says which ones do. Unless
+/// the configuration says otherwise.
+fn sound_triggers(cfg: &PipelineConfig) -> Vec<String> {
+    let mut types = cfg.trigger_types.clone();
+    if types == PipelineConfig::default().trigger_types {
+        for kind in types.iter_mut().filter(|kind| *kind == "audio_event") {
+            *kind = "analytics".into();
+        }
+    }
+    types
+}
+
+/// The id of the `motion_gate` zm-api puts above its own detector, and how it
+/// knows that one again in a stored graph.
+const DETECTOR_GATE: &str = "detector_gate";
+
+fn is_detector_gate(node: &Value) -> bool {
+    node["kind"] == "motion_gate" && node["id"] == DETECTOR_GATE
+}
+
+/// Whether `node`, or a stage below it, passes `test`.
+fn any_node(node: &Value, test: &dyn Fn(&Value) -> bool) -> bool {
+    let children = node["children"].as_array();
+    test(node) || children.is_some_and(|nodes| nodes.iter().any(|n| any_node(n, test)))
+}
+
+/// Whether nothing but the detector's own gate reports motion. It reports every
+/// movement it lets through, which is no reason to record.
+fn only_the_gate_moves(nodes: &[Value]) -> bool {
+    let reports = |node: &Value| {
+        let kinds = ["motion_gate", "motion_pixel_diff", "motion_hybrid"];
+        kinds.iter().any(|kind| node["kind"] == *kind) && !is_detector_gate(node)
+            || cfg_value(node, "motion_events") == Some(&json!(true))
+    };
+    nodes.iter().any(|n| any_node(n, &is_detector_gate))
+        && !nodes.iter().any(|n| any_node(n, &reports))
+}
+
 /// Build the merged `store` recorder node for the monitor's recording mode.
+/// `nodes`: the stages beside it, whose events start a recording.
 fn build_store_node(
     monitor_id: u32,
     cfg: &PipelineConfig,
     mode: StoreMode,
     events_root: &Path,
+    nodes: &[Value],
 ) -> Value {
     let mut store_cfg = json!({
         "mode": mode.as_str(),
@@ -780,7 +914,15 @@ fn build_store_node(
         store_cfg["pre_roll_sec"] = json!(cfg.pre_roll_sec);
         store_cfg["post_roll_sec"] = json!(cfg.post_roll_sec);
         store_cfg["max_buffer_sec"] = json!(cfg.max_buffer_sec);
-        store_cfg["trigger_types"] = json!(cfg.trigger_types);
+        let mut types = if nodes.iter().any(names_every_sound) {
+            sound_triggers(cfg)
+        } else {
+            cfg.trigger_types.clone()
+        };
+        if only_the_gate_moves(nodes) {
+            types.retain(|kind| kind != "motion");
+        }
+        store_cfg["trigger_types"] = json!(types);
     }
     json!({
         "id": "record",
@@ -813,6 +955,9 @@ fn build_capture_node(
 pub(super) const MAIN_STREAM: u64 = 0;
 /// The monitor's `SecondPath`.
 const SUB_STREAM: u64 = 1;
+/// The masked picture of a monitor with privacy zones, encoded again. It has a
+/// number of its own because the camera's stream comes with other codec data.
+const MASKED_STREAM: u64 = 100;
 
 fn stream_json(id: u64, url: &str, username: &str, password: &str, transport: &str) -> Value {
     let mut stream = json!({
@@ -840,13 +985,7 @@ fn stream_json(id: u64, url: &str, username: &str, password: &str, transport: &s
 /// stream only if one of its nodes asks for it with `stream_filter`. So does a
 /// generated pipeline whose detector was given a stream.
 pub fn wants_sub_stream(doc: &Value, stored: bool) -> bool {
-    fn any(node: &Value, test: &dyn Fn(&Value) -> bool) -> bool {
-        test(node)
-            || node
-                .get("children")
-                .and_then(Value::as_array)
-                .is_some_and(|c| c.iter().any(|n| any(n, test)))
-    }
+    use any_node as any;
     let names_it = |node: &Value| {
         cfg_value(node, "stream_filter")
             .and_then(Value::as_array)
@@ -859,13 +998,14 @@ pub fn wants_sub_stream(doc: &Value, stored: bool) -> bool {
         return any(capture, &names_it);
     }
     let takes_it = |node: &Value| {
-        node["kind"] == "decode_detect"
+        (node["kind"] == "decode_detect" || is_detectors_decoder(node))
             && (names_it(node)
                 || cfg_value(node, "stream_filter")
                     .and_then(Value::as_array)
                     .is_none_or(Vec::is_empty))
     };
-    any(capture, &takes_it) && !has_kind(capture, "decode_ffmpeg")
+    let decodes = |node: &Value| node["kind"] == "decode_ffmpeg" && !is_detectors_decoder(node);
+    any(capture, &takes_it) && !any(capture, &decodes)
 }
 
 /// The monitor's `SecondPath`, if a worker can open it as a second stream. Only
@@ -1057,7 +1197,13 @@ pub fn set_detection(doc: &mut Value, settings: &super::detection::Settings) {
     fn walk(node: &mut Value, settings: &super::detection::Settings) {
         let kind = node["kind"].as_str().unwrap_or_default().to_string();
         for (key, value) in settings {
-            if super::detection::applies(&kind, key) {
+            if key == "roi_motion" && kind != "decode_detect" {
+                // Whether to look only when something moves, which here is up to
+                // the stage above the detector.
+                if is_detector_gate(node) {
+                    set_cfg(node, "gate", value.clone());
+                }
+            } else if super::detection::applies(&kind, key) {
                 set_cfg(node, key, value.clone());
             }
         }
@@ -1209,16 +1355,70 @@ fn build_privacy_mask_node(privacy: PrivacyMask, children: Vec<Value>) -> Value 
     })
 }
 
-/// Build the **transcode** pipeline used when a monitor has `Privacy` zones:
-/// `capture → decode_ffmpeg → privacy_mask → { detect_onnx, encode_ffmpeg →
-/// store }`. The mask is applied to decoded frames, so it reaches detection,
-/// live, and (via re-encode) the stored clip — unlike the passthrough default,
-/// which records the unmasked compressed capture. This costs a per-camera decode
-/// + re-encode.
-///
-/// NOTE: this is the intended topology; end-to-end verification against a camera
-/// with privacy zones (and the zm-next `encode_ffmpeg → store` path) is still
-/// required — see `docs/ZMNEXT_PROVISIONING_PLAN.md`, Phase 4.
+/// `detect_onnx`'s name for the hardware `decode_detect` calls `hw`. It has no
+/// `auto`, and loads no model when it is told to use a GPU that isn't there.
+fn execution_provider(hw: &str, gpu_works: impl FnOnce() -> bool) -> &'static str {
+    match hw {
+        "auto" if cfg!(target_os = "macos") => "coreml",
+        "auto" if gpu_works() => "cuda",
+        "cuda" => "cuda",
+        "metal" => "coreml",
+        "openvino" => "openvino",
+        _ => "cpu",
+    }
+}
+
+/// The detector as stages of its own, where `decode_detect` can't be used:
+/// `decode_ffmpeg → (privacy_mask →) motion_gate → detect_onnx`. The gate keeps
+/// the detector idle on a still picture. While something moves, the detector
+/// takes the newest picture each time it is ready and the rest are dropped. On a
+/// processor it has one thread, so a camera never takes much more than one core.
+/// OpenVINO looks at more pictures there, but on every core, and zm-next can't
+/// limit it, so that is only for who asks for it with `detect_hw`.
+/// [`fill_monitor_frame`] sets the size of the pictures.
+fn software_detector(cfg: &PipelineConfig, privacy: Option<PrivacyMask>) -> Value {
+    let hw = match cfg.detect_hw.as_str() {
+        // The server doesn't have the GPU it names.
+        hw if cfg.software_detect && hw != "openvino" => "cpu",
+        hw => hw,
+    };
+    let gpu_works = || crate::configure::zmnext::nvidia_gpu_works(0);
+    let mut detect_cfg = json!({
+        "model_path": cfg.model_path.to_string_lossy(),
+        "ep": execution_provider(hw, gpu_works),
+    });
+    if cfg.software_detect && hw == "openvino" {
+        detect_cfg["openvino_device"] = json!("CPU");
+    }
+    let gate = json!({
+        "id": DETECTOR_GATE,
+        "kind": "motion_gate",
+        "cfg": { "gate": true },
+        "queue_depth": 2,
+        "children": [{
+            "id": "detect",
+            "kind": "detect_onnx",
+            "cfg": detect_cfg,
+            "queue_depth": 1,
+        }],
+    });
+    json!({
+        "id": "decode_detector",
+        "kind": "decode_ffmpeg",
+        "cfg": { "output_format": "rgb24" },
+        "queue_depth": 4,
+        "children": [match privacy {
+            Some(privacy) => build_privacy_mask_node(privacy, vec![gate]),
+            None => gate,
+        }],
+    })
+}
+
+/// Build the pipeline of a monitor with `Privacy` zones, in two branches below the
+/// capture: the detector ([`software_detector`]), and the recording, which has to
+/// be encoded again from masked pictures: `decode_ffmpeg → privacy_mask →
+/// encode_ffmpeg → store`. Each decodes for itself, because `detect_onnx` takes
+/// small rgb24 pictures and the encoder yuv420p ones of full size.
 #[allow(clippy::too_many_arguments)]
 fn build_privacy_transcode_pipeline(
     monitor_id: u32,
@@ -1231,49 +1431,43 @@ fn build_privacy_transcode_pipeline(
     privacy: PrivacyMask,
     analysis: Analysis,
 ) -> Value {
-    // Detector on the masked decoded frames (separate detect_onnx, since decode is
-    // already done by decode_ffmpeg rather than the fused decode_detect).
-    let detect = json!({
-        "id": "detect",
-        "kind": "detect_onnx",
-        "cfg": {
-            "model_path": cfg.model_path.to_string_lossy(),
-            "ep": cfg.detect_hw,
-            "conf_threshold": cfg.detect_conf_threshold,
-            "input_size": cfg.detect_input_size,
-        },
-        "queue_depth": 2,
-    });
-    // Re-encode the masked frames, then record the encoded stream. The encode
-    // exists only to feed the recorder, so when `StoreMode::None` records
-    // nothing we drop the encode→store branch and keep just the masked detector.
-    let mut masked_children = Vec::new();
+    let mut children = Vec::new();
     if analysis != Analysis::Off {
-        masked_children.push(detect);
+        // The detector's pictures are not of the camera's size, so pixels of the
+        // camera's picture would mask the wrong part of them.
+        if privacy.percent {
+            children.push(software_detector(cfg, Some(privacy.clone())));
+        } else {
+            tracing::error!(
+                "monitor {monitor_id} detects nothing: its privacy zones are in pixels and the \
+                 size of its picture isn't known. Set the monitor's width and height"
+            );
+        }
     }
     if mode.records() {
-        masked_children.push(json!({
+        let mut store = build_store_node(monitor_id, cfg, mode, events_root, &children);
+        store["cfg"]["stream_filter"] = json!([MASKED_STREAM]);
+        let encode = json!({
             "id": "encode",
             "kind": "encode_ffmpeg",
-            "cfg": { "codec": "h264", "hwaccel": "none" },
+            "cfg": { "codec": "h264", "hwaccel": "none", "output_stream_id": MASKED_STREAM },
             "queue_depth": 8,
-            "children": [ build_store_node(monitor_id, cfg, mode, events_root) ],
+            "children": [store],
+        });
+        children.push(json!({
+            "id": "decode",
+            "kind": "decode_ffmpeg",
+            "cfg": { "output_format": "yuv420p" },
+            "queue_depth": 8,
+            "children": [build_privacy_mask_node(privacy, vec![encode])],
         }));
     }
-    let privacy_node = build_privacy_mask_node(privacy, masked_children);
-    let decode = json!({
-        "id": "decode",
-        "kind": "decode_ffmpeg",
-        "cfg": { "output_format": "yuv420p" },
-        "queue_depth": 8,
-        "children": [ privacy_node ],
-    });
     let capture = build_capture_node(
         source_url,
         username,
         password,
         &cfg.rtsp_transport,
-        vec![decode],
+        children,
     );
     pipeline_doc(monitor_id, capture)
 }
@@ -1379,6 +1573,306 @@ mod tests {
         assert_eq!(
             detect["cfg"]["infer_endpoint"],
             "/run/zm/zm_infer_gpu0.sock"
+        );
+    }
+
+    #[test]
+    fn hardware_goes_by_detect_onnxs_names() {
+        let own = ["cpu", "coreml", "cuda", "dml", "directml", "openvino"];
+        for hw in [
+            "auto", "cpu", "cuda", "metal", "vaapi", "vulkan", "openvino",
+        ] {
+            assert!(own.contains(&execution_provider(hw, || true)), "{hw}");
+        }
+        let auto = |works| execution_provider("auto", || works);
+        if cfg!(target_os = "macos") {
+            assert_eq!(auto(false), "coreml");
+        } else {
+            assert_eq!((auto(true), auto(false)), ("cuda", "cpu"));
+        }
+    }
+
+    fn on_processor() -> PipelineConfig {
+        PipelineConfig {
+            detect_hw: "cpu".into(),
+            software_detect: true,
+            ..test_cfg()
+        }
+    }
+
+    fn made(cfg: &PipelineConfig, zones: &[ZoneSpec], analysis: Analysis) -> Value {
+        generate_pipeline(
+            7,
+            "rtsp://cam/main",
+            "",
+            "",
+            zones,
+            cfg,
+            StoreMode::Event,
+            Path::new("/tmp/events"),
+            analysis,
+        )
+    }
+
+    fn find<'a>(node: &'a Value, kind: &str) -> Option<&'a Value> {
+        if node["kind"] == kind {
+            return Some(node);
+        }
+        let below = ["plugins", "children"].into_iter();
+        below
+            .flat_map(|key| node[key].as_array().into_iter().flatten())
+            .find_map(|n| find(n, kind))
+    }
+
+    /// `decode_detect` needs a GPU. Without one zm-next has to decode the video
+    /// and look at the pictures in stages of their own.
+    #[test]
+    fn a_server_without_a_gpu_detects_in_software() {
+        let mut doc = made(&on_processor(), &[], Analysis::Detect);
+        fill_monitor_frame(&mut doc, &frame(1920, 1080, false));
+        assert!(!has_kind(&doc["plugins"][0], "decode_detect"), "{doc}");
+        let decode = &doc["plugins"][0]["children"][0];
+        assert_eq!(decode["kind"], "decode_ffmpeg");
+        assert_eq!(decode["cfg"]["output_format"], "rgb24");
+        assert_eq!(decode["cfg"]["scale"], "640x360", "what the model looks at");
+        let gate = &decode["children"][0];
+        assert_eq!(gate["kind"], "motion_gate");
+        let detect = &gate["children"][0];
+        assert_eq!(detect["kind"], "detect_onnx");
+        assert_eq!(detect["cfg"]["ep"], "cpu");
+        assert_eq!(detect["queue_depth"], 1, "it only looks at the newest one");
+        for stage in [gate, detect] {
+            assert_eq!(stage["cfg"]["frame_width"], 640);
+            assert_eq!(stage["cfg"]["frame_height"], 360);
+        }
+        assert_eq!(doc["plugins"][0]["children"][1]["kind"], "store");
+        assert!(!has_kind(
+            &made(&on_processor(), &[], Analysis::Off),
+            "motion_gate"
+        ));
+    }
+
+    #[test]
+    fn openvino_is_used_where_it_is_asked_for() {
+        let ep = |hw: &str, software_detect| {
+            let cfg = PipelineConfig {
+                detect_hw: hw.into(),
+                software_detect,
+                ..test_cfg()
+            };
+            let detect = made(&cfg, &[privacy_zone()], Analysis::Detect);
+            let cfg = find(&detect, "detect_onnx").unwrap()["cfg"].clone();
+            (cfg["ep"].clone(), cfg["openvino_device"].clone())
+        };
+        assert_eq!(ep("openvino", true), (json!("openvino"), json!("CPU")));
+        // zm-next's own default, an Intel GPU.
+        assert_eq!(ep("openvino", false), (json!("openvino"), Value::Null));
+        for hw in ["auto", "cpu", "cuda", "vaapi"] {
+            assert_eq!(ep(hw, true), (json!("cpu"), Value::Null), "{hw}");
+        }
+    }
+
+    /// The gate only spares the detector. Its own events are no reason to record.
+    #[test]
+    fn the_detectors_motion_gate_does_not_record() {
+        let types = |doc: &Value| find(doc, "store").unwrap()["cfg"]["trigger_types"].clone();
+        let without = json!(["detection", "audio_event", "tracked_detection"]);
+        let doc = made(&on_processor(), &[], Analysis::Detect);
+        assert_eq!(types(&doc), without);
+        let masked = made(&test_cfg(), &[privacy_zone()], Analysis::Detect);
+        assert_eq!(types(&masked), without);
+        assert_eq!(
+            types(&made(&test_cfg(), &[], Analysis::Detect)),
+            json!(test_cfg().trigger_types)
+        );
+
+        // Storing the graph changes nothing. Somebody's own gate still counts.
+        let stored = |graph: &Value| {
+            let cfg = on_processor();
+            compose_pipeline(
+                7,
+                "rtsp://c",
+                "",
+                "",
+                graph,
+                &[],
+                &cfg,
+                StoreMode::Event,
+                Path::new("/e"),
+            )
+            .unwrap()
+        };
+        let mut graph = default_processing_graph(&on_processor(), Analysis::Detect);
+        assert_eq!(types(&stored(&graph)), without);
+        graph["plugins"][0]["children"][0]["id"] = json!("mine");
+        assert_eq!(types(&stored(&graph)), json!(test_cfg().trigger_types));
+    }
+
+    #[test]
+    fn the_software_detector_can_be_stored() {
+        let cfg = on_processor();
+        let graph = default_processing_graph(&cfg, Analysis::Detect);
+        crate::service::zmnext::graph::validate_graph(&graph).unwrap();
+        let mut doc = compose_pipeline(
+            7,
+            "rtsp://cam/main",
+            "",
+            "",
+            &graph,
+            &[],
+            &cfg,
+            StoreMode::Event,
+            Path::new("/tmp/events"),
+        )
+        .unwrap();
+        find(&doc, "detect_onnx").unwrap();
+        let mut direct = made(&cfg, &[], Analysis::Detect);
+        for (doc, stored) in [(&mut doc, true), (&mut direct, false)] {
+            set_detection(
+                doc,
+                &super::super::detection::Settings::from_iter([("model_path".into(), json!("m"))]),
+            );
+            fill_monitor_frame(doc, &frame(1280, 960, stored));
+        }
+        assert_eq!(doc, direct);
+        assert_eq!(
+            find(&doc, "decode_ffmpeg").unwrap()["cfg"]["scale"],
+            "640x480"
+        );
+    }
+
+    #[test]
+    fn the_detectors_pictures_keep_the_cameras_shape() {
+        assert_eq!(detector_picture(Some((1920, 1080)), 640), (640, 360));
+        assert_eq!(detector_picture(Some((1080, 1920)), 640), (360, 640));
+        assert_eq!(detector_picture(Some((2560, 1920)), 416), (416, 312));
+        assert_eq!(detector_picture(Some((2688, 1520)), 640), (640, 362));
+        assert_eq!(detector_picture(Some((352, 240)), 640), (352, 240));
+        assert_eq!(detector_picture(None, 640), (640, 360), "not known yet");
+    }
+
+    fn privacy_zone() -> ZoneSpec {
+        zone_specs_from_models(
+            &[zone_model(
+                Units::Percent,
+                ZoneType::Privacy,
+                "0,0 50,0 50,50",
+            )],
+            1920,
+            1080,
+        )
+        .remove(0)
+    }
+
+    /// `detect_onnx` takes rgb24 pictures of the size it is told, no others.
+    #[test]
+    fn a_monitor_with_privacy_zones_detects_in_masked_pictures() {
+        let mut doc = made(&test_cfg(), &[privacy_zone()], Analysis::Detect);
+        fill_monitor_frame(&mut doc, &frame(1920, 1080, false));
+        let branches = doc["plugins"][0]["children"].as_array().unwrap();
+        let [detecting, recording] = &branches[..] else {
+            panic!("{doc}")
+        };
+        assert_eq!(detecting["cfg"]["output_format"], "rgb24");
+        assert_eq!(detecting["cfg"]["scale"], "640x360");
+        let mask = &detecting["children"][0];
+        assert_eq!(mask["kind"], "privacy_mask", "before anything looks at it");
+        assert_eq!(mask["cfg"]["units"], "percent");
+        let detect = find(mask, "detect_onnx").unwrap();
+        assert_eq!(detect["cfg"]["frame_width"], 640);
+        assert_eq!(recording["children"][0]["cfg"], mask["cfg"]);
+        assert!(find(recording, "detect_onnx").is_none());
+
+        // Pixels of a picture whose size nobody knows can't be placed on another.
+        let lost = zone_specs_from_models(
+            &[zone_model(
+                Units::Pixels,
+                ZoneType::Privacy,
+                "0,0 960,0 960,540",
+            )],
+            0,
+            0,
+        );
+        let doc = made(&test_cfg(), &lost, Analysis::Detect);
+        assert!(find(&doc, "detect_onnx").is_none(), "{doc}");
+        assert!(find(&doc, "store").is_some(), "{doc}");
+    }
+
+    /// The encoder makes nothing until it is told the size of its pictures, and
+    /// announces its video beside the camera's.
+    #[test]
+    fn the_masked_recording_has_a_size_and_a_stream_of_its_own() {
+        let recorded = |width, height| {
+            let mut doc = made(&test_cfg(), &[privacy_zone()], Analysis::Detect);
+            fill_monitor_frame(&mut doc, &frame(width, height, false));
+            let decode = doc["plugins"][0]["children"][1].clone();
+            let encode = find(&decode, "encode_ffmpeg").unwrap()["cfg"].clone();
+            let store = find(&decode, "store").unwrap()["cfg"].clone();
+            assert_eq!(store["stream_filter"], json!([encode["output_stream_id"]]));
+            assert!(![0, 1].contains(&encode["output_stream_id"].as_u64().unwrap()));
+            assert_eq!(decode["cfg"]["output_format"], "yuv420p");
+            let size = format!("{}x{}", encode["frame_width"], encode["frame_height"]);
+            assert_eq!(decode["cfg"]["scale"], size);
+            size
+        };
+        assert_eq!(recorded(2688, 1520), "2688x1520");
+        assert_eq!(recorded(1279, 719), "1278x718", "yuv420p needs even sides");
+        assert_eq!(recorded(0, 0), "1920x1080", "not known");
+        let plain = made(&test_cfg(), &[], Analysis::Detect);
+        assert_eq!(
+            find(&plain, "store").unwrap()["cfg"]["stream_filter"],
+            json!([0])
+        );
+    }
+
+    #[test]
+    fn the_software_detector_looks_at_the_sub_stream() {
+        let cfg = on_processor();
+        let wants =
+            |zones: &[ZoneSpec], analysis| wants_sub_stream(&made(&cfg, zones, analysis), false);
+        assert!(wants(&[], Analysis::Detect));
+        assert!(!wants(&[], Analysis::Synopsis));
+        assert!(!wants(&[privacy_zone()], Analysis::Detect));
+    }
+
+    #[test]
+    fn looking_at_every_picture_opens_the_gate() {
+        let mut doc = made(&on_processor(), &[], Analysis::Detect);
+        let all =
+            super::super::detection::Settings::from_iter([("roi_motion".into(), json!(false))]);
+        set_detection(&mut doc, &all);
+        assert_eq!(find(&doc, "motion_gate").unwrap()["cfg"]["gate"], false);
+        assert!(find(&doc, "detect_onnx").unwrap()["cfg"]
+            .get("roi_motion")
+            .is_none());
+    }
+
+    /// A sound model that names everything would have the recorder run all day.
+    #[test]
+    fn a_model_of_every_sound_records_on_the_rules_and_not_on_each_sound() {
+        use super::super::onnx_info::fake;
+        let dir = tempfile::tempdir().unwrap();
+        for (name, bytes) in [("ced", fake::ced()), ("own", fake::yolox(640))] {
+            std::fs::write(dir.path().join(name), bytes).unwrap();
+        }
+        let triggers = |cfg: &PipelineConfig, model: &str, mode| {
+            let sound = json!({"kind": "audio_detect",
+                "cfg": {"model_path": dir.path().join(model)}});
+            let graph = json!({"plugins": [{"kind": "tracker", "children": [sound]}]});
+            let doc = compose_pipeline(1, "", "", "", &graph, &[], cfg, mode, Path::new("/e"));
+            doc.unwrap()["plugins"][0]["children"][1]["cfg"]["trigger_types"].clone()
+        };
+        let mut cfg = test_cfg();
+        let rules = json!(["detection", "motion", "analytics", "tracked_detection"]);
+        assert_eq!(triggers(&cfg, "ced", StoreMode::Event), rules);
+        assert_eq!(triggers(&cfg, "ced", StoreMode::Continuous), Value::Null);
+        // One that was made for a few sounds.
+        let usual = json!(cfg.trigger_types);
+        assert_eq!(triggers(&cfg, "own", StoreMode::Event), usual);
+        cfg.trigger_types = vec!["audio_event".into()];
+        assert_eq!(
+            triggers(&cfg, "ced", StoreMode::Event),
+            json!(["audio_event"])
         );
     }
 
@@ -1983,6 +2477,7 @@ mod tests {
                 input_size: Some(320),
                 class_names,
                 outlines: true,
+                ..Default::default()
             },
             same_classes,
         }
@@ -2517,8 +3012,8 @@ mod tests {
                 zm_type: "Privacy".to_string(),
                 min_pixel_threshold: None,
                 max_pixel_threshold: None,
-                percent: false,
-                percent_coords: None,
+                percent: true,
+                percent_coords: Some("10,10 50,10 50,50 10,50".to_string()),
                 ..Default::default()
             },
         ];
@@ -2533,9 +3028,11 @@ mod tests {
             Path::new("/e"),
             Analysis::Detect,
         );
-        // capture -> decode_ffmpeg -> privacy_mask -> { detect_onnx, encode -> store }
+        // capture -> { decode -> privacy_mask -> gate -> detect_onnx,
+        //              decode -> privacy_mask -> encode -> store }
         let capture = &p["plugins"][0];
-        let decode = &capture["children"][0];
+        assert!(find(&capture["children"][0], "detect_onnx").is_some());
+        let decode = &capture["children"][1];
         assert_eq!(decode["kind"], "decode_ffmpeg");
         let privacy = &decode["children"][0];
         assert_eq!(privacy["kind"], "privacy_mask");
@@ -2544,11 +3041,6 @@ mod tests {
         assert_eq!(regions.len(), 1);
         assert_eq!(regions[0][0], json!([10, 10]));
         let pchildren = privacy["children"].as_array().unwrap();
-        let kinds: Vec<&str> = pchildren
-            .iter()
-            .map(|c| c["kind"].as_str().unwrap())
-            .collect();
-        assert!(kinds.contains(&"detect_onnx"), "kinds: {kinds:?}");
         let encode = pchildren
             .iter()
             .find(|c| c["kind"] == "encode_ffmpeg")

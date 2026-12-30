@@ -2544,6 +2544,15 @@ impl DaemonManager {
             pipeline::inject_shared_inference(&mut value, &endpoint, si.gpu_id);
         }
 
+        // A running worker's own schemas count for a configure (see
+        // `monitor_pipeline::apply_to_worker`).
+        if !configure_form {
+            let schemas = crate::service::zmnext::installed::schemas(&self.zmcore_binary(rt));
+            for what in crate::service::zmnext::fit::leave_out_unknown(&mut value, &schemas) {
+                warn!("monitor {monitor_id}: the installed zm-next doesn't have {what}; left out");
+            }
+        }
+
         if configure_form {
             let camera = crate::service::zmnext::control::split_camera_credentials(&mut value);
             graph_secrets.extend(camera);
@@ -2579,6 +2588,7 @@ impl DaemonManager {
         models.name_paths(&mut graph);
         rules::validate_graph(&graph)?;
         models.resolve(&mut graph)?;
+        crate::service::zmnext::models::fill_settings(&mut graph);
         self.graph_secrets(monitor_id, rt, graph, resolve_secrets)
             .await
             .map_err(|e| format!("its secrets can't be loaded: {e}"))
