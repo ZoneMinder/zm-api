@@ -255,5 +255,6 @@ pub async fn record_privacy(
     State(state): State<AppState>,
     Json(req): Json<PrivacyRequest>,
 ) -> AppResult<Json<PrivacyResponse>> {
+    crate::service::audit_log::note("accept", req.accept);
     Ok(Json(svc::record_privacy(&state, req.accept).await?))
 }

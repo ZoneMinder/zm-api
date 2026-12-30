@@ -171,6 +171,7 @@ impl AppServer {
             tokio::spawn(crate::service::media_jobs::worker(self.state.clone()));
         }
         let rtsp_state = self.state.clone();
+        let audit_log = self.state.audit_log.clone();
         let router = create_router_app(self.state);
 
         // One shutdown signal, observed by the HTTP drain and by the daemon
@@ -360,6 +361,12 @@ impl AppServer {
             Ok(())
         }
         .await;
+
+        // No more requests, so no more entries from them. Before the daemons,
+        // which may use up the rest of the time systemd allows.
+        if let Some(log) = audit_log {
+            log.flush(Duration::from_secs(3)).await;
+        }
 
         // Always runs — drain managed daemons cleanly, whatever the outcome.
         // After a signal the stop wave above is already under way and this

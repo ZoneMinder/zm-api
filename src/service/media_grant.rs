@@ -45,6 +45,11 @@ impl MediaGrant {
     pub fn scope(&self) -> MonitorScope {
         self.scope.clone()
     }
+
+    /// Whether this is a link to one thing, rather than a media token.
+    pub fn is_link(&self) -> bool {
+        self.link.is_some()
+    }
 }
 
 fn only(monitor_id: u32) -> MonitorScope {
