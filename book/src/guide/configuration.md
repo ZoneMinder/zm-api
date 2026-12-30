@@ -38,6 +38,7 @@ Restart the service after editing.
 | `APP_SERVER__PORT` | Default 8080 |
 | `APP_SERVER__SESSION_MAX_DAYS` | Default 30. Days after a login that its tokens can be refreshed |
 | `APP_SERVER__ALLOW_STOCK_PASSWORD` | Default `false`: `admin` / `admin` works only from the server itself. See [Authentication](authentication.md#the-default-password) |
+| `APP_AUDIT_LOG__RETENTION_DAYS` | Default 365. Days that audit entries are kept. See [Audit log](audit-log.md) |
 | `RUST_LOG` | `info`, or per-module: `info,zm-api::streaming=debug` |
 | `APP_SERVER__MIDDLEWARE__TRUST_PROXY_HEADERS` | `true` only behind a trusted proxy |
 

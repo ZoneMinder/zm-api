@@ -4,6 +4,7 @@ use sea_orm::{
 };
 
 pub mod ai;
+pub mod audit_log;
 pub mod config;
 pub mod control_presets;
 pub mod controls;

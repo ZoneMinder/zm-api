@@ -13,6 +13,7 @@ use self::{
     synopsis::SynopsisConfig, web::WebConfig, zmnext::ZmNextConfig,
 };
 
+pub mod audit_log;
 pub mod cluster;
 pub mod daemon;
 pub mod db;
@@ -67,6 +68,9 @@ pub struct AppConfig {
     /// Multi-server installs: reaching the zm-api on the other servers.
     #[serde(default)]
     pub cluster: cluster::ClusterConfig,
+    /// The record of who did what.
+    #[serde(default)]
+    pub audit_log: audit_log::AuditLogConfig,
 }
 
 impl AppConfig {

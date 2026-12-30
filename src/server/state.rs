@@ -74,6 +74,8 @@ pub struct AppState {
     /// Multi-server installs: which server owns a monitor, and the client
     /// for relaying its requests there.
     pub cluster: Arc<crate::cluster::Cluster>,
+    /// The record of who did what. `None` when it is switched off.
+    pub audit_log: Option<Arc<crate::service::audit_log::AuditLog>>,
 }
 
 /// How long a request to another service (the search models, telemetry) may
@@ -289,6 +291,23 @@ impl AppState {
             }
         }
 
+        // Before anything that writes to it. A database that is behind has no
+        // table for it, and answers no requests either.
+        let mw = &config.server.middleware;
+        let audit_log = if schema_behind.is_none() {
+            crate::service::audit_log::AuditLog::start(
+                db.clone(),
+                &config.audit_log,
+                crate::util::rate_limit::IpKeyExtractor::new(
+                    mw.trust_proxy_headers,
+                    &mw.trusted_proxies,
+                ),
+                storage_server,
+            )
+        } else {
+            None
+        };
+
         // Automatic recording-disk cleanup. Bounds per-storage usage by
         // free-space floor / age / quota so the disk can't silently fill. Off
         // by default; never stored on AppState (no handlers need it).
@@ -298,7 +317,8 @@ impl AppState {
                     db.clone(),
                     config.retention.clone(),
                 )
-                .with_server_id(storage_server),
+                .with_server_id(storage_server)
+                .with_audit_log(audit_log.clone()),
             );
             Arc::clone(&svc).spawn();
             tracing::info!(
@@ -428,6 +448,7 @@ impl AppState {
             schema_behind,
             server_id: this_server.zoneminder_id,
             cluster,
+            audit_log,
             media_job_wake: Arc::new(tokio::sync::Notify::new()),
             event_hub: Default::default(),
             detection_hub,
@@ -487,6 +508,9 @@ impl AppState {
             schema_behind: None,
             server_id: None,
             cluster: std::sync::Arc::new(crate::cluster::Cluster::single()),
+            // Its reads and writes would use up a mock database's answers.
+            // A test that wants it sets it.
+            audit_log: None,
             media_job_wake: std::sync::Arc::new(tokio::sync::Notify::new()),
             event_hub: Default::default(),
             detection_hub,

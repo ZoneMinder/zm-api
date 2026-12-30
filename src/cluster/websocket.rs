@@ -138,7 +138,12 @@ pub(crate) async fn relay(
     };
     let label = peer.label();
     debug!("relaying a WebSocket to {label}");
-    Ok(upgrade.on_upgrade(move |client| pump(client, socket, label)))
+    let mut response = upgrade.on_upgrade(move |client| pump(client, socket, label));
+    // The owner recorded it, under its own server id.
+    response
+        .extensions_mut()
+        .insert(crate::service::audit_log::layer::Relayed);
+    Ok(response)
 }
 
 fn unreachable(peer: &Peer) -> AppError {

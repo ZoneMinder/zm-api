@@ -41,6 +41,7 @@ use tracing::{debug, info, warn};
 use crate::configure::retention::RetentionConfig;
 use crate::entity::{events, storage};
 use crate::repo::events::{IfArchived, Removal};
+use crate::service::audit_log::{Actor, AuditLog, Entry};
 
 /// Grace before the first pass after start, so the reaper never fires while
 /// volumes are still mounting or the database is still coming up (#104).
@@ -57,6 +58,7 @@ pub struct RetentionService {
     /// server holds files this host can't see, so it is left alone.
     this_server: Option<u32>,
     announced: crate::cluster::SkipLog,
+    audit_log: Option<Arc<AuditLog>>,
 }
 
 /// Outcome of reaping a single storage, for logging.
@@ -101,7 +103,14 @@ impl RetentionService {
             config,
             this_server: None,
             announced: Default::default(),
+            audit_log: None,
         }
+    }
+
+    /// Where to record what was deleted.
+    pub fn with_audit_log(mut self, log: Option<Arc<AuditLog>>) -> Self {
+        self.audit_log = log;
+        self
     }
 
     /// Record which `Servers` row is this host (`None` = single-server).
@@ -145,7 +154,11 @@ impl RetentionService {
                 continue;
             }
             let is_default = Some(st.id) == default_id;
-            match self.reap_storage(st, is_default).await {
+            let reaped = self.reap_storage(st, is_default).await;
+            if let Ok(stats) = &reaped {
+                self.record(st, stats);
+            }
+            match reaped {
                 Ok(stats) if stats.deleted > 0 => info!(
                     "retention: storage {} ({}) {} {} events / {:.2} GiB",
                     st.id,
@@ -163,6 +176,23 @@ impl RetentionService {
             }
         }
         Ok(())
+    }
+
+    /// One entry for each storage a pass deleted from. An entry for each event
+    /// would bury everything else.
+    fn record(&self, st: &storage::Model, stats: &ReapStats) {
+        let Some(log) = self.audit_log.as_ref() else {
+            return;
+        };
+        if stats.deleted == 0 || self.config.dry_run {
+            return;
+        }
+        let mut entry = Entry::new(Actor::Service("retention"), "event.expire", "storage")
+            .object(st.id)
+            .detail("events", stats.deleted)
+            .detail("bytes", stats.reclaimed);
+        entry.object_name = Some(st.name.clone());
+        log.record(entry);
     }
 
     /// Reap a single storage in isolation and report how many events were

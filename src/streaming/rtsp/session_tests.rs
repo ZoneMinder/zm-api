@@ -29,6 +29,7 @@ struct Fake {
     ttl: i64,
     /// The stream each `open` asked for.
     opened: Arc<Mutex<Vec<SourceStream>>>,
+    watching: Arc<Mutex<Vec<(u32, u32)>>>,
 }
 
 fn is_vcl(codec: VideoCodec, nal: &[u8]) -> bool {
@@ -62,6 +63,7 @@ impl Fake {
             reauth: Duration::from_secs(60),
             ttl: 3600,
             opened: Arc::default(),
+            watching: Arc::default(),
         };
         // zmc's stream socket, one NAL per packet, looping the fixture.
         let feed = fake.clone();
@@ -100,6 +102,10 @@ impl Fake {
 }
 
 impl Backend for Fake {
+    fn playing(&self, grant: &Grant, monitor_id: u32, _peer: &str) {
+        self.watching.lock().unwrap().push((grant.uid, monitor_id));
+    }
+
     async fn authorize(&self, token: &str, monitor_id: u32) -> Result<Grant, u16> {
         match (token, monitor_id) {
             ("good", 1) if self.valid.load(Ordering::SeqCst) => Ok(Grant {
@@ -189,9 +195,16 @@ async fn play(url: &str, frames: usize) -> ((u32, u32), Vec<bool>) {
 
 #[tokio::test]
 async fn retina_plays_h264() {
-    let port = start(Fake::new(VideoCodec::H264, H264)).await;
+    let fake = Fake::new(VideoCodec::H264, H264);
+    let watching = fake.watching.clone();
+    let port = start(fake).await;
     let (dims, keys) = play(&format!("rtsp://127.0.0.1:{port}/live/1?st=good"), 6).await;
     assert_eq!(dims, (64, 64));
+    assert_eq!(
+        *watching.lock().unwrap(),
+        [(7, 1)],
+        "who watched what, once"
+    );
     assert!(keys[0], "starts on the cached keyframe");
     assert!(keys.iter().skip(1).any(|k| *k), "later keyframes arrive");
 }

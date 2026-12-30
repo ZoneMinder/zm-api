@@ -58,6 +58,9 @@ pub trait Backend: Clone + Send + Sync + 'static {
         stream: SourceStream,
     ) -> impl Future<Output = Result<Media, u16>> + Send;
 
+    /// Someone started watching. `peer` is their address and port.
+    fn playing(&self, _grant: &Grant, _monitor_id: u32, _peer: &str) {}
+
     /// How often a playing stream's link is checked again.
     fn reauth_interval(&self) -> Duration {
         Duration::from_secs(60)
@@ -154,7 +157,11 @@ where
                 break;
             }
         };
+        let was_playing = conn.playing.is_some();
         let resp = conn.handle(&req).await;
+        if let (false, true, Some(bound)) = (was_playing, conn.playing.is_some(), &conn.bound) {
+            conn.backend.playing(&bound.grant, bound.monitor_id, &peer);
+        }
         if tx.send(resp.encode(req.header("CSeq"))).await.is_err() || conn.done {
             break;
         }

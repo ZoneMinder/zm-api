@@ -91,6 +91,7 @@ pub async fn clear_logs(
     params.validate().map_err(AppError::InvalidInputError)?;
     let deleted = crate::service::logs::delete(&state, &params).await?;
     info!("Cleared {deleted} log rows");
+    crate::service::audit_log::note("deleted", deleted);
     Ok(Json(crate::dto::response::MessageResponse::new(&format!(
         "Deleted {deleted} log entries"
     ))))

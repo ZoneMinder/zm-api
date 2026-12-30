@@ -28,6 +28,8 @@ being granted, so a `Groups:Edit` user cannot grant themselves more.
 
 A user created without a `system` level gets `None`.
 
+The [audit log](audit-log.md) is the one read that needs `System` at `Edit`.
+
 ## Discovering your own permissions
 
 `GET /api/v3/me` returns all eight columns and is **not** feature-gated, so it

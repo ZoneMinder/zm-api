@@ -345,6 +345,7 @@ pub async fn apply_state(
     Json(request): Json<ApplyStateRequest>,
 ) -> AppResult<Json<DaemonActionResponse>> {
     request.validate().map_err(AppError::InvalidInputError)?;
+    crate::service::audit_log::note_name(&request.state_name);
     let forwarded = parts.headers.contains_key(&FORWARDED_BY);
     if !forwarded && matches!(parse_target(parts.uri.query())?, Target::Server(_)) {
         return Err(AppError::BadRequestError(

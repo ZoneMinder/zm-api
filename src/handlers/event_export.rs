@@ -67,6 +67,7 @@ pub async fn export_events(
                  already running; try again when one finishes"
             ))
         })?;
+    crate::service::audit_log::note("event_ids", req.ids.clone());
     let exports = svc::prepare(&state, &scope, &req.ids).await?;
     let (writer, reader) = tokio::io::duplex(64 * 1024);
     let writer = StallGuard::new(writer, EXPORT_STALL);

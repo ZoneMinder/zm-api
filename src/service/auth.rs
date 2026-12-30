@@ -56,6 +56,7 @@ pub async fn login(
     client: Client,
 ) -> AppResult<TokenResponse> {
     info!("Login attempt for user: {}", req.username);
+    crate::service::audit_log::note_sign_in(&req.username);
     let user_opt = user::find_by_username_and_status(&state.db, &req.username, true).await?;
     // Pull the hash out before consuming user_opt — verify spends bcrypt's
     // wall-clock cost on the dummy hash when the user lookup missed, so the
