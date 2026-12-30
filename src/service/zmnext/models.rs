@@ -7,6 +7,9 @@
 //! {"kind": "detect_pose", "cfg": {"model_path": {"$model": "yolo-pose"}}}
 //! ```
 //!
+//! The detectors zm-next's download script writes can be named too, by their file
+//! names, once they are in the models directory.
+//!
 //! The path is put in when the pipeline is composed for the worker, so whoever
 //! may edit a monitor can't make the worker open a file of their choosing. The
 //! registry isn't taken at its word either, since ZoneMinder's own pages write
@@ -21,7 +24,7 @@
 
 use std::path::{Path, PathBuf};
 
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+use sea_orm::{EntityTrait, QueryOrder};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use utoipa::ToSchema;
@@ -59,6 +62,19 @@ const YOLOX_S: (&str, &str) = ("yolox_s", "yolox");
 const YOLO26N: (&str, &str) = ("yolo26n", "nms_free");
 const ON_GPU: Known = [D_FINE_S, YOLOX_S, D_FINE_N, YOLO26N];
 const ON_CPU: Known = [YOLOX_S, D_FINE_N, D_FINE_S, YOLO26N];
+
+/// The detectors a monitor can be given once they are in the models directory,
+/// registered or not: the files zm-next's `fetch_detectors.sh` writes, and
+/// YOLO26's.
+const FETCHED: &[&str] = &[
+    "d_fine_s",
+    "d_fine_n",
+    "yolox_s",
+    "yolox_tiny",
+    "rf_detr_small",
+    "rf_detr_nano",
+    "yolo26n",
+];
 
 /// Where the choice is kept, in `[zmnext.pipeline].dir`.
 const CHOICE_FILE: &str = "default-detector";
@@ -204,21 +220,40 @@ pub struct Models {
     dir: PathBuf,
     /// Enabled registry rows with a path: name, path.
     registered: Vec<(String, String)>,
+    /// The [`FETCHED`] ones that are there and that no registry row is about.
+    fetched: Vec<(String, String)>,
 }
 
 impl Models {
     pub async fn load(db: &sea_orm::DatabaseConnection, cfg: &PipelineConfig) -> AppResult<Self> {
         let rows = ai_models::Entity::find()
-            .filter(ai_models::Column::Enabled.eq(1))
             .order_by_asc(ai_models::Column::Name)
             .all(db)
             .await?;
-        Ok(Self::new(
-            cfg,
+        let (enabled, disabled): (Vec<_>, Vec<_>) = rows.into_iter().partition(|m| m.enabled == 1);
+        let named = |rows: Vec<ai_models::Model>| {
             rows.into_iter()
                 .filter_map(|m| Some((m.name, m.model_path.filter(|p| !p.is_empty())?)))
-                .collect(),
-        ))
+                .collect()
+        };
+        let mut models = Self::new(cfg, named(enabled));
+        models.find_fetched(&named(disabled));
+        Ok(models)
+    }
+
+    /// `disabled`: registry rows somebody switched off, and their files with them.
+    fn find_fetched(&mut self, disabled: &[(String, String)]) {
+        let taken: Vec<String> = (self.registered.iter().chain(disabled))
+            .filter_map(|(_, path)| inside(&self.dir, path).ok())
+            .collect();
+        self.fetched = FETCHED
+            .iter()
+            .filter_map(|stem| {
+                let name = format!("{stem}.onnx");
+                let path = inside(&self.dir, &name).ok()?;
+                (!taken.contains(&path)).then_some((name, path))
+            })
+            .collect();
     }
 
     pub(super) fn new(cfg: &PipelineConfig, registered: Vec<(String, String)>) -> Self {
@@ -226,12 +261,13 @@ impl Models {
             default: cfg.model_path.clone(),
             dir: cfg.models_dir(),
             registered,
+            fetched: Vec::new(),
         }
     }
 
     /// Turn the paths in a graph saved before they were refused into names: a
-    /// registered model's path becomes its name, and the configured model's is
-    /// left out, which means the same. Any other path stays, for
+    /// known model's path becomes its name, and the configured model's is left
+    /// out, which means the same. Any other path stays, for
     /// [`super::graph::validate_graph`] to refuse.
     pub fn name_paths(&self, graph: &mut Value) {
         for_each_cfg(graph, &mut |kind, cfg| {
@@ -245,7 +281,8 @@ impl Models {
                 {
                     return false;
                 }
-                if let Some((name, _)) = self.registered.iter().find(|(_, p)| p == path) {
+                let mut known = self.registered.iter().chain(&self.fetched);
+                if let Some((name, _)) = known.find(|(_, p)| p == path) {
                     *value = json!({ "$model": name });
                 }
                 true
@@ -297,11 +334,12 @@ impl Models {
     }
 
     /// The models that can be used, by name, with their files: the registered
-    /// ones whose file is good, and the configured one.
+    /// ones whose file is good, the fetched ones, and the configured one.
     pub fn usable(&self) -> Vec<(String, PathBuf)> {
         let mut out: Vec<(String, PathBuf)> = self
             .registered
             .iter()
+            .chain(&self.fetched)
             .filter_map(|(name, path)| Some((name.clone(), inside(&self.dir, path).ok()?.into())))
             .collect();
         let default = self.default_name();
@@ -314,7 +352,8 @@ impl Models {
     /// The file of the model called `name`, or why it can't be used. The reason
     /// is for whoever chose it, so it doesn't mention the path.
     pub fn file(&self, name: &str) -> Result<String, String> {
-        let Some((_, path)) = self.registered.iter().find(|(n, _)| n == name) else {
+        let mut known = self.registered.iter().chain(&self.fetched);
+        let Some((_, path)) = known.find(|(n, _)| n == name) else {
             if name == self.default_name() {
                 return Ok(self.default.to_string_lossy().into_owned());
             }
@@ -715,6 +754,29 @@ mod tests {
             json!({})
         );
         assert_eq!(filled("tracker", json!({})), json!({}));
+    }
+
+    /// A model that is only a file in the folder can be picked, unless somebody
+    /// switched it off.
+    #[test]
+    fn fetched_detectors_can_be_picked_without_registering_them() {
+        let top = tempfile::tempdir().unwrap();
+        let mut cfg = unset(top.path());
+        put(&cfg, &["d_fine_s", "yolox_s", "yolo26n", "stranger"]);
+        cfg.model_path = cfg.models_dir().join("d_fine_s.onnx");
+        let rows = |rows: &[(&str, &str)]| -> Vec<(String, String)> {
+            let rows = rows.iter();
+            rows.map(|(n, p)| (n.to_string(), p.to_string())).collect()
+        };
+        let mut m = Models::new(&cfg, rows(&[("fast", "yolox_s.onnx")]));
+        let names = |m: &Models| -> Vec<String> { m.usable().into_iter().map(|u| u.0).collect() };
+        m.find_fetched(&[]);
+        assert_eq!(names(&m), ["fast", "d_fine_s.onnx", "yolo26n.onnx"]);
+        assert!(m.file("yolo26n.onnx").unwrap().ends_with("/yolo26n.onnx"));
+        assert!(m.file("yolox_s.onnx").is_err() && m.file("stranger.onnx").is_err());
+        m.find_fetched(&rows(&[("off", "yolo26n.onnx")]));
+        assert_eq!(names(&m), ["fast", "d_fine_s.onnx"]);
+        assert!(m.file("yolo26n.onnx").is_err());
     }
 
     #[test]

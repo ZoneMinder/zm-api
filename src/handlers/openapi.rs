@@ -482,6 +482,7 @@ use crate::util::claim::UserClaims;
             crate::service::detection_stream::LiveDetections,
             crate::service::detection_stream::LiveBox,
             crate::service::zmnext::control::PathError,
+            crate::service::zmnext::models::NoModel,
             // zm-next on-demand commands
             crate::dto::request::monitor_ondemand::DescribeNowRequest,
             crate::dto::response::monitor_ondemand::DescribeNowResponse,
