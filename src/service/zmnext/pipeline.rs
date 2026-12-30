@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
+use super::vision;
 use crate::configure::zmnext::PipelineConfig;
 use crate::entity::sea_orm_active_enums::{Analysing, CheckMethod, Recording, Units, ZoneType};
 use crate::entity::zones;
@@ -536,6 +537,100 @@ pub fn outline_objects(
     nodes.and_then(Value::as_array_mut).is_some_and(stages)
 }
 
+/// The stage that decodes pictures for [`add_vision`] and for nothing else.
+const VISION_DECODER: &str = "decode_vision";
+
+/// The longest side of the pictures a vision model gets. More costs more to send
+/// and to look at, and a sentence about the picture gets no better from it.
+const VISION_SIDE: u32 = 960;
+
+fn looks(node: &Value) -> bool {
+    node["kind"] == vision::DESCRIBE || node["kind"] == vision::REVIEW
+}
+
+/// Add the stages that describe and review events to a pipeline zm-api makes.
+/// Gives `false`, and adds nothing, when it has no detector to set them off or no
+/// place where the privacy zones are masked.
+///
+/// They work on decoded pictures, so they go where the detector gets its own.
+/// `decode_detect` decodes for itself, so beside that they get a decoder. A review
+/// follows an object by the detector's boxes and has to see the same stream in the
+/// same size, so there both use the camera's main one.
+pub fn add_vision(doc: &mut Value, plan: &vision::Plan) -> bool {
+    let masked = has_kind(&doc["plugins"][0], "privacy_mask");
+    let tracked = has_kind(&doc["plugins"][0], "tracker");
+    let mut stages = Vec::new();
+    if let Some(cfg) = &plan.describe {
+        stages.push(json!({
+            "id": "describe", "kind": vision::DESCRIBE, "cfg": cfg, "queue_depth": 2,
+        }));
+    }
+    if let Some(cfg) = &plan.review {
+        if !tracked {
+            stages.push(json!({
+                "id": "track", "kind": "tracker", "cfg": {}, "queue_depth": 2,
+            }));
+        }
+        stages.push(json!({
+            "id": "alerts", "kind": "alert_policy", "cfg": {}, "queue_depth": 2,
+        }));
+        stages.push(json!({
+            "id": "review_events", "kind": vision::REVIEW, "cfg": cfg, "queue_depth": 2,
+        }));
+    }
+    let Some(nodes) = doc
+        .pointer_mut("/plugins/0/children")
+        .and_then(Value::as_array_mut)
+    else {
+        return false;
+    };
+
+    let synopsis = |n: &Value| n["children"][0]["kind"] == "review_export";
+    let decoder = nodes.iter().position(is_detectors_decoder);
+    if let Some(at) = decoder.or_else(|| nodes.iter().position(synopsis)) {
+        let mut place = &mut nodes[at];
+        if masked {
+            if place["children"][0]["kind"] != "privacy_mask" {
+                return false;
+            }
+            place = &mut place["children"][0];
+        }
+        let children = place["children"].as_array_mut();
+        children.map(|c| c.extend(stages)).is_some()
+    } else if let Some(at) = nodes.iter().position(|n| n["kind"] == "decode_detect") {
+        if masked {
+            return false;
+        }
+        let mut cfg = json!({ "output_format": "rgb24" });
+        if plan.review.is_some() {
+            cfg["stream_filter"] = json!([MAIN_STREAM]);
+            set_cfg(&mut nodes[at], "stream_filter", json!([MAIN_STREAM]));
+        }
+        nodes.push(json!({
+            "id": VISION_DECODER, "kind": "decode_ffmpeg", "cfg": cfg, "queue_depth": 4,
+            "children": stages,
+        }));
+        true
+    } else {
+        false
+    }
+}
+
+/// Have the detector's gate look at the same points of a picture that is `times`
+/// as large, so that it takes the same work and notices the same things.
+fn widen_gate(node: &mut Value, times: f64) {
+    /// `motion_gate`'s own.
+    const DOWNSCALE: f64 = 4.0;
+    if is_detector_gate(node) {
+        let step = (DOWNSCALE * times).round();
+        set_cfg(node, "downscale", json!(step as u32));
+    }
+    let children = node.get_mut("children").and_then(Value::as_array_mut);
+    for child in children.into_iter().flatten() {
+        widen_gate(child, times);
+    }
+}
+
 /// Whether a monitor's zones keep any part of the picture from raising an
 /// alarm. ZoneMinder gives a new monitor one zone that covers it all.
 pub fn zones_restrict(zones: &[zones::Model]) -> bool {
@@ -639,6 +734,7 @@ pub fn fill_monitor_frame(doc: &mut Value, monitor: &MonitorFrame) {
             "review_export" | "motion_pixel_diff" | "detect_seg" => true,
             "lpr" | "privacy_mask" => false,
             "motion_gate" | "detect_onnx" | "encode_ffmpeg" => true,
+            vision::DESCRIBE | vision::REVIEW => true,
             _ => stored && super::graph::may_set(kind, "frame_width"),
         }
     }
@@ -694,7 +790,23 @@ pub fn fill_monitor_frame(doc: &mut Value, monitor: &MonitorFrame) {
         // The synopsis (not `own_size`) cuts its pictures out by the detector's
         // boxes, so there the detector keeps the size of the main stream.
         if own_size && is_detectors_decoder(node) && cfg_value(node, "scale").is_none() {
-            let (width, height) = detector_picture(main, model_side(node));
+            let (mut width, mut height) = detector_picture(main, model_side(node));
+            if any_node(node, &looks) {
+                let detectors = width;
+                (width, height) = detector_picture(main, model_side(node).max(VISION_SIDE));
+                if width > detectors {
+                    widen_gate(node, f64::from(width) / f64::from(detectors));
+                }
+            }
+            set_cfg(node, "scale", json!(format!("{width}x{height}")));
+        }
+        if node["id"] == VISION_DECODER && !monitor.stored {
+            let (width, height) = if has_kind(node, vision::REVIEW) {
+                // As large as the detector's boxes are for.
+                main.unwrap_or((1920, 1080))
+            } else {
+                detector_picture(main, VISION_SIDE)
+            };
             set_cfg(node, "scale", json!(format!("{width}x{height}")));
         }
         // The synopsis stages do nothing without a size, and need to have the same.
@@ -1085,7 +1197,8 @@ fn stream_json(id: u64, url: &str, username: &str, password: &str, transport: &s
 /// camera's smallest stream when it isn't told which. Not where a
 /// `decode_ffmpeg` would take the smallest as well: the masked picture that a
 /// monitor with privacy zones records, and the synopsis stages, whose cutouts
-/// must match the detector's outlines and the monitor's frame size.
+/// must match the detector's outlines and the monitor's frame size, and a review
+/// of events ([`add_vision`]).
 ///
 /// A `stored` graph chose its stream when it was written, so it gets the sub
 /// stream only if one of its nodes asks for it with `stream_filter`. So does a
@@ -1110,7 +1223,11 @@ pub fn wants_sub_stream(doc: &Value, stored: bool) -> bool {
                     .and_then(Value::as_array)
                     .is_none_or(Vec::is_empty))
     };
-    let decodes = |node: &Value| node["kind"] == "decode_ffmpeg" && !is_detectors_decoder(node);
+    // Describing a picture takes any stream.
+    let describes = |node: &Value| node["id"] == VISION_DECODER && !has_kind(node, vision::REVIEW);
+    let decodes = |node: &Value| {
+        node["kind"] == "decode_ffmpeg" && !is_detectors_decoder(node) && !describes(node)
+    };
     any(capture, &takes_it) && !any(capture, &decodes)
 }
 
@@ -2688,6 +2805,153 @@ pub(crate) mod tests {
             same_classes,
             conf_threshold: json!(0.35),
         }
+    }
+
+    fn vision_plan(describe: bool, review: bool) -> vision::Plan {
+        let cfg = |on: bool| on.then(|| json!({"model": "eye"}));
+        vision::Plan {
+            describe: cfg(describe),
+            review: cfg(review),
+            problems: Vec::new(),
+        }
+    }
+
+    /// The kinds of the stages right below `node`.
+    fn below(node: &Value) -> Vec<&str> {
+        let children = node["children"].as_array().into_iter().flatten();
+        children.map(|n| n["kind"].as_str().unwrap()).collect()
+    }
+
+    const ADDED: [&str; 4] = ["describe_vlm", "tracker", "alert_policy", "llm_event_review"];
+
+    #[test]
+    fn descriptions_are_made_from_the_stream_the_detector_uses() {
+        let mut doc = made(&test_cfg(), &[], Analysis::Detect);
+        assert!(add_vision(&mut doc, &vision_plan(true, false)));
+        assert!(wants_sub_stream(&doc, false), "{doc}");
+        add_sub_stream(&mut doc, "rtsp://cam/sub", "", "", "tcp");
+        fill_monitor_frame(&mut doc, &frame(3840, 2160, false));
+        let children = doc["plugins"][0]["children"].as_array().unwrap();
+        let decoder = children.iter().find(|n| n["id"] == VISION_DECODER).unwrap();
+        assert_eq!(
+            decoder["cfg"],
+            json!({"output_format": "rgb24", "scale": "960x540"})
+        );
+        assert_eq!(below(decoder), ["describe_vlm"]);
+        assert_eq!(
+            decoder["children"][0]["cfg"],
+            json!({"model": "eye", "frame_width": 960, "frame_height": 540})
+        );
+    }
+
+    /// The review finds an object by the detector's box, in pixels.
+    #[test]
+    fn a_review_sees_what_the_detector_sees() {
+        for (width, height, scale) in [(2560, 1440, "2560x1440"), (0, 0, "1920x1080")] {
+            let mut doc = made(&test_cfg(), &[], Analysis::Detect);
+            let second = json!({"stream_filter": [1]});
+            set_detection(&mut doc, second.as_object().unwrap());
+            assert!(add_vision(&mut doc, &vision_plan(true, true)));
+            assert!(!wants_sub_stream(&doc, false), "{doc}");
+            fill_monitor_frame(&mut doc, &frame(width, height, false));
+            let detector = find(&doc, "decode_detect").unwrap();
+            assert_eq!(detector["cfg"]["stream_filter"], json!([0]));
+            let decoder = find(&doc, "decode_ffmpeg").unwrap();
+            assert_eq!(decoder["cfg"]["stream_filter"], json!([0]));
+            assert_eq!(decoder["cfg"]["scale"], scale);
+            assert_eq!(below(decoder), ADDED);
+            let review = find(&doc, "llm_event_review").unwrap();
+            let size = format!(
+                "{}x{}",
+                review["cfg"]["frame_width"], review["cfg"]["frame_height"]
+            );
+            assert_eq!(size, scale);
+        }
+    }
+
+    #[test]
+    fn on_the_processor_a_picture_is_decoded_once() {
+        let mut doc = made(&on_processor(), &[], Analysis::Detect);
+        assert!(add_vision(&mut doc, &vision_plan(true, true)));
+        assert!(wants_sub_stream(&doc, false));
+        fill_monitor_frame(&mut doc, &frame(1920, 1080, false));
+        let decoder = find(&doc, "decode_ffmpeg").unwrap();
+        assert_eq!(below(decoder)[0], "motion_gate");
+        assert_eq!(below(decoder)[1..], ADDED);
+        assert_eq!(decoder["cfg"]["scale"], "960x540");
+        // Half as large again as the 640 the detector needs, so the gate takes
+        // every sixth point and not every fourth.
+        assert_eq!(decoder["children"][0]["cfg"]["downscale"], 6);
+        for kind in ["detect_onnx", "describe_vlm", "llm_event_review"] {
+            assert_eq!(find(&doc, kind).unwrap()["cfg"]["frame_width"], 960);
+        }
+
+        let mut small = made(&on_processor(), &[], Analysis::Detect);
+        assert!(add_vision(&mut small, &vision_plan(true, false)));
+        fill_monitor_frame(&mut small, &frame(640, 360, false));
+        let gate = find(&small, "motion_gate").unwrap();
+        assert_eq!(gate["cfg"].get("downscale"), None);
+    }
+
+    #[test]
+    fn nobody_is_shown_what_a_privacy_zone_hides() {
+        for cfg in [test_cfg(), on_processor()] {
+            let mut doc = made(&cfg, &[privacy_zone()], Analysis::Detect);
+            assert!(add_vision(&mut doc, &vision_plan(true, true)));
+            fn unmasked(node: &Value) -> bool {
+                node["kind"] != "privacy_mask"
+                    && (looks(node)
+                        || node["children"]
+                            .as_array()
+                            .is_some_and(|c| c.iter().any(unmasked)))
+            }
+            assert!(find(&doc, "describe_vlm").is_some());
+            assert!(!unmasked(&doc["plugins"][0]), "{doc}");
+
+            // Without a masked place it does without.
+            let mut other = made(&test_cfg(), &[], Analysis::Detect);
+            let mask = build_privacy_mask_node(Vec::new(), Vec::new());
+            let children = other["plugins"][0]["children"].as_array_mut();
+            children.unwrap().push(mask);
+            let as_it_was = other.clone();
+            assert!(!add_vision(&mut other, &vision_plan(true, true)));
+            assert_eq!(other, as_it_was);
+        }
+    }
+
+    #[test]
+    fn the_synopsis_shares_its_pictures_and_its_tracker() {
+        let mut doc = made(&test_cfg(), &[], Analysis::Synopsis);
+        let seg = json!("/models/seg.onnx");
+        assert!(outline_objects(
+            &mut doc,
+            &outliner(None, true),
+            seg,
+            &test_cfg()
+        ));
+        assert!(add_vision(&mut doc, &vision_plan(true, true)));
+        let decoder = find(&doc, "decode_ffmpeg").unwrap();
+        assert_eq!(
+            below(decoder),
+            [
+                "motion_gate",
+                "review_export",
+                "describe_vlm",
+                "alert_policy",
+                "llm_event_review"
+            ]
+        );
+        fill_monitor_frame(&mut doc, &frame(1920, 1080, false));
+        let review = &find(&doc, "llm_event_review").unwrap()["cfg"];
+        assert_eq!(review["frame_height"], 1080);
+    }
+
+    #[test]
+    fn with_no_detector_nothing_is_described() {
+        let mut doc = made(&test_cfg(), &[], Analysis::Off);
+        let as_it_was = doc.clone();
+        assert!(!add_vision(&mut doc, &vision_plan(true, true)));
+        assert_eq!(doc, as_it_was);
     }
 
     /// Synopsis had no outlines and, with no tracker, no objects at all. On a
