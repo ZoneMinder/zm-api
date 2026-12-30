@@ -498,7 +498,7 @@ pub fn fill_monitor_frame(doc: &mut Value, monitor: &MonitorFrame) {
     fn walk(node: &mut Value, size: Size, main: Size, streams: usize, monitor: &MonitorFrame) {
         let kind = node["kind"].as_str().unwrap_or_default().to_string();
         let is_unset = |node: &Value, key: &str| {
-            !cfg_value(node, key).is_some_and(|v| v.as_u64().unwrap_or(0) > 0)
+            cfg_value(node, key).is_none_or(|v| v.as_u64().unwrap_or(0) == 0)
         };
         // The one stage zm-next won't start without a size. 0: not known.
         let size_or_none = size.or((kind == "review_export").then_some((0, 0)));
