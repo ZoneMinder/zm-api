@@ -14,13 +14,17 @@ use crate::streaming::source::SourceRouter;
 
 const EVERY: Duration = Duration::from_secs(10);
 
-/// Why the worker's `decode_detect` can't use its GPU, in its own words. It has
-/// other troubles, such as a model that doesn't load, which the processor would
-/// have too.
+/// Why the worker's `decode_detect` can't use its GPU. It has other troubles,
+/// such as a damaged model, which the processor would have too. When CUDA fails,
+/// the reason is ONNX Runtime's, a page of it, and that is in the log.
 fn gpu_trouble(status: &WorkerStatus) -> Option<&str> {
+    status.degraded.get("decode_detect")?;
     let why = status.reasons.get("decode_detect")?.as_str();
-    let gpu = why.starts_with("no GPU backend") || why == "the decoder did not start";
-    (gpu && status.degraded.contains_key("decode_detect")).then_some(why)
+    if why.starts_with("no GPU backend") || why == "the decoder did not start" {
+        return Some(why);
+    }
+    let cuda = why.starts_with("the model did not load") && why.to_lowercase().contains("cuda");
+    cuda.then_some("CUDA could not load the model, see the worker's log")
 }
 
 pub struct Watch {
@@ -75,7 +79,16 @@ mod tests {
         };
         assert!(says("decode_detect", "no GPU backend for hw=vaapi"));
         assert!(says("decode_detect", "the decoder did not start"));
-        assert!(!says("decode_detect", "the model did not load: /m/x.onnx"));
+        assert!(!says(
+            "decode_detect",
+            "the model did not load: /m/x.onnx: Load model from /m/x.onnx failed: Protobuf parsing failed."
+        ));
+        // As ONNX Runtime 1.27 puts it with the driver there and the device not.
+        assert!(says(
+            "decode_detect",
+            "the model did not load: /m/x.onnx: /onnxruntime_src/onnxruntime/core/providers/cuda/cuda_call.cc:122 \
+             CUDA failure 100: no CUDA-capable device is detected"
+        ));
         assert!(!says("zm-infer", "the decoder did not start"));
         assert!(gpu_trouble(&WorkerStatus::default()).is_none());
     }
