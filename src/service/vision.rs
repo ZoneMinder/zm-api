@@ -247,7 +247,7 @@ async fn changed(
 /// Give the workers of this server the setting, in the background, and say how many
 /// that are.
 pub async fn tell_workers(state: &AppState) -> AppResult<u32> {
-    *state.vision_seen.lock().await = Some(repo::provider(state.db()).await?);
+    let now = repo::provider(state.db()).await?;
     let mut workers = 0;
     for (monitor_id, server) in cameras(state).await? {
         if server.is_none() {
@@ -255,6 +255,7 @@ pub async fn tell_workers(state: &AppState) -> AppResult<u32> {
             workers += 1;
         }
     }
+    *state.vision_seen.lock().await = Some(now);
     Ok(workers)
 }
 
@@ -331,10 +332,11 @@ pub async fn watch(state: AppState) {
 /// Give this server's workers the setting if it isn't the one they were given last.
 pub async fn look_again(state: &AppState) -> AppResult<()> {
     let now = repo::provider(state.db()).await?;
-    let mut seen = state.vision_seen.lock().await;
-    let old = seen.replace(now.clone());
-    drop(seen);
-    if old.is_some_and(|old| old != now) {
+    let same = {
+        let mut seen = state.vision_seen.lock().await;
+        *seen.get_or_insert_with(|| now.clone()) == now
+    };
+    if !same {
         tell_workers(state).await?;
     }
     Ok(())
