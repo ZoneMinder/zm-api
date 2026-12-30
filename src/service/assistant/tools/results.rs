@@ -13,11 +13,10 @@ use super::super::args::{clean, local, parse, rows, told, window, Window};
 use super::super::{Output, Tool, ToolCtx, ToolResult};
 use super::*;
 use crate::dto::request::results::{PlateMatch, PlateResult, ReviewKind};
-use crate::dto::PaginationParams;
 use crate::entity::{zmnext_face, zmnext_plate, zmnext_review, zmnext_speed};
 use crate::handlers::results::plate_condition;
 use crate::repo::assistant as repo;
-use crate::repo::zmnext_results::{find_page, ResultFilter};
+use crate::repo::zmnext_results::ResultFilter;
 use crate::service::zmnext::results::{normalise_plate, RATINGS};
 use crate::util::time::utc_instant;
 
@@ -203,11 +202,23 @@ pub fn review_row(m: &zmnext_review::Model, names: &Names) -> Value {
     row(m.event_id, m.monitor_id, m.occurred_at, names, own)
 }
 
-fn first(limit: u64) -> PaginationParams {
-    PaginationParams {
-        page: Some(1),
-        page_size: Some(limit),
+/// How often each person was seen, the one seen most first. It says so when
+/// there are more than `most` of them.
+pub async fn people(
+    ctx: &ToolCtx,
+    filter: &ResultFilter,
+    most: usize,
+    notes: &mut Vec<String>,
+) -> ToolResult<Value> {
+    let mut people = repo::sightings_by_name(ctx.state.db(), filter, most as u64 + 1).await?;
+    if people.len() > most {
+        people.truncate(most);
+        notes.push(format!(
+            "There are more people than the {most} people counted here, who were seen most."
+        ));
     }
+    let person = |(name, n): (String, i64)| json!({"name": clean(&name, 128), "sightings": n});
+    Ok(people.into_iter().map(person).collect())
 }
 
 fn find_plates(ctx: &ToolCtx, args: Value) -> BoxFuture<'_, ToolResult<Output>> {
@@ -253,9 +264,7 @@ fn find_plates(ctx: &ToolCtx, args: Value) -> BoxFuture<'_, ToolResult<Output>> 
             matching = matching.add(Column::Watchlisted.eq(true));
         }
         let filter = filter(monitors_in_question(ctx, args.monitor_id).await?, &window);
-        let db = ctx.state.db();
-        let (found, total) =
-            find_page::<zmnext_plate::Entity>(db, &filter, matching, &first(limit)).await?;
+        let (found, total) = page::<zmnext_plate::Entity>(ctx, &filter, matching, limit).await?;
         let names = ctx.names(found.iter().map(|m| m.monitor_id)).await?;
         let rows = found.iter().map(|m| plate_row(m, &names)).collect();
         let mut notes = Vec::new();
@@ -316,9 +325,7 @@ fn list_speeds(ctx: &ToolCtx, args: Value) -> BoxFuture<'_, ToolResult<Output>> 
         // the fastest of the rows it got.
         let (fastest, _) = repo::fastest(db, &filter, matching.clone(), 1).await?;
         let (found, total) = match args.order {
-            Order::Newest => {
-                find_page::<zmnext_speed::Entity>(db, &filter, matching, &first(limit)).await?
-            }
+            Order::Newest => page::<zmnext_speed::Entity>(ctx, &filter, matching, limit).await?,
             Order::Fastest => repo::fastest(db, &filter, matching, limit).await?,
         };
         let shown = found.iter().chain(&fastest);
@@ -359,18 +366,17 @@ fn list_faces(ctx: &ToolCtx, args: Value) -> BoxFuture<'_, ToolResult<Output>> {
             matching = matching.add(zmnext_face::Column::Name.eq(name.trim()));
         }
         let filter = filter(monitors_in_question(ctx, args.monitor_id).await?, &window);
-        let db = ctx.state.db();
-        let (found, total) =
-            find_page::<zmnext_face::Entity>(db, &filter, matching, &first(limit)).await?;
+        let (found, total) = page::<zmnext_face::Entity>(ctx, &filter, matching, limit).await?;
         let names = ctx.names(found.iter().map(|m| m.monitor_id)).await?;
         let rows = found.iter().map(|m| face_row(m, &names)).collect();
-        let mut out = listed(Some(&window), "sightings", rows, total, vec![]);
-        if args.name.is_none() {
-            let people = repo::sightings_by_name(db, &filter, args::MAX_ROWS).await?;
-            let people = people
-                .into_iter()
-                .map(|(name, n)| json!({"name": clean(&name, 128), "sightings": n}));
-            out.insert("by_person".into(), people.collect());
+        let mut notes = Vec::new();
+        let by_person = match args.name {
+            Some(_) => None,
+            None => Some(people(ctx, &filter, args::MAX_ROWS as usize, &mut notes).await?),
+        };
+        let mut out = listed(Some(&window), "sightings", rows, total, notes);
+        if let Some(by_person) = by_person {
+            out.insert("by_person".into(), by_person);
         }
         Ok(output(out))
     }
@@ -421,8 +427,7 @@ fn list_reviews(ctx: &ToolCtx, args: Value) -> BoxFuture<'_, ToolResult<Output>>
         }
         let filter = filter(monitors_in_question(ctx, args.monitor_id).await?, &window);
         let db = ctx.state.db();
-        let (found, total) =
-            find_page::<zmnext_review::Entity>(db, &filter, matching, &first(limit)).await?;
+        let (found, total) = page::<zmnext_review::Entity>(ctx, &filter, matching, limit).await?;
         let names = ctx.names(found.iter().map(|m| m.monitor_id)).await?;
         let rows = found.iter().map(|m| review_row(m, &names)).collect();
         let by_rating: serde_json::Map<String, Value> = repo::reviews_by_rating(db, &filter)
