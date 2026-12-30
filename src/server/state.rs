@@ -117,10 +117,7 @@ impl AppState {
             let installed = infer.is_file();
             let hw = config.zmnext.pipeline.detect_hw.clone();
             let share = &mut config.zmnext.share_inference;
-            let gpu = share.gpu_id;
-            share.resolve(&hw, installed, || {
-                crate::configure::zmnext::nvidia_gpu_works(gpu)
-            });
+            share.resolve(&hw, installed, crate::configure::zmnext::nvidia_gpu_works);
             tracing::info!(
                 "zm-next shared inference {} (enabled = {:?}, {} {})",
                 if share.enabled { "on" } else { "off" },
@@ -161,10 +158,16 @@ impl AppState {
         } else if let Err(e) = crate::client::database::migrate_database(db.as_ref()).await {
             tracing::warn!("zm-api owned-table migrations failed (features may degrade): {e}");
         }
+        // Which Servers row this host is (None = single-server). Used by the
+        // stats job and the daemon manager; resolved the way ZoneMinder's
+        // own daemons do it, from zm.conf and the Servers table.
+        let this_server = crate::daemon::server_id::resolve_this_server(db.as_ref()).await;
+        let server_id = this_server.id;
         let shared = config.zmnext.share_inference.enabled;
-        let gpu = config.zmnext.share_inference.gpu_id;
-        let nvidia_works = || crate::configure::zmnext::nvidia_gpu_works(gpu);
         let models = &mut config.zmnext.pipeline;
+        let nvidia = config.zmnext.enabled
+            && crate::service::zmnext::models::nvidia_works(models, server_id);
+        let nvidia_works = || nvidia;
         let mut on_gpu = models.detects_on_gpu(nvidia_works);
         if config.zmnext.enabled {
             let built_for = crate::service::zmnext::installed::backends(&worker).await;
@@ -185,8 +188,9 @@ impl AppState {
             let in_use = crate::repo::zmnext_monitor::ever_used(db.as_ref())
                 .await
                 .unwrap_or(true);
-            models.model_path =
-                crate::service::zmnext::models::choose_default(models, &worker, on_gpu, in_use);
+            models.model_path = crate::service::zmnext::models::choose_default(
+                models, &worker, server_id, on_gpu, in_use,
+            );
             tracing::info!(
                 "zm-next detects with {} unless a monitor has another model",
                 models.model_path.display()
@@ -247,11 +251,6 @@ impl AppState {
         // keeps running zmstats/zmaudit/zmtelemetry until the operator moves
         // over deliberately — running both at once would have them competing
         // over the same rows.
-        // Which Servers row this host is (None = single-server). Used by the
-        // stats job and the daemon manager; resolved the way ZoneMinder's
-        // own daemons do it, from zm.conf and the Servers table.
-        let this_server = crate::daemon::server_id::resolve_this_server(db.as_ref()).await;
-        let server_id = this_server.id;
         // Which server's storage this host can read. The widest answer, so a
         // host that only matched by hostname still leaves other servers'
         // files alone.
@@ -386,6 +385,11 @@ impl AppState {
                     source_router.clone(),
                 )
                 .spawn();
+                if let Some(router) = &source_router {
+                    let router = router.clone();
+                    crate::service::zmnext::gpu_fallback::Watch::new(manager.clone(), router)
+                        .spawn();
+                }
                 if config.zmnext.share_inference.falls_back() {
                     crate::service::zmnext::shared_inference::Watch::new(
                         manager.clone(),

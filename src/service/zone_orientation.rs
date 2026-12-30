@@ -82,13 +82,7 @@ pub fn put_on_the_cameras_picture(
     for zone in zones {
         let percent = zone.units == Units::Percent;
         let upright = &Orientation::Rotate0;
-        if let Some(coords) = turn(
-            &zone.coords,
-            percent,
-            orientation,
-            upright,
-            (width, height),
-        ) {
+        if let Some(coords) = turn(&zone.coords, percent, orientation, upright, (width, height)) {
             zone.coords = coords;
         }
     }

@@ -115,6 +115,9 @@ pub struct DaemonManager {
     /// Monitors whose worker runs its own model although shared inference is on,
     /// because `zm-infer` kept failing it. Until zm-api restarts.
     own_model: Arc<RwLock<std::collections::HashSet<u32>>>,
+    /// Monitors the processor detects for although this server has a GPU, and what
+    /// their worker said is wrong with that. Until zm-api restarts.
+    no_gpu: Arc<RwLock<HashMap<u32, String>>>,
     /// What each monitor's worker was told to do without, for its status.
     zmnext_problems: Arc<RwLock<HashMap<u32, Vec<String>>>>,
 }
@@ -139,6 +142,7 @@ impl DaemonManager {
             shm_dir: Arc::new(std::sync::RwLock::new(PathBuf::from(DEFAULT_SHM_PATH))),
             infer_spawn_lock: Arc::new(tokio::sync::Mutex::new(())),
             own_model: Default::default(),
+            no_gpu: Default::default(),
             zmnext_problems: Default::default(),
         }
     }
@@ -214,6 +218,7 @@ impl DaemonManager {
             shm_dir: Arc::new(std::sync::RwLock::new(PathBuf::from(DEFAULT_SHM_PATH))),
             infer_spawn_lock: Arc::new(tokio::sync::Mutex::new(())),
             own_model: Default::default(),
+            no_gpu: Default::default(),
             zmnext_problems: Default::default(),
         }
     }
@@ -2242,6 +2247,41 @@ impl DaemonManager {
         self.restart_monitor(monitor_id).await
     }
 
+    /// The monitors with a running zm-next worker.
+    pub async fn zmnext_monitors(&self) -> Vec<u32> {
+        let processes = self.processes.read().await;
+        processes
+            .iter()
+            .filter(|(id, p)| {
+                p.is_running() && p.monitor_id.is_some_and(|m| **id == zmnext_daemon_id(m))
+            })
+            .filter_map(|(_, p)| p.monitor_id)
+            .collect()
+    }
+
+    /// Restart the monitor's worker with a detector on the processor, because its
+    /// GPU can't be used: `why`. Once: a pipeline of the operator's own says itself
+    /// where it detects, so that one stays, with the reason in the log.
+    pub async fn detect_on_processor(&self, monitor_id: u32, why: &str) -> AppResult<()> {
+        if self.no_gpu.read().await.contains_key(&monitor_id) {
+            return Ok(());
+        }
+        self.no_gpu.write().await.insert(monitor_id, why.into());
+        self.restart_monitor(monitor_id).await.map(|_| ())
+    }
+
+    /// The settings the monitor's pipeline is made with here. Asks again for a GPU
+    /// when there was none.
+    pub async fn zmnext_pipeline_config(
+        &self,
+        monitor_id: u32,
+    ) -> Option<crate::configure::zmnext::PipelineConfig> {
+        let rt = self.zmnext.as_ref()?;
+        let mut cfg = rt.config.pipeline.current();
+        cfg.software_detect |= self.no_gpu.read().await.contains_key(&monitor_id);
+        Some(cfg)
+    }
+
     /// Stop the shared-inference daemon if no worker uses it: it holds its model
     /// in memory and on the GPU for as long as it runs.
     pub async fn stop_unused_infer_daemon(&self) -> AppResult<()> {
@@ -2402,6 +2442,10 @@ impl DaemonManager {
         let monitor_id = monitor.id;
         let mut graph_secrets = crate::service::zmnext::secrets::SecretMap::new();
         let mut problems = Vec::new();
+        let cfg = self
+            .zmnext_pipeline_config(monitor_id)
+            .await
+            .unwrap_or_else(|| rt.config.pipeline.clone());
         let mut zones = match &self.db {
             Some(db) => {
                 zones::Entity::find()
@@ -2461,7 +2505,7 @@ impl DaemonManager {
                 &username,
                 &password,
                 &zone_specs,
-                &rt.config.pipeline,
+                &cfg,
                 mode,
                 &events_root,
                 analysis,
@@ -2494,7 +2538,7 @@ impl DaemonManager {
                         &password,
                         &graph,
                         &zone_specs,
-                        &rt.config.pipeline,
+                        &cfg,
                         mode,
                         &events_root,
                     );
@@ -2512,11 +2556,27 @@ impl DaemonManager {
             None => default(),
         };
 
+        if let Some(why) = self.no_gpu.read().await.get(&monitor_id) {
+            let hw = &rt.config.pipeline.detect_hw;
+            problems.push(if own_graph {
+                format!(
+                    "The detector of this monitor's own pipeline can't use the GPU ({why}), so it \
+                     finds nothing. Choose other hardware for it."
+                )
+            } else {
+                format!(
+                    "The GPU can't be used for this camera ({why}), so the processor detects. If \
+                     the GPU should work, check its driver and [zmnext.pipeline].detect_hw \
+                     ({hw:?}), then restart zm-api."
+                )
+            });
+        }
+
         // A stored graph has its detector's settings in it.
         if let (Some(db), false) = (&self.db, own_graph) {
             let detection = Detection::load(
                 db.as_ref(),
-                &rt.config.pipeline,
+                &cfg,
                 Some(&self.zmcore_binary(rt)),
                 monitor,
                 analysis == pipeline::Analysis::Synopsis,
@@ -2533,7 +2593,7 @@ impl DaemonManager {
                     &url,
                     &username,
                     &password,
-                    &rt.config.pipeline.rtsp_transport,
+                    &cfg.rtsp_transport,
                 );
             }
         }
@@ -2569,7 +2629,7 @@ impl DaemonManager {
             for what in crate::service::zmnext::fit::leave_out_unknown(&mut value, &schemas) {
                 warn!("monitor {monitor_id}: the installed zm-next doesn't have {what}; left out");
             }
-            pipeline::let_rules_pick_sounds(&mut value, &rt.config.pipeline);
+            pipeline::let_rules_pick_sounds(&mut value, &cfg);
         }
 
         for problem in &problems {

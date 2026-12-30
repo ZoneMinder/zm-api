@@ -40,6 +40,18 @@ pub(super) fn worker(state: &AppState) -> Option<std::path::PathBuf> {
     Some(state.daemon_manager.as_ref()?.zmcore_installed()?.0)
 }
 
+/// The settings the monitor's pipeline is made with on this server.
+pub(super) async fn pipeline_config(
+    state: &AppState,
+    monitor_id: u32,
+) -> crate::configure::zmnext::PipelineConfig {
+    let made_with = match &state.daemon_manager {
+        Some(manager) => manager.zmnext_pipeline_config(monitor_id).await,
+        None => None,
+    };
+    made_with.unwrap_or_else(|| state.config.zmnext.pipeline.current())
+}
+
 /// Whether the monitor's detector takes its settings from here.
 async fn in_use(state: &AppState, monitor_id: u32) -> AppResult<bool> {
     Ok(runs_here(state, monitor_id).await
@@ -56,7 +68,7 @@ async fn response(
         && state.config.synopsis.enabled_monitors.contains(&monitor.id);
     let detection = Detection::load(
         state.db(),
-        &state.config.zmnext.pipeline,
+        &pipeline_config(state, monitor.id).await,
         worker(state).as_deref(),
         monitor,
         synopsis,
