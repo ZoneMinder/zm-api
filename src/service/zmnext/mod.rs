@@ -12,6 +12,8 @@
 //! * [`onnx_info`] — what a model file says: its kind, input size, classes and licence.
 //! * [`results`] — keeps the plates, speeds, faces and reviews workers report.
 //! * [`status_row`] — the `Monitor_Status` rows zmc would have written.
+//! * [`vision`] — the stages that describe and review events, from the settings.
+//! * [`vision_test`] — asks the provider about a picture zm-api draws.
 //! * [`shared_inference`] — gives workers their own models when `zm-infer` fails.
 //! * [`pipeline`] — generates/composes a worker pipeline JSON from a monitor,
 //!   its zones, and (when present) its stored processing graph.
@@ -33,6 +35,8 @@ pub mod results;
 pub mod secrets;
 pub mod shared_inference;
 pub mod status_row;
+pub mod vision;
+pub mod vision_test;
 
 pub use ingest::EventIngestor;
 pub use pipeline::generate_pipeline;

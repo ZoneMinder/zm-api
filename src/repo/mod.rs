@@ -47,6 +47,7 @@ pub mod zmnext_detection;
 pub mod zmnext_monitor;
 pub mod zmnext_results;
 pub mod zmnext_secret;
+pub mod zmnext_vision;
 pub mod zone_presets;
 pub mod zones;
 

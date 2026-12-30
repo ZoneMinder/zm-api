@@ -77,6 +77,11 @@ pub fn names_metadata_service(address: &str) -> bool {
     }
 }
 
+/// Whether `ip` is a cloud metadata service. IPv4-mapped IPv6 counts as IPv4.
+pub fn is_metadata(ip: IpAddr) -> bool {
+    METADATA.contains(&ip.to_canonical())
+}
+
 /// Whether `ip` is this server (loopback, the unspecified address, one of
 /// `own`) or a cloud metadata service. IPv4-mapped IPv6 counts as IPv4.
 pub fn is_server_or_metadata(ip: IpAddr, own: &[IpAddr]) -> bool {

@@ -135,7 +135,9 @@ async fn startup_leaves_zoneminders_tables_alone() {
             "zmnext_plate",
             "zmnext_review",
             "zmnext_secret",
-            "zmnext_speed"
+            "zmnext_speed",
+            "zmnext_vision_monitor",
+            "zmnext_vision_provider"
         ]
     );
 

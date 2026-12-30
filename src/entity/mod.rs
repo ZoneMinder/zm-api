@@ -72,6 +72,8 @@ pub mod zmnext_plate;
 pub mod zmnext_review;
 pub mod zmnext_secret;
 pub mod zmnext_speed;
+pub mod zmnext_vision_monitor;
+pub mod zmnext_vision_provider;
 pub mod zone_presets;
 pub mod zones;
 
