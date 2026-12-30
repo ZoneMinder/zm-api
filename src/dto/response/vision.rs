@@ -3,6 +3,8 @@
 use serde::Serialize;
 use utoipa::ToSchema;
 
+use super::daemon::ServerResult;
+
 /// Who looks at the pictures, for the whole installation.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct VisionSettingsResponse {
@@ -26,6 +28,17 @@ pub struct VisionSettingsResponse {
     /// Why it doesn't work as it is, in words for the operator.
     pub problems: Vec<String>,
     pub providers: Vec<VisionProvider>,
+    /// Only after a change, and with several servers: how each of the others took it.
+    /// `problems` names those whose cameras still use the old setting.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub servers: Vec<ServerResult>,
+}
+
+/// What a server did with a setting that was changed on another.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct VisionReloadResponse {
+    /// Monitors of this server that are given the setting.
+    pub workers: u32,
 }
 
 /// A provider that can be chosen.

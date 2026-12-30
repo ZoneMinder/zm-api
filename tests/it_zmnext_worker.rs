@@ -2461,3 +2461,190 @@ async fn a_zm_next_without_encoded_streams_says_what_is_missing() {
     assert!(said.to_string().contains("no sound"), "{said}");
     rig.finish().await;
 }
+
+/// The other servers' workers use the same setting, so each is told at once. The
+/// answer names a server that wasn't.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn a_changed_provider_reaches_every_server() {
+    use common::cluster::{down_url, peer_json, server_row};
+    use zm_api::cluster::Cluster;
+    use zm_api::configure::cluster::ClusterConfig;
+    let _one = VISION.lock().await;
+    let mut rig = Rig::new("worker_vision_servers", |_| {}).await;
+    install_plugins(&rig);
+    install_vision(&rig);
+    let (here, there) = (7390, 7391);
+    let _here = server_row(&rig.db, here, "zm-a").await;
+    let _there = server_row(&rig.db, there, "zm-b").await;
+    let far = common::cluster::monitor_on(&rig.db, "vision_far", there).await;
+    let _far = RowGuard::monitor(far.id);
+    let now = zm_api::util::time::utc_now();
+    zm_api::repo::zmnext_monitor::set_enabled(&rig.db, far.id, true, now)
+        .await
+        .unwrap();
+    let switches = format!("/monitors/{}/vision", far.id);
+    let on = json!({"describe_events": true, "review_events": true});
+    rig.send(Method::PUT, &switches, on).await;
+
+    let mut be = |url: Option<&str>, enabled: bool| {
+        let mut config = ClusterConfig {
+            connect_timeout_secs: 1,
+            enabled,
+            ..Default::default()
+        };
+        if let Some(url) = url {
+            config.peers.insert(there.to_string(), url.into());
+        }
+        rig.state.server_id = Some(here);
+        rig.state.cluster = Arc::new(Cluster::new(Some(here), &config, 0, false));
+        TestApp::from_state(rig.state.clone())
+    };
+    let stub = peer_json(StatusCode::OK, json!({ "workers": 1 })).await;
+    let apps = [
+        be(Some(&stub.url), true),
+        be(Some(&down_url().await), true),
+        be(None, false),
+    ];
+    let provider = json!({"provider": "openai", "model": "eye", "api_key": "sk-far"});
+    let change = async |app: &TestApp, method: Method| -> Value {
+        let request = app.request(method, &format!("/api/v3{PROVIDER}"));
+        let request = request.bearer(&superuser_token()).json(&provider);
+        let resp = request.send().await;
+        assert_eq!(resp.status(), StatusCode::OK, "{}", resp.text());
+        resp.json()
+    };
+
+    for method in [Method::PUT, Method::DELETE] {
+        let told = change(&apps[0], method).await;
+        assert_eq!(told["servers"][0]["server_id"], there, "{told}");
+        assert_eq!(told["servers"][0]["ok"], true, "{told}");
+        assert!(!told["problems"].to_string().contains("zm-b"), "{told}");
+    }
+    let seen = stub.seen();
+    assert_eq!(seen.len(), 2);
+    for request in &seen {
+        assert_eq!(request.method, Method::POST);
+        let path = format!("/api/v3{PROVIDER}/reload?server_id={there}");
+        assert_eq!(request.path_and_query, path);
+        assert!(request.headers.contains_key("authorization"));
+        assert!(!String::from_utf8_lossy(&request.body).contains("sk-far"));
+    }
+
+    for app in &apps[1..] {
+        for method in [Method::PUT, Method::DELETE] {
+            let told = change(app, method).await;
+            let problems = told["problems"].to_string();
+            assert!(problems.contains("server 7391 (zm-b)"), "{told}");
+        }
+    }
+    rig.finish().await;
+}
+
+/// What another server asks for after a change, and what a server does by itself
+/// when nobody could tell it.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn workers_take_a_provider_changed_elsewhere() {
+    let _one = VISION.lock().await;
+    let rig = Rig::new("worker_vision_reload", |_| {}).await;
+    install_plugins(&rig);
+    install_vision(&rig);
+    let provider = json!({"provider": "openai", "model": "eye", "api_key": "sk-old"});
+    rig.send(Method::PUT, PROVIDER, provider).await;
+    let row = zm_api::repo::zmnext_vision::provider(&rig.db).await;
+    let row = row.unwrap().unwrap();
+    let on = json!({"describe_events": true, "review_events": false});
+    let switches = format!("/monitors/{}/vision", rig.monitor);
+    rig.send(Method::PUT, &switches, on).await;
+    rig.enable().await;
+    let describes = |p: &Value| stage(p, "describe_vlm").is_some();
+    assert!(describes(&rig.pipeline(0).await));
+    zm_api::service::vision::look_again(&rig.state)
+        .await
+        .unwrap();
+
+    zm_api::repo::zmnext_vision::delete_provider(&rig.db)
+        .await
+        .unwrap();
+    let path = format!("{PROVIDER}/reload");
+    let told = rig.send(Method::POST, &path, json!({})).await;
+    assert_eq!(told["workers"], 1, "{told}");
+    assert!(!describes(&rig.pipeline(1).await));
+
+    zm_api::repo::zmnext_vision::save_provider(&rig.db, row)
+        .await
+        .unwrap();
+    zm_api::service::vision::look_again(&rig.state)
+        .await
+        .unwrap();
+    assert!(describes(&rig.pipeline(2).await));
+    // Nothing changed since.
+    zm_api::service::vision::look_again(&rig.state)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(given(rig.dir.path(), 3).is_none());
+    rig.send(Method::DELETE, PROVIDER, json!({})).await;
+    rig.finish().await;
+}
+
+/// What the setting changes besides, and the real reason when a stage is left out.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn the_reasons_about_events_are_the_real_ones() {
+    use zm_api::entity::{sea_orm_active_enums::Units, zones};
+    let _one = VISION.lock().await;
+    let rig = Rig::new("worker_vision_why", |_| {}).await;
+    install_plugins(&rig);
+    install_vision(&rig);
+    let provider = json!({"provider": "local", "model": "eye"});
+    rig.send(Method::PUT, PROVIDER, provider).await;
+    let monitor = format!("/monitors/{}", rig.monitor);
+    let second = json!({ "second_path": "rtsp://camera.invalid/sub" });
+    rig.send(Method::PATCH, &monitor, second).await;
+    let (status, body) = put_detection(&rig, json!({"stream_filter": [1]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let switches = format!("{monitor}/vision");
+    let on = |review: bool| json!({"describe_events": true, "review_events": review});
+    rig.send(Method::PUT, &switches, on(false)).await;
+    rig.enable().await;
+    let problems = async || {
+        let status = format!("{monitor}/zmnext");
+        rig.send(Method::GET, &status, json!({})).await["problems"].clone()
+    };
+    let described = rig.pipeline(0).await;
+    assert_eq!(detector(&described)["cfg"]["stream_filter"], json!([1]));
+    assert_eq!(problems().await, json!([]));
+
+    rig.send(Method::PUT, &switches, on(true)).await;
+    let reviewed = rig.pipeline(1).await;
+    assert_eq!(detector(&reviewed)["cfg"]["stream_filter"], json!([0]));
+    let said = problems().await;
+    assert_eq!(said.as_array().unwrap().len(), 1, "{said}");
+    assert!(
+        said[0].as_str().unwrap().contains("second stream"),
+        "{said}"
+    );
+
+    let id = rig.add_zone("Privacy", "0,0 50,0 50,50 0,50").await;
+    rig.pipeline(2).await;
+    let unreadable = zones::ActiveModel {
+        id: Set(id as u32),
+        units: Set(Units::Percent),
+        coords: Set("here".into()),
+        ..Default::default()
+    };
+    unreadable.update(&rig.db).await.unwrap();
+    rig.manager.restart_monitor(rig.monitor).await.unwrap();
+    let blind = rig.pipeline(3).await;
+    assert!(stage(&blind, "describe_vlm").is_none(), "{blind}");
+    let said = problems().await;
+    assert_eq!(said.as_array().unwrap().len(), 2, "{said}");
+    let why = said[1].as_str().unwrap();
+    assert!(why.contains("privacy zone"), "{said}");
+    assert!(!why.contains("nothing is detected"), "{said}");
+    forget_detection(&rig).await;
+    rig.send(Method::DELETE, PROVIDER, json!({})).await;
+    rig.finish().await;
+}

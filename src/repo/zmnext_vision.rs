@@ -79,3 +79,9 @@ pub async fn monitors_using_it<C: ConnectionTrait>(db: &C) -> Result<Vec<u32>, D
         .all(db)
         .await
 }
+
+/// Forget what a monitor wants.
+pub async fn delete_monitor<C: ConnectionTrait>(db: &C, monitor_id: u32) -> Result<(), DbErr> {
+    monitor::Entity::delete_by_id(monitor_id).exec(db).await?;
+    Ok(())
+}

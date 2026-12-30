@@ -59,6 +59,7 @@ pub const EXEMPT: &[(&str, &str, &str)] = &[
     ("POST", "/filters/preview", "a search; changes nothing"),
     ("POST", "/events/{id}/redactions/preview", "finds who is in an event; the copy made from it is recorded"),
     ("POST", "/monitors/{id}/pipeline/validate", "a check; changes nothing"),
+    ("POST", "/zmnext/vision/reload", "a server passes a change on; the change is recorded where it was made"),
     ("POST", "/discovery/probe", "looks for cameras; changes nothing"),
     ("POST", "/discovery/inspect", "asks a camera what it is; changes nothing"),
     ("DELETE", "/live/{monitor_id}/stop", "the end of a viewing"),

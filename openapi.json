@@ -25349,7 +25349,7 @@
         "tags": [
           "System"
         ],
-        "description": "Replace who describes and reviews events. The key can be left out while the provider and the address stay the same. Running workers of this server get the change within seconds.",
+        "description": "Replace who describes and reviews events. The key can be left out while the provider and the address stay the same. Running workers of every server get the change within seconds, and `problems` names a server that couldn't be told.",
         "operationId": "put_vision_settings",
         "requestBody": {
           "content": {
@@ -25433,7 +25433,7 @@
         "tags": [
           "System"
         ],
-        "description": "Remove who describes and reviews events, and the key. The monitors keep their switches, which do nothing until somebody is set again.",
+        "description": "Remove who describes and reviews events, and the key. The monitors keep their switches, which do nothing until somebody is set again. Running workers of every server stop using it within seconds, and `problems` names a server that couldn't be told.",
         "operationId": "delete_vision_settings",
         "responses": {
           "200": {
@@ -25442,6 +25442,72 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/VisionSettingsResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "jwt": []
+          }
+        ]
+      }
+    },
+    "/api/v3/zmnext/vision/reload": {
+      "post": {
+        "tags": [
+          "System"
+        ],
+        "description": "Give the workers of this server the saved setting. The server that saved it asks the others for this by itself.",
+        "operationId": "reload_vision_settings",
+        "responses": {
+          "200": {
+            "description": "They get it within seconds",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VisionReloadResponse"
                 }
               }
             }
@@ -46165,6 +46231,21 @@
           }
         }
       },
+      "VisionReloadResponse": {
+        "type": "object",
+        "description": "What a server did with a setting that was changed on another.",
+        "required": [
+          "workers"
+        ],
+        "properties": {
+          "workers": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Monitors of this server that are given the setting.",
+            "minimum": 0
+          }
+        }
+      },
       "VisionSettingsRequest": {
         "type": "object",
         "description": "Who looks at the pictures of the whole installation.",
@@ -46278,6 +46359,13 @@
               "null"
             ],
             "description": "Null: the provider's own address."
+          },
+          "servers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ServerResult"
+            },
+            "description": "Only after a change, and with several servers: how each of the others took it.\n`problems` names those whose cameras still use the old setting."
           }
         }
       },

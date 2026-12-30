@@ -150,7 +150,8 @@ must move, before it raises an alarm or starts a recording. A person who only st
 there counts after 3 seconds. Recordings begin 5 seconds before the alarm, and live
 view shows a box at once. Set `confirm_looks` to ask for more pictures, or to 1 to let
 everything count at once. It needs a zm-next whose detectors
-have it: `applies` in the answer of the `GET` lists it then.
+have it: `applies` in the answer of the `GET` lists it then. The default of 3 is also
+used for the cameras you had before the upgrade.
 
 #### Detection models
 
@@ -297,8 +298,9 @@ whether the pictures go outside: always to a company, and otherwise by the addre
 This machine and private addresses stay inside. A name that can't be looked up
 counts as outside.
 
-A change takes effect at once on every camera that uses the setting, so look at
-`cameras_on` before you choose a company. It says how many there are.
+A change or a removal reaches every camera that uses the setting within seconds, on
+every server that shares the database, so look at `cameras_on` before you choose a
+company. It says how many there are.
 `cameras_on_hidden` counts the ones you may not see.
 
 `POST /api/v3/zmnext/vision/test` sends a picture that zm-api draws, never one from
@@ -317,9 +319,14 @@ curl -X PUT "$API/api/v3/monitors/3/vision" -H "Authorization: Bearer $TOKEN" \
   the address stay the same. Give it again when you change either, or send
   `"api_key": null` to remove it.
 - Servers that share a database share this setting. They need the same
-  `[zmnext.secrets].key_file`, or only the server that saved the key can read it. A
-  change reaches the workers of the server that took it within seconds, and those
-  of the others when they next start.
+  `[zmnext.secrets].key_file`, or only the server that saved the key can read it.
+- The server that takes a change tells the others, which needs `[cluster]` as in
+  [Multi-server installs](multi-server.md). `servers` in the answer says how each
+  took it. `problems` names a server whose cameras go on with the old setting
+  because it couldn't be told. Its zm-api looks for a new setting every minute, and
+  a camera's worker also takes it when it next starts. To be sure that no picture
+  goes to the old address meanwhile, stop that server's cameras or take the key back
+  at the company.
 - Both start on what the detector finds, so the monitor's `Analysing` has to be on.
   A monitor gets a description when something appears, and then at most every 30
   seconds while the detector reports something.

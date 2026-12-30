@@ -314,6 +314,7 @@ use crate::util::claim::UserClaims;
         crate::handlers::vision::put_vision_settings,
         crate::handlers::vision::delete_vision_settings,
         crate::handlers::vision::test_vision_settings,
+        crate::handlers::vision::reload_vision_settings,
         crate::handlers::vision::get_monitor_vision,
         crate::handlers::vision::put_monitor_vision,
         crate::handlers::monitor_pipeline::get_monitor_zmnext_status,

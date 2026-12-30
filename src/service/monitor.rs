@@ -1177,6 +1177,11 @@ async fn purge_monitor(state: &AppState, id: u32) -> AppResult<()> {
         .filter(event_summaries::Column::MonitorId.eq(id))
         .exec(db)
         .await?;
+    // zm-api's own tables, which a failed migration can leave out: that mustn't
+    // keep the monitor.
+    if let Err(e) = repo::zmnext_monitor::forget(db, id).await {
+        tracing::warn!("Purge of monitor {id}: its zm-next settings are still there: {e}");
+    }
     let scheduled = scheduled_actions_involving(state, id).await?;
     monitors::Entity::delete_by_id(id).exec(db).await?;
     if scheduled {

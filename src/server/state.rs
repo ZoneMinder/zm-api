@@ -71,6 +71,9 @@ pub struct AppState {
     pub assistant_calls: Arc<crate::service::assistant::Calls>,
     /// The zm-next monitors whose alarms someone turned off.
     pub alarms_held_off: Arc<crate::service::zmnext::alarm::HeldOff>,
+    /// Who describes events, as this server's workers were told last. `None` until
+    /// it was looked at.
+    pub vision_seen: Arc<tokio::sync::Mutex<Option<crate::service::vision::Row>>>,
     /// This host's server id as ZoneMinder's own daemons and web UI work it
     /// out (`ZM_SERVER_ID`, else `ZM_SERVER_NAME` or `ZM_SERVER_HOST` looked
     /// up in `Servers`): which monitors this host's zmdc.pl runs. `None`
@@ -504,6 +507,7 @@ impl AppState {
             webrtc_slots: Default::default(),
             assistant_calls: Default::default(),
             alarms_held_off: Default::default(),
+            vision_seen: Default::default(),
         })
     }
 
@@ -573,6 +577,7 @@ impl AppState {
             webrtc_slots: Default::default(),
             assistant_calls: Default::default(),
             alarms_held_off: Default::default(),
+            vision_seen: Default::default(),
         }
     }
 
