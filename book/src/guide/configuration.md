@@ -145,6 +145,12 @@ what it would have without. `GET /api/v3/zmnext/models` lists the models that ca
 named there. A monitor with a stored pipeline doesn't use these settings: its
 pipeline has its own.
 
+If a camera records things that aren't there, set `confirm_looks`, such as
+`{"confirm_looks": 3}`. The detector must then find something in that many pictures
+before it raises an alarm or starts a recording. Live view shows its box at once.
+Without the setting everything counts at once. It needs a zm-next whose detectors
+have it: `applies` in the answer of the `GET` lists it then.
+
 #### Detection models
 
 zm-next comes without models. Its source has a script that downloads the first

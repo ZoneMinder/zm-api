@@ -147,6 +147,7 @@ const CFG_KEYS: &[(&str, &[&str])] = &[
             "stream_filter",
             "max_fps",
             "still_after",
+            "confirm_looks",
             "hw",
             "codec",
         ],
@@ -159,6 +160,7 @@ const CFG_KEYS: &[(&str, &[&str])] = &[
             "input_size",
             "max_fps",
             "still_after",
+            "confirm_looks",
             "zones",
             "low_priority",
             "conf_threshold",
@@ -217,6 +219,7 @@ const CFG_KEYS: &[(&str, &[&str])] = &[
         "detect_seg",
         &[
             "model_path",
+            "confirm_looks",
             "class_filter",
             "class_names",
             "conf_threshold",
@@ -1066,6 +1069,9 @@ mod tests {
         for (kind, cfg) in [
             ("decode_detect", json!({ "model_format": "yolox" })),
             ("detect_onnx", json!({ "model_format": "d_fine" })),
+            ("decode_detect", json!({ "confirm_looks": 3 })),
+            ("detect_onnx", json!({ "confirm_looks": 3 })),
+            ("detect_seg", json!({ "confirm_looks": 3 })),
             (
                 "audio_detect",
                 json!({ "input_type": "ced", "window_sec": 2, "hop_sec": 1 }),

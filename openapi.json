@@ -32492,6 +32492,15 @@
             "format": "double",
             "description": "0 to 1. A model brings the one that suits it."
           },
+          "confirm_looks": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "In how many pictures something must be found before it raises an alarm or\nstarts a recording. 1: at once.",
+            "minimum": 0
+          },
           "hw": {
             "type": [
               "string",

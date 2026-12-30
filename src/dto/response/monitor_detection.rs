@@ -33,6 +33,9 @@ pub struct DetectionSettings {
     pub max_fps: Option<f64>,
     /// Seconds. 0: never.
     pub still_after: Option<f64>,
+    /// In how many pictures something must be found before it raises an alarm or
+    /// starts a recording. 1: at once.
+    pub confirm_looks: Option<u32>,
     pub hw: Option<String>,
     /// `[0]` for the main stream, `[1]` for the second one. Empty: the smallest.
     pub stream_filter: Option<Vec<u32>>,

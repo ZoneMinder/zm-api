@@ -36,6 +36,7 @@ pub const SETTINGS: &[&str] = &[
     "motion",
     "max_fps",
     "still_after",
+    "confirm_looks",
     "hw",
     "stream_filter",
 ];
@@ -66,6 +67,7 @@ pub fn applies(kind: &str, key: &str) -> bool {
                 | "roi_motion"
                 | "max_fps"
                 | "still_after"
+                | "confirm_looks"
         ),
         _ => false,
     }
@@ -530,6 +532,32 @@ mod tests {
         let d = Detection::layer(&software, &models, Some(&newer), limited, Settings::new());
         assert_eq!(d.effective["max_fps"], 3.0);
         assert_eq!(d.effective["still_after"], 30);
+    }
+
+    /// Only when somebody asks, and only where the detector has it.
+    #[test]
+    fn how_often_something_must_be_seen_is_a_setting() {
+        let models = Models::new(&PipelineConfig::default(), Vec::new());
+        let mut newer = schema();
+        newer["properties"]["confirm_looks"] =
+            json!({"type": "integer", "minimum": 1, "maximum": 10});
+        let own = map(json!({"confirm_looks": 3}));
+        assert_eq!(problems(&own, &newer), []);
+        assert_eq!(problems(&own, &schema())[0].path, "confirm_looks");
+        let wrong = map(json!({"confirm_looks": 11}));
+        assert_eq!(problems(&wrong, &newer)[0].path, "confirm_looks");
+        for software_detect in [false, true] {
+            let cfg = PipelineConfig {
+                software_detect,
+                ..Default::default()
+            };
+            let layer = |schema: &Value, own: &Settings| {
+                Detection::layer(&cfg, &models, Some(schema), PLAIN, own.clone()).effective
+            };
+            assert_eq!(layer(&newer, &own)["confirm_looks"], 3);
+            assert!(!layer(&schema(), &own).contains_key("confirm_looks"));
+            assert!(!layer(&newer, &Settings::new()).contains_key("confirm_looks"));
+        }
     }
 
     #[test]
