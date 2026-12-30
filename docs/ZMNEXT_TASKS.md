@@ -37,11 +37,11 @@ binary = "zm-core"                   # resolved under daemon.bin_path
 
 [zmnext.pipeline]
 dir = "/var/lib/zm-api/pipelines"    # generated monitor_{id}.json files
-model_path = "/var/lib/zm-api/models/yolo26n.onnx"
-# models_dir = "/var/lib/zm-api/models"  # models a graph may name; default: model_path's directory
+# model_path = "/var/lib/zm-api/models/d_fine_s.onnx"  # default: picked from those installed
+# models_dir = "/var/lib/zm-api/models"  # models a graph may name; default: model_path's directory, else this
 detect_hw = "auto"
-detect_input_size = 640
-detect_conf_threshold = 0.35
+# detect_input_size = 640            # default: the model's own, else 640
+# detect_conf_threshold = 0.5        # default: what suits the model
 rtsp_transport = "tcp"
 # mqtt_url = "mqtt://localhost:1883"  # optional output_mqtt stage
 

@@ -8,6 +8,23 @@ recognisable path forward.
 
 ## [Unreleased]
 
+### Added
+- **D-FINE, RF-DETR and YOLOX detectors on zm-next**, all Apache-2.0. zm-api
+  recognises them by their files and gives each the picture size and confidence
+  that suit it. `GET /api/v3/zmnext/models` shows the licence and settings of each
+  model. When none is installed, it gives the command that fetches one.
+- The vision plugins take a `provider`. Their API keys are stored encrypted, and a
+  stored key never goes to another provider.
+- Detectors fetched with zm-next's script can be used without registering them.
+
+### Changed
+- **New installs no longer default to YOLO26.** zm-api takes D-FINE S on a GPU and
+  YOLOX S on a processor when they are installed. An install that already uses
+  zm-next keeps its model.
+- A CED sound model listens to 2 seconds of sound every second, and its sounds no
+  longer start a recording by themselves. Rules in `analytics_rules` do.
+- An older zm-next is not sent settings it doesn't have.
+
 ## [3.0.0-alpha.4]
 
 **This version works beside ZoneMinder 1.39.41 and newer.** alpha.3 needed
