@@ -60,9 +60,17 @@ recognisable path forward.
   characters.
 - `count` in a search response follows the question. When a word can't be counted
   by, as in "how many red cars", `count` is null and `approximate_count` has the
-  number and the words it leaves out.
+  number and the words it leaves out. The same goes for a count of objects while
+  events it would cover are not in the index.
 
 ### Fixed
+- A slow model server for event search held up the recordings of every camera.
+- Dropping deleted events from the search index held up ZoneMinder's updates of
+  events once an hour.
+- The search index takes any text on a database made with latin1. An index that
+  is there already is converted at the next start.
+- Reranking failed, without a trace, on Text Embeddings Inference with more than
+  32 results to sort. They go 32 at a time now, and the log has any failure.
 - Event search was on, and always empty, with a database that can't store
   vectors. It is off there now.
 - A search with a narrow filter, such as one day, could miss events that matched.

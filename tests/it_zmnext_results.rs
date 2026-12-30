@@ -1261,16 +1261,29 @@ async fn every_review_of_an_event_is_searchable() {
     task.await.unwrap();
 
     use sea_orm::{ConnectionTrait, Statement};
-    let rows = db
-        .query_all_raw(Statement::from_string(
-            db.get_database_backend(),
-            format!("SELECT `text`, classes FROM zmnext_event_vectors WHERE event_id = {event}"),
-        ))
-        .await
-        .unwrap();
+    let both = "It knocks one over.\nA fox by the bins.";
+    let mut rows = Vec::new();
+    // Search indexes an event when its turn comes.
+    for _ in 0..200 {
+        rows = db
+            .query_all_raw(Statement::from_string(
+                db.get_database_backend(),
+                format!(
+                    "SELECT `text`, classes FROM zmnext_event_vectors WHERE event_id = {event}"
+                ),
+            ))
+            .await
+            .unwrap();
+        let text = rows
+            .first()
+            .map(|r| r.try_get::<String>("", "text").unwrap());
+        if text.as_deref() == Some(both) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     assert_eq!(rows.len(), 1);
-    let text: String = rows[0].try_get("", "text").unwrap();
-    assert_eq!(text, "It knocks one over.\nA fox by the bins.");
+    assert_eq!(rows[0].try_get::<String>("", "text").unwrap(), both);
     let classes: String = rows[0].try_get("", "classes").unwrap();
     assert!(classes.contains("animal"), "{classes}");
 }

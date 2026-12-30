@@ -11,13 +11,22 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, QueryResult, Statement, Value};
+use sea_orm::{
+    ConnectionTrait, DatabaseConnection, DbBackend, QueryResult, Statement, TransactionTrait, Value,
+};
+use tracing::info;
 
-use super::store::{Embedding, EventPage, EventText, Filter, Hit, UpsertItem, VectorStore};
+use super::store::{
+    EmbedKind, Embedding, EventPage, EventText, Filter, Hit, UpsertItem, VectorStore,
+};
 use super::{SearchError, SearchResult};
 
 /// The zm-api-owned vector index table (additive — never touches ZM's tables).
 const TABLE: &str = "zmnext_event_vectors";
+
+/// What zm-next detected in each event. The index gets it from here, so an event
+/// can be indexed later than it happened, or again. Also zm-api's own.
+const LABELS: &str = "zmnext_event_labels";
 
 /// How many nearest rows to read for each one wanted. The vector index can't
 /// apply a filter, so rows the filter or a deleted event rules out are dropped
@@ -33,12 +42,82 @@ const EXACT_ROWS: u64 = 20_000;
 /// Events [`VectorStore::unindexed`] looks at in one step.
 const EVENT_PAGE: u64 = 500;
 
-/// Rows [`VectorStore::prune`] deletes in one statement.
-const PRUNE_BATCH: u64 = 1000;
+/// Deleted events whose rows [`VectorStore::prune`] drops in one statement.
+const PRUNE_BATCH: usize = 1000;
 
-/// The condition that event `e` is over and has text.
-const HAS_TEXT: &str = "e.EndDateTime IS NOT NULL AND e.StartDateTime IS NOT NULL \
-     AND e.Notes RLIKE '[^[:space:]]'";
+/// The text event `e` is indexed by: what zm-next's descriptions and reviews say,
+/// newest first, or else the event's notes.
+const TEXT: &str = "COALESCE((SELECT LEFT(GROUP_CONCAT(r.summary ORDER BY r.id DESC \
+     SEPARATOR '\n'), 2000) FROM zmnext_review r WHERE r.event_id = e.Id), e.Notes)";
+
+/// The condition that event `e` is over.
+const ENDED: &str = "e.EndDateTime IS NOT NULL AND e.StartDateTime IS NOT NULL";
+
+/// The condition that event `e` is over and has text or labels.
+fn has_words() -> String {
+    format!(
+        "{ENDED} AND ({TEXT} RLIKE '[^[:space:]]' \
+         OR EXISTS (SELECT 1 FROM {LABELS} l WHERE l.event_id = e.Id))"
+    )
+}
+
+/// The condition that event `e` has a row.
+fn has_row() -> String {
+    format!("EXISTS (SELECT 1 FROM {TABLE} v WHERE v.event_id = e.Id)")
+}
+
+/// The columns [`event_text`] reads of event `e`.
+fn event_columns() -> String {
+    format!(
+        "e.Id AS event_id, e.MonitorId AS monitor_id, e.StartDateTime AS start, \
+         {TEXT} AS words, \
+         (SELECT GROUP_CONCAT(g.Name SEPARATOR '\n') FROM Events_Tags et \
+          JOIN Tags g ON g.Id = et.TagId WHERE et.EventId = e.Id) AS tags, \
+         (SELECT l.labels FROM {LABELS} l WHERE l.event_id = e.Id) AS labels, \
+         (SELECT v.`text` FROM {TABLE} v WHERE v.event_id = e.Id LIMIT 1) AS indexed"
+    )
+}
+
+fn event_text(r: QueryResult) -> Result<EventText, sea_orm::DbErr> {
+    let start: sea_orm::prelude::DateTime = r.try_get("", "start")?;
+    let words: Option<String> = r.try_get("", "words")?;
+    let tags: Option<String> = r.try_get("", "tags")?;
+    let labels: Option<String> = r.try_get("", "labels")?;
+    let list = |all: Option<String>| -> Vec<String> {
+        all.unwrap_or_default()
+            .split(['\n', ','])
+            .map(|t| t.trim().to_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect()
+    };
+    Ok(EventText {
+        event_id: r.try_get("", "event_id")?,
+        monitor_id: r.try_get("", "monitor_id")?,
+        ts: crate::util::datetime_to_utc(start).as_second(),
+        text: words.unwrap_or_default(),
+        tags: list(tags),
+        labels: list(labels),
+        indexed: r.try_get("", "indexed")?,
+    })
+}
+
+/// The monitor and time of a filter, as a condition on event `e`.
+fn event_clause(f: &Filter) -> (String, Vec<Value>) {
+    let mut clause = String::new();
+    let mut params = Vec::new();
+    if !f.monitor_ids.is_empty() {
+        let places = vec!["?"; f.monitor_ids.len()].join(",");
+        clause.push_str(&format!(" AND e.MonitorId IN ({places})"));
+        params.extend(f.monitor_ids.iter().map(|id| Value::from(*id)));
+    }
+    for (bound, op) in [(f.from, ">="), (f.to, "<=")] {
+        if let Some(at) = bound.and_then(|s| jiff::Timestamp::from_second(s).ok()) {
+            clause.push_str(&format!(" AND e.StartDateTime {op} ?"));
+            params.push(Value::from(crate::util::utc_to_datetime(at)));
+        }
+    }
+    (clause, params)
+}
 
 /// The labels as the `classes` column holds them: "person,hot dog,". The comma
 /// at the end tells a row written this way from the older "person dog".
@@ -159,6 +238,69 @@ impl MariaDbVectorStore {
             .map_err(store_err)
     }
 
+    async fn execute(&self, sql: String, params: Vec<Value>) -> SearchResult<u64> {
+        let done = self.db.execute_raw(self.st(sql, params)).await;
+        Ok(done.map_err(store_err)?.rows_affected())
+    }
+
+    /// The statement that writes a row: `verb` is INSERT or REPLACE.
+    fn write(&self, verb: &str, on_duplicate: &str, item: &UpsertItem) -> Statement {
+        let event_id = (item.event_id != 0).then_some(item.event_id);
+        self.st(
+            format!(
+                "{verb} INTO {TABLE} \
+                 (event_id, monitor_id, ts, kind, classes, vec, `text`, created_at) \
+                 VALUES (?, ?, ?, ?, ?, VEC_FromText(?), ?, UTC_TIMESTAMP()) {on_duplicate}"
+            ),
+            vec![
+                Value::from(event_id),
+                Value::from(item.monitor_id),
+                Value::from(item.ts),
+                Value::from(item.kind.as_str()),
+                Value::from(class_list(&item.classes)),
+                Value::from(Self::vec_text(&item.vec)),
+                Value::from(item.text.clone()),
+            ],
+        )
+    }
+
+    /// Drop the rows of `table` whose event is gone. The ids are read first,
+    /// because a DELETE that looks at Events locks every row it looks at until it
+    /// ends, and ZoneMinder's updates of those events wait for it.
+    async fn prune_table(&self, table: &str) -> SearchResult<u64> {
+        let gone = format!(
+            "SELECT DISTINCT t.event_id FROM {table} t WHERE t.event_id > ? AND NOT {} \
+             ORDER BY t.event_id LIMIT {PRUNE_BATCH}",
+            event_exists("t")
+        );
+        let mut last = 0u64;
+        let mut total = 0;
+        loop {
+            let ids = self
+                .rows(gone.clone(), vec![Value::from(last)])
+                .await?
+                .iter()
+                .map(|r| r.try_get("", "event_id"))
+                .collect::<Result<Vec<u64>, _>>()
+                .map_err(store_err)?;
+            let Some(&end) = ids.last() else {
+                return Ok(total);
+            };
+            let marks = vec!["?"; ids.len()].join(",");
+            let batch = ids.len();
+            total += self
+                .execute(
+                    format!("DELETE FROM {table} WHERE event_id IN ({marks})"),
+                    ids.into_iter().map(Value::from).collect(),
+                )
+                .await?;
+            if batch < PRUNE_BATCH {
+                return Ok(total);
+            }
+            last = end;
+        }
+    }
+
     /// One row's number `n`.
     async fn number(&self, sql: String, params: Vec<Value>) -> SearchResult<u64> {
         let rows = self.rows(sql, params).await?;
@@ -258,13 +400,33 @@ impl VectorStore for MariaDbVectorStore {
                FULLTEXT INDEX ft_text (`text`),\
                INDEX idx_monitor_ts (monitor_id, ts),\
                INDEX idx_event (event_id)\
-             ) ENGINE=InnoDB",
+             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
             dim = self.dim
         );
-        self.db
-            .execute_raw(self.st(sql, vec![]))
-            .await
-            .map_err(store_err)?;
+        self.execute(sql, vec![]).await?;
+        // It used to have the character set of the database, often latin1, which
+        // can't hold every tag or description.
+        let sql = "SELECT COUNT(*) AS n FROM information_schema.COLUMNS \
+                   WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? \
+                   AND COLUMN_NAME = 'text' AND CHARACTER_SET_NAME <> 'utf8mb4'";
+        if self.number(sql.into(), vec![Value::from(TABLE)]).await? > 0 {
+            info!("event search: converting {TABLE} to utf8mb4");
+            self.execute(
+                format!("ALTER TABLE {TABLE} CONVERT TO CHARACTER SET utf8mb4"),
+                vec![],
+            )
+            .await?;
+        }
+        self.execute(
+            format!(
+                "CREATE TABLE IF NOT EXISTS {LABELS} (\
+                   event_id BIGINT UNSIGNED NOT NULL PRIMARY KEY,\
+                   labels TEXT NOT NULL\
+                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
+            ),
+            vec![],
+        )
+        .await?;
         // One that was there keeps the width it has, "vector(384)".
         let sql = "SELECT CAST(REGEXP_SUBSTR(COLUMN_TYPE, '[0-9]+') AS SIGNED) AS n \
                    FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() \
@@ -281,32 +443,48 @@ impl VectorStore for MariaDbVectorStore {
         Ok(())
     }
 
+    // Both are one statement a row, so that two writers of the same event (its
+    // ingest and the backfill, or two servers) can't collide on the unique key.
     async fn upsert(&self, items: &[UpsertItem]) -> SearchResult<()> {
         for item in items {
-            // One statement, so that two writers of the same event (its ingest and
-            // the backfill, or two servers) can't collide on the unique key.
-            let event_id = (item.event_id != 0).then_some(item.event_id);
             self.db
-                .execute_raw(self.st(
-                    format!(
-                        "REPLACE INTO {TABLE} \
-                         (event_id, monitor_id, ts, kind, classes, vec, `text`, created_at) \
-                         VALUES (?, ?, ?, ?, ?, VEC_FromText(?), ?, UTC_TIMESTAMP())"
-                    ),
-                    vec![
-                        Value::from(event_id),
-                        Value::from(item.monitor_id),
-                        Value::from(item.ts),
-                        Value::from(item.kind.as_str()),
-                        Value::from(class_list(&item.classes)),
-                        Value::from(Self::vec_text(&item.vec)),
-                        Value::from(item.text.clone()),
-                    ],
-                ))
+                .execute_raw(self.write("REPLACE", "", item))
                 .await
                 .map_err(store_err)?;
         }
         Ok(())
+    }
+
+    async fn insert_new(&self, items: &[UpsertItem]) -> SearchResult<()> {
+        // Not INSERT IGNORE, which would also store a text the column can't hold
+        // with question marks in it.
+        let keep = "ON DUPLICATE KEY UPDATE event_id = event_id";
+        for item in items {
+            self.db
+                .execute_raw(self.write("INSERT", keep, item))
+                .await
+                .map_err(store_err)?;
+        }
+        Ok(())
+    }
+
+    async fn check_writes(&self) -> SearchResult<()> {
+        let mut vec = vec![0.0; self.dim as usize];
+        vec[0] = 1.0;
+        let item = UpsertItem {
+            event_id: 0,
+            monitor_id: 0,
+            ts: 0,
+            kind: EmbedKind::Text,
+            vec: Embedding(vec),
+            classes: vec![],
+            text: "a car".into(),
+        };
+        let tx = self.db.begin().await.map_err(store_err)?;
+        tx.execute_raw(self.write("INSERT", "", &item))
+            .await
+            .map_err(store_err)?;
+        tx.rollback().await.map_err(store_err)
     }
 
     async fn search(&self, q: &Embedding, f: &Filter, k: usize) -> SearchResult<Vec<Hit>> {
@@ -349,20 +527,8 @@ impl VectorStore for MariaDbVectorStore {
     async fn count(&self, f: &Filter) -> SearchResult<u64> {
         if !f.has_classes() {
             // Only events with text or detections have a row, and all are asked for.
-            let mut clause = String::new();
-            let mut params = Vec::new();
-            if !f.monitor_ids.is_empty() {
-                let places = vec!["?"; f.monitor_ids.len()].join(",");
-                clause.push_str(&format!(" AND MonitorId IN ({places})"));
-                params.extend(f.monitor_ids.iter().map(|id| Value::from(*id)));
-            }
-            for (bound, op) in [(f.from, ">="), (f.to, "<=")] {
-                if let Some(at) = bound.and_then(|s| jiff::Timestamp::from_second(s).ok()) {
-                    clause.push_str(&format!(" AND StartDateTime {op} ?"));
-                    params.push(Value::from(crate::util::utc_to_datetime(at)));
-                }
-            }
-            let sql = format!("SELECT COUNT(*) AS n FROM Events WHERE TRUE{clause}");
+            let (clause, params) = event_clause(f);
+            let sql = format!("SELECT COUNT(*) AS n FROM Events e WHERE TRUE{clause}");
             return self.number(sql, params).await;
         }
         let (clause, params) = Self::filter_clause("", f);
@@ -377,14 +543,77 @@ impl VectorStore for MariaDbVectorStore {
         if self.number(sql, vec![Value::from(event_id)]).await? == 0 {
             return Ok(false);
         }
-        self.db
-            .execute_raw(self.st(
-                format!("UPDATE {TABLE} SET classes = ? WHERE event_id = ?"),
-                vec![Value::from(class_list(classes)), Value::from(event_id)],
-            ))
-            .await
-            .map_err(store_err)?;
+        self.execute(
+            format!("UPDATE {TABLE} SET classes = ? WHERE event_id = ?"),
+            vec![Value::from(class_list(classes)), Value::from(event_id)],
+        )
+        .await?;
         Ok(true)
+    }
+
+    async fn save_labels(&self, event_id: u64, labels: &[String]) -> SearchResult<()> {
+        let event = self.event(event_id).await?;
+        let mut all = event.map(|e| e.labels).unwrap_or_default();
+        all.extend_from_slice(labels);
+        all.sort();
+        all.dedup();
+        self.execute(
+            format!(
+                "INSERT INTO {LABELS} (event_id, labels) VALUES (?, ?) \
+                 ON DUPLICATE KEY UPDATE labels = VALUES(labels)"
+            ),
+            vec![Value::from(event_id), Value::from(class_list(&all))],
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn event(&self, event_id: u64) -> SearchResult<Option<EventText>> {
+        let sql = format!(
+            "SELECT {} FROM Events e WHERE e.Id = ? AND e.StartDateTime IS NOT NULL",
+            event_columns()
+        );
+        let rows = self.rows(sql, vec![Value::from(event_id)]).await?;
+        rows.into_iter()
+            .next()
+            .map(event_text)
+            .transpose()
+            .map_err(store_err)
+    }
+
+    async fn outdated(&self, since: i64) -> SearchResult<Vec<u64>> {
+        let recent = Filter {
+            from: Some(since),
+            ..Default::default()
+        };
+        let (clause, params) = event_clause(&recent);
+        let sql = format!(
+            "SELECT {} FROM Events e WHERE {ENDED}{clause} AND {}",
+            event_columns(),
+            has_row()
+        );
+        // Compared here and not in SQL: the columns can have different character
+        // sets, and the text was trimmed before it was stored.
+        let mut outdated = Vec::new();
+        for row in self.rows(sql, params).await? {
+            let event = event_text(row).map_err(store_err)?;
+            let described = !event.text.trim().is_empty();
+            if described && event.indexed.as_deref() != Some(event.words().as_str()) {
+                outdated.push(event.event_id);
+            }
+        }
+        Ok(outdated)
+    }
+
+    async fn incomplete(&self, f: &Filter) -> SearchResult<bool> {
+        let (clause, params) = event_clause(f);
+        let sql = format!(
+            "SELECT COUNT(*) AS n FROM (SELECT 1 FROM Events e \
+             WHERE {}{clause} AND NOT {} LIMIT 1) one",
+            has_words(),
+            has_row()
+        );
+        Ok(self.number(sql, params).await? > 0)
     }
 
     async fn unindexed(&self, before: u64, since: Option<i64>) -> SearchResult<EventPage> {
@@ -403,37 +632,19 @@ impl VectorStore for MariaDbVectorStore {
             return Ok(EventPage::default());
         }
         let sql = format!(
-            "SELECT e.Id AS event_id, e.MonitorId AS monitor_id, e.StartDateTime AS start, \
-                    e.Notes AS notes, \
-                    (SELECT GROUP_CONCAT(g.Name SEPARATOR '\n') FROM Events_Tags et \
-                     JOIN Tags g ON g.Id = et.TagId WHERE et.EventId = e.Id) AS tags \
-             FROM Events e \
-             WHERE e.Id >= ? AND e.Id < ? AND {HAS_TEXT} \
-               AND NOT EXISTS (SELECT 1 FROM {TABLE} v WHERE v.event_id = e.Id) \
-             ORDER BY e.Id DESC"
+            "SELECT {} FROM Events e WHERE e.Id >= ? AND e.Id < ? AND {} AND NOT {} \
+             ORDER BY e.Id DESC",
+            event_columns(),
+            has_words(),
+            has_row()
         );
         let rows = self
             .rows(sql, vec![Value::from(oldest), Value::from(before)])
             .await?;
         let events = rows
             .into_iter()
-            .map(|r| {
-                let start: sea_orm::prelude::DateTime = r.try_get("", "start")?;
-                let tags: Option<String> = r.try_get("", "tags")?;
-                Ok(EventText {
-                    event_id: r.try_get("", "event_id")?,
-                    monitor_id: r.try_get("", "monitor_id")?,
-                    ts: crate::util::datetime_to_utc(start).as_second(),
-                    text: r.try_get("", "notes")?,
-                    tags: tags
-                        .unwrap_or_default()
-                        .lines()
-                        .map(|t| t.trim().to_lowercase())
-                        .filter(|t| !t.is_empty())
-                        .collect(),
-                })
-            })
-            .collect::<Result<_, sea_orm::DbErr>>()
+            .map(event_text)
+            .collect::<Result<_, _>>()
             .map_err(store_err)?;
         Ok(EventPage {
             events,
@@ -442,8 +653,8 @@ impl VectorStore for MariaDbVectorStore {
     }
 
     async fn coverage(&self) -> SearchResult<(u64, u64)> {
-        let sql = format!("SELECT COUNT(*) AS n FROM Events e WHERE {HAS_TEXT}");
-        let indexed = format!("{sql} AND EXISTS (SELECT 1 FROM {TABLE} v WHERE v.event_id = e.Id)");
+        let sql = format!("SELECT COUNT(*) AS n FROM Events e WHERE {}", has_words());
+        let indexed = format!("{sql} AND {}", has_row());
         Ok((
             self.number(sql, vec![]).await?,
             self.number(indexed, vec![]).await?,
@@ -451,23 +662,8 @@ impl VectorStore for MariaDbVectorStore {
     }
 
     async fn prune(&self) -> SearchResult<u64> {
-        let sql = format!(
-            "DELETE FROM {TABLE} WHERE event_id IS NOT NULL AND NOT {} LIMIT {PRUNE_BATCH}",
-            event_exists(TABLE)
-        );
-        let mut total = 0;
-        loop {
-            let deleted = self
-                .db
-                .execute_raw(self.st(sql.as_str(), vec![]))
-                .await
-                .map_err(store_err)?
-                .rows_affected();
-            total += deleted;
-            if deleted < PRUNE_BATCH {
-                return Ok(total);
-            }
-        }
+        self.prune_table(LABELS).await?;
+        self.prune_table(TABLE).await
     }
 
     fn backend(&self) -> &'static str {
@@ -478,7 +674,6 @@ impl VectorStore for MariaDbVectorStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::search::store::EmbedKind;
 
     #[test]
     fn vec_text_formats_json_array() {

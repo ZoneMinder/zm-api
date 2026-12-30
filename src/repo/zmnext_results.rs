@@ -234,24 +234,6 @@ pub async fn event_of_track(
         .and_then(|row| row.event_id))
 }
 
-/// The newest descriptions and reviews of an event.
-pub async fn summaries_newest_first(
-    db: &DatabaseConnection,
-    event_id: u64,
-    limit: u64,
-) -> Result<Vec<String>, DbErr> {
-    use zmnext_review::Column;
-    zmnext_review::Entity::find()
-        .select_only()
-        .column(Column::Summary)
-        .filter(Column::EventId.eq(event_id))
-        .order_by_desc(Column::Id)
-        .limit(limit)
-        .into_tuple()
-        .all(db)
-        .await
-}
-
 /// Remove everything found in an event.
 pub async fn delete_by_event<C: ConnectionTrait>(db: &C, event_id: u64) -> Result<(), DbErr> {
     async fn delete<E: ResultTable, C: ConnectionTrait>(db: &C, id: u64) -> Result<(), DbErr> {

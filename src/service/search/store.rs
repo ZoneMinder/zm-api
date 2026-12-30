@@ -9,7 +9,7 @@
 use async_trait::async_trait;
 use sea_orm::{ConnectionTrait, DatabaseConnection, Statement};
 
-use super::SearchResult;
+use super::{understand, SearchResult};
 use crate::configure::search::BackendPref;
 
 /// A dense embedding vector.
@@ -84,8 +84,8 @@ pub struct Hit {
     pub snippet: String,
 }
 
-/// An event with text that is not in the index.
-#[derive(Debug, Clone, PartialEq)]
+/// What an event can be found by.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct EventText {
     pub event_id: u64,
     pub monitor_id: u32,
@@ -94,6 +94,39 @@ pub struct EventText {
     pub text: String,
     /// The names of its tags.
     pub tags: Vec<String>,
+    /// What was detected in it, as [`VectorStore::save_labels`] kept it.
+    pub labels: Vec<String>,
+    /// The text of its row, when it has one.
+    pub indexed: Option<String>,
+}
+
+impl EventText {
+    /// The text to index: its own, or else what was detected.
+    pub fn words(&self) -> String {
+        let text = self.text.trim();
+        if text.is_empty() {
+            self.labels.join(", ")
+        } else {
+            text.to_string()
+        }
+    }
+
+    /// The classes to index: what was detected and its tags. An event nothing
+    /// was detected in gets those its text mentions.
+    pub fn classes(&self) -> Vec<String> {
+        let mut classes = self.labels.clone();
+        let mentioned = if classes.is_empty() {
+            understand::classes_in(&self.text)
+        } else {
+            Vec::new()
+        };
+        for class in self.tags.iter().chain(&mentioned) {
+            if !classes.contains(class) {
+                classes.push(class.clone());
+            }
+        }
+        classes
+    }
 }
 
 /// One step of a walk over the events, newest first.
@@ -111,6 +144,13 @@ pub trait VectorStore: Send + Sync {
     async fn ensure_schema(&self) -> SearchResult<()>;
     /// Insert/replace embedding rows.
     async fn upsert(&self, items: &[UpsertItem]) -> SearchResult<()>;
+    /// Insert the rows of events that have none. Others keep theirs: it can be
+    /// newer than what this writer read.
+    async fn insert_new(&self, items: &[UpsertItem]) -> SearchResult<()>;
+    /// Whether the database takes rows at all. Leaves nothing behind.
+    async fn check_writes(&self) -> SearchResult<()> {
+        Ok(())
+    }
     /// Vector ANN over the pre-filtered set, best-first, up to `k`.
     async fn search(&self, q: &Embedding, f: &Filter, k: usize) -> SearchResult<Vec<Hit>>;
     /// Lexical (FTS/BM25) search over the same pre-filtered set.
@@ -130,12 +170,31 @@ pub trait VectorStore: Send + Sync {
     async fn set_classes(&self, _event_id: u64, _classes: &[String]) -> SearchResult<bool> {
         Ok(false)
     }
-    /// The finished events that have text and no row, among the next few older
-    /// than `before` and started at `since` or later.
+    /// Add to what was detected in an event, for whoever indexes it.
+    async fn save_labels(&self, _event_id: u64, _labels: &[String]) -> SearchResult<()> {
+        Ok(())
+    }
+    /// What an event can be found by, as it is now. `None` when it is gone.
+    async fn event(&self, _event_id: u64) -> SearchResult<Option<EventText>> {
+        Ok(None)
+    }
+    /// The finished events started at `since` or later that got another text
+    /// than the one in their row.
+    async fn outdated(&self, _since: i64) -> SearchResult<Vec<u64>> {
+        Ok(Vec::new())
+    }
+    /// Whether any event that a count with this filter would cover, by its
+    /// monitor and time, has something to find it by and no row.
+    async fn incomplete(&self, _f: &Filter) -> SearchResult<bool> {
+        Ok(false)
+    }
+    /// The finished events that have text or labels and no row, among the next
+    /// few older than `before` and started at `since` or later.
     async fn unindexed(&self, _before: u64, _since: Option<i64>) -> SearchResult<EventPage> {
         Ok(EventPage::default())
     }
-    /// How many finished events have text, and how many of those have a row.
+    /// How many finished events have text or labels, and how many of those have
+    /// a row.
     async fn coverage(&self) -> SearchResult<(u64, u64)> {
         Ok((0, 0))
     }
@@ -234,6 +293,9 @@ impl VectorStore for NullVectorStore {
     async fn upsert(&self, _items: &[UpsertItem]) -> SearchResult<()> {
         Ok(())
     }
+    async fn insert_new(&self, _items: &[UpsertItem]) -> SearchResult<()> {
+        Ok(())
+    }
     async fn search(&self, _q: &Embedding, _f: &Filter, _k: usize) -> SearchResult<Vec<Hit>> {
         Ok(Vec::new())
     }
@@ -280,6 +342,25 @@ mod tests {
                 assert_eq!(choose_backend(pref, native), Err(OFF_NOT_BUILT));
             }
         }
+    }
+
+    #[test]
+    fn what_an_event_is_found_by() {
+        let event = |text: &str, tags: &[&str], labels: &[&str]| EventText {
+            text: text.into(),
+            tags: tags.iter().map(|t| t.to_string()).collect(),
+            labels: labels.iter().map(|l| l.to_string()).collect(),
+            ..Default::default()
+        };
+        let e = event(" A man walks past a car.\n", &["postman"], &["person"]);
+        assert_eq!(e.words(), "A man walks past a car.");
+        assert_eq!(e.classes(), ["person", "postman"], "not the car");
+        let e = event("a man and a car", &["postman"], &[]);
+        assert_eq!(e.classes(), ["postman", "person", "car"]);
+        let e = event(" ", &["dog"], &["dog", "person"]);
+        assert_eq!(e.words(), "dog, person");
+        assert_eq!(e.classes(), ["dog", "person"]);
+        assert_eq!(event("", &["dog"], &[]).words(), "");
     }
 
     #[tokio::test]

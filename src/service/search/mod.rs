@@ -8,17 +8,19 @@
 //! words the answer are chosen by URL, never in-process ONNX.
 //!
 //! What a query says about time and objects is read by rules
-//! ([`understand`]), and the events of before are indexed by [`backfill`].
+//! ([`understand`]). Events are indexed as they happen by [`index`], and those of
+//! before by [`backfill`].
 
 pub mod backfill;
 pub mod cite;
 pub mod fusion;
+pub mod index;
 pub mod mariadb;
 pub mod provider;
 pub mod store;
 pub mod understand;
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use jiff::Zoned;
 use sea_orm::DatabaseConnection;
@@ -26,9 +28,10 @@ use tracing::{info, warn};
 
 use crate::configure::search::SearchConfig;
 use backfill::{Backfill, BackfillProgress, Pace};
+use index::IndexQueue;
 use mariadb::MariaDbVectorStore;
 use provider::{ChatProvider, EmbeddingProvider, HttpInference, RerankProvider};
-use store::{Backend, EmbedKind, Embedding, Filter, Hit, NullVectorStore, UpsertItem, VectorStore};
+use store::{Backend, Embedding, Filter, Hit, NullVectorStore, VectorStore};
 use understand::{Reading, Understood};
 
 /// Errors surfaced by the search subsystem. The HTTP layer maps these to
@@ -66,7 +69,7 @@ pub struct ApproximateCount {
     pub count: u64,
     /// The words it leaves out of account.
     pub ignored: Vec<String>,
-    /// Older events that it would cover are not indexed yet.
+    /// Some events that it would cover are not in the index.
     pub indexing: bool,
 }
 
@@ -81,7 +84,7 @@ impl ApproximateCount {
             ));
         }
         if self.indexing {
-            why.push("older events are still being indexed".to_string());
+            why.push("some events are not in the search index".to_string());
         }
         let what = understood.map_or(String::new(), |u| format!(" for \"{u}\""));
         format!(
@@ -120,6 +123,8 @@ pub struct SearchService {
     /// Why there is no backend.
     off: &'static str,
     backfill: Arc<Mutex<BackfillProgress>>,
+    /// Started with the first event.
+    queue: OnceLock<IndexQueue>,
 }
 
 impl SearchService {
@@ -142,6 +147,7 @@ impl SearchService {
             chat,
             off: store::OFF_BY_SETTING,
             backfill: Default::default(),
+            queue: OnceLock::new(),
         }
     }
 
@@ -189,24 +195,29 @@ impl SearchService {
             backend.as_str()
         );
 
-        let backfill: Arc<Mutex<BackfillProgress>> = Default::default();
-        if backend != Backend::None {
-            tokio::spawn(prune_forever(store.clone()));
-            if config.backfill {
+        let service = Self {
+            off,
+            ..Self::with_components(config, backend, store, http.clone(), http.clone(), http)
+        };
+        if service.enabled() {
+            tokio::spawn(prune_forever(service.store.clone()));
+            if service.config.backfill {
                 let work = Backfill::new(
-                    store.clone(),
-                    http.clone(),
+                    service.store.clone(),
+                    service.embed.clone(),
                     Pace::default(),
-                    backfill.clone(),
-                );
+                    service.backfill.clone(),
+                )
+                .with_queue(service.queue().clone());
                 tokio::spawn(work.run_forever());
             }
         }
-        Self {
-            off,
-            backfill,
-            ..Self::with_components(config, backend, store, http.clone(), http.clone(), http)
-        }
+        service
+    }
+
+    fn queue(&self) -> &IndexQueue {
+        self.queue
+            .get_or_init(|| IndexQueue::start(self.store.clone(), self.embed.clone()))
     }
 
     /// Build a disabled service synchronously (no DB probe) — for tests and the
@@ -257,64 +268,23 @@ impl SearchService {
         &self.store
     }
 
-    /// Embed an event's text and upsert it into the index (embed-at-ingest).
-    /// No-op when disabled or the text is empty. An event nothing was detected
-    /// in gets the classes its text mentions.
-    pub async fn index_text(
-        &self,
-        event_id: u64,
-        monitor_id: u32,
-        ts: i64,
-        classes: Vec<String>,
-        text: String,
-    ) -> SearchResult<()> {
-        if !self.enabled() || text.trim().is_empty() {
-            return Ok(());
+    /// Say that an event has something new to be found by: a text, or labels
+    /// kept with [`Self::save_labels`]. Takes no time and never waits. What it is
+    /// indexed by is read from the database when its turn comes, so save that
+    /// first. An event there is no room for is logged, and left to the backfill.
+    pub fn queue_event(&self, event_id: u64) {
+        if self.enabled() {
+            self.queue().send(event_id);
         }
-        let classes = if classes.is_empty() {
-            understand::classes_in(&text)
-        } else {
-            classes
-        };
-        let vec = self
-            .embed
-            .embed(std::slice::from_ref(&text))
-            .await?
-            .into_iter()
-            .next()
-            .ok_or_else(|| SearchError::Provider("embed returned no vector".into()))?;
-        self.store
-            .upsert(&[UpsertItem {
-                event_id,
-                monitor_id,
-                ts,
-                kind: EmbedKind::Text,
-                vec,
-                classes,
-                text,
-            }])
-            .await
     }
 
-    /// Record what was detected in an event that is over, so that it is found and
-    /// counted by its objects: on the row its description has, or on one of its
-    /// own when nothing described it.
-    pub async fn index_classes(
-        &self,
-        event_id: u64,
-        monitor_id: u32,
-        ts: i64,
-        classes: Vec<String>,
-    ) -> SearchResult<()> {
-        if !self.enabled()
-            || classes.is_empty()
-            || self.store.set_classes(event_id, &classes).await?
-        {
+    /// Add to what was detected in an event, so that it is found and counted by its
+    /// objects once it is indexed.
+    pub async fn save_labels(&self, event_id: u64, labels: &[String]) -> SearchResult<()> {
+        if !self.enabled() || labels.is_empty() {
             return Ok(());
         }
-        let text = classes.join(", ");
-        self.index_text(event_id, monitor_id, ts, classes, text)
-            .await
+        self.store.save_labels(event_id, labels).await
     }
 
     /// Read the time and object words of a query, and add them to `filter`.
@@ -346,15 +316,18 @@ impl SearchService {
         // Cross-encoder rerank (best-effort: keep RRF order if the endpoint fails).
         if self.config.rerank && fused.len() > 1 {
             let docs: Vec<String> = fused.iter().map(|h| h.snippet.clone()).collect();
-            if let Ok(scores) = self.rerank.rerank(query, &docs).await {
-                for (h, s) in fused.iter_mut().zip(scores) {
-                    h.score = s;
+            match self.rerank.rerank(query, &docs).await {
+                Ok(scores) => {
+                    for (h, s) in fused.iter_mut().zip(scores) {
+                        h.score = s;
+                    }
+                    fused.sort_by(|a, b| {
+                        b.score
+                            .partial_cmp(&a.score)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
                 }
-                fused.sort_by(|a, b| {
-                    b.score
-                        .partial_cmp(&a.score)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
+                Err(e) => warn!("event search: the results are not reranked: {e}"),
             }
         }
         fused.truncate(k);
@@ -397,7 +370,7 @@ impl SearchService {
         let mut approximate = None;
         if understand::is_count(query) {
             let found = self.store.count(&filter).await?;
-            let indexing = filter.has_classes() && !self.backfill().covers(filter.from);
+            let indexing = filter.has_classes() && self.store.incomplete(&filter).await?;
             if reading.ignored.is_empty() && !indexing {
                 count = Some(found);
             } else {
@@ -514,6 +487,8 @@ mod tests {
         count: u64,
         /// The filters `recent` and `count` were asked with.
         listed: Mutex<Vec<Filter>>,
+        /// Older events are not indexed.
+        incomplete: bool,
     }
 
     fn hit(id: u64, snippet: &str) -> Hit {
@@ -533,6 +508,12 @@ mod tests {
         }
         async fn upsert(&self, _items: &[UpsertItem]) -> SearchResult<()> {
             Ok(())
+        }
+        async fn insert_new(&self, _items: &[UpsertItem]) -> SearchResult<()> {
+            Ok(())
+        }
+        async fn incomplete(&self, f: &Filter) -> SearchResult<bool> {
+            Ok(self.incomplete && f.from.is_none())
         }
         async fn search(&self, _q: &Embedding, _f: &Filter, _k: usize) -> SearchResult<Vec<Hit>> {
             Ok(self.ann.clone())
@@ -582,6 +563,7 @@ mod tests {
             fts: vec![hit(2, "person at door"), hit(3, "empty scene")],
             count: 7,
             listed: Default::default(),
+            incomplete: false,
         };
         let svc = service(store);
         let hits = svc
@@ -599,6 +581,7 @@ mod tests {
             fts: vec![hit(1, "person at door")],
             count: 42,
             listed: Default::default(),
+            incomplete: false,
         };
         let svc = service(store);
         // "how many" → count tool fires; the mock chat reports unavailable so the
@@ -629,6 +612,7 @@ mod tests {
                 fts: vec![],
                 count: 10,
                 listed: Default::default(),
+                incomplete: false,
             })
         };
         let out = svc(Arc::new(Chat("There were 10 red cars [event 1].")))
@@ -649,29 +633,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_count_is_not_exact_while_events_are_still_being_indexed() {
+    async fn a_count_is_not_exact_while_events_are_not_indexed() {
         let svc = service(CannedStore {
             ann: vec![hit(1, "a car")],
             fts: vec![],
             count: 10,
             listed: Default::default(),
+            incomplete: true,
         });
-        *svc.backfill.lock().unwrap() = BackfillProgress {
-            state: backfill::BackfillState::Running,
-            back_to: Some(0),
-            ..Default::default()
-        };
         let all = svc.answer("how many cars", &Filter::default(), 5).await;
         let all = all.unwrap();
         assert_eq!(all.count, None);
         assert!(all.approximate.unwrap().indexing);
-        assert!(all.answer.unwrap().ends_with("still being indexed."));
-        // Those of yesterday are all done.
+        assert_eq!(
+            all.answer.as_deref(),
+            Some(
+                "The count for \"cars\" is 10. This is not exact, because some events are not in \
+                 the search index."
+            )
+        );
+        // Those of yesterday are all there.
         let day = svc
             .answer("how many cars yesterday", &Filter::default(), 5)
             .await
             .unwrap();
         assert_eq!((day.count, day.approximate), (Some(10), None));
+        // Events are counted where they are, not in the index.
+        let events = svc.answer("how many events", &Filter::default(), 5).await;
+        assert_eq!(events.unwrap().count, Some(10));
     }
 
     /// Says what it was told to, whatever it is asked.
@@ -691,6 +680,7 @@ mod tests {
             fts: vec![],
             count: 3,
             listed: Default::default(),
+            incomplete: false,
         });
         let svc = SearchService {
             store: store.clone(),
@@ -699,6 +689,7 @@ mod tests {
                 fts: vec![],
                 count: 0,
                 listed: Default::default(),
+                incomplete: false,
             })
         };
         let out = svc
@@ -724,6 +715,7 @@ mod tests {
             fts: vec![],
             count: 0,
             listed: Default::default(),
+            incomplete: false,
         };
         for (said, expected) in [
             (

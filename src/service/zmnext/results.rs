@@ -29,10 +29,6 @@ const REPLACES_WITHIN: SignedDuration = SignedDuration::from_hours(1);
 /// How often old results are removed.
 const SWEEP_EVERY: Duration = Duration::from_secs(3600);
 
-/// The characters of an event's descriptions and reviews that go in its search
-/// entry. An embedding model reads about 500 tokens.
-const SEARCH_TEXT: usize = 2000;
-
 /// The ratings a review can have, mildest first.
 pub const RATINGS: [&str; 3] = ["normal", "unusual", "urgent"];
 
@@ -232,22 +228,6 @@ pub fn normalise_plate(plate: &str) -> String {
 /// The first `most` characters, for a column that holds no more.
 fn cut(text: &str, most: usize) -> String {
     text.trim().chars().take(most).collect()
-}
-
-/// What an event's descriptions and reviews say, newest first, for its one
-/// entry in the search index.
-pub async fn search_text(db: &DatabaseConnection, event_id: u64) -> Result<String, DbErr> {
-    let mut out = String::new();
-    for text in repo::summaries_newest_first(db, event_id, 50).await? {
-        if !out.is_empty() {
-            if out.chars().count() + text.chars().count() >= SEARCH_TEXT {
-                break;
-            }
-            out.push('\n');
-        }
-        out.push_str(&text);
-    }
-    Ok(out)
 }
 
 /// Remove the results of deleted events, and those kept for long enough by
