@@ -1455,9 +1455,9 @@ pub fn detector_hardware(cfg: &PipelineConfig) -> Value {
 }
 
 /// The gate above a detector on the processor, which keeps `detector` idle on a
-/// still picture. It compares with the picture of some seconds ago as well, and
-/// lets one through now and then, so that somebody who is far away or slow is
-/// seen. A zm-next without those settings runs without them ([`super::fit`]).
+/// still picture. It compares with the picture of some seconds ago as well, so that
+/// somebody who is far away or slow is seen. A zm-next without that setting runs
+/// without it ([`super::fit`]).
 fn detector_gate(cfg: &PipelineConfig, detector: Value) -> Value {
     json!({
         "id": DETECTOR_GATE,
@@ -1465,7 +1465,6 @@ fn detector_gate(cfg: &PipelineConfig, detector: Value) -> Value {
         "cfg": {
             "gate": true,
             "background_seconds": 2,
-            "probe_interval": 5,
             "motion_events": !detector_decides(cfg),
         },
         "queue_depth": 2,
@@ -1476,11 +1475,11 @@ fn detector_gate(cfg: &PipelineConfig, detector: Value) -> Value {
 /// The detector as stages of its own, where `decode_detect` can't be used:
 /// `decode_ffmpeg → (privacy_mask →) motion_gate → detect_onnx`
 /// ([`detector_gate`]). While something moves, the detector takes the newest
-/// picture each time it is ready and the rest are dropped. On a
-/// processor it has one thread, so a camera never takes much more than one core.
-/// OpenVINO looks at more pictures there, but on every core, and zm-next can't
-/// limit it, so that is only for who asks for it with `detect_hw`. Recording goes
-/// before detecting when the processor can't do both.
+/// picture each time it is ready and the rest are dropped. On a processor it has
+/// one thread, so a camera never takes much more than one core.
+/// OpenVINO is somewhat faster there, but an older zm-next can't keep it from
+/// taking every core, so that is only for who asks for it with `detect_hw`.
+/// Recording goes before detecting when the processor can't do both.
 /// [`fill_monitor_frame`] sets the size of the pictures.
 fn software_detector(
     cfg: &PipelineConfig,
@@ -1490,11 +1489,15 @@ fn software_detector(
     let mut detect_cfg = detector_hardware(cfg);
     detect_cfg["model_path"] = json!(cfg.model_path.to_string_lossy());
     detect_cfg["low_priority"] = json!(true);
+    if detect_cfg.get("openvino_device").is_some() {
+        // Its own default, but OpenVINO only keeps to it when told.
+        detect_cfg["threads"] = json!(1);
+    }
     let zones = detect_zones(zones);
     if !zones.is_empty() {
         detect_cfg["zones"] = json!(zones);
     }
-    let gate = detector_gate(
+    let mut gate = detector_gate(
         cfg,
         json!({
             "id": "detect",
@@ -1503,6 +1506,9 @@ fn software_detector(
             "queue_depth": 1,
         }),
     );
+    // A look now and then at a still picture. Only for a detector with
+    // `still_after`: another reports a parked car each time.
+    set_cfg(&mut gate, "probe_interval", json!(5));
     json!({
         "id": "decode_detector",
         "kind": "decode_ffmpeg",
@@ -1755,13 +1761,13 @@ pub(crate) mod tests {
             };
             let detect = made(&cfg, &[privacy_zone()], Analysis::Detect);
             let cfg = find(&detect, "detect_onnx").unwrap()["cfg"].clone();
-            (cfg["ep"].clone(), cfg["openvino_device"].clone())
+            json!([cfg["ep"], cfg["openvino_device"], cfg["threads"]])
         };
-        assert_eq!(ep("openvino", true), (json!("openvino"), json!("CPU")));
+        assert_eq!(ep("openvino", true), json!(["openvino", "CPU", 1]));
         // zm-next's own default, an Intel GPU.
-        assert_eq!(ep("openvino", false), (json!("openvino"), Value::Null));
+        assert_eq!(ep("openvino", false), json!(["openvino", null, null]));
         for hw in ["auto", "cpu", "cuda", "vaapi"] {
-            assert_eq!(ep(hw, true), (json!("cpu"), Value::Null), "{hw}");
+            assert_eq!(ep(hw, true), json!(["cpu", null, null]), "{hw}");
         }
     }
 
@@ -2682,7 +2688,7 @@ pub(crate) mod tests {
             assert!(is_detector_gate(gate), "{doc}");
             assert_eq!(
                 gate["cfg"],
-                json!({"gate": false, "background_seconds": 2, "probe_interval": 5,
+                json!({"gate": false, "background_seconds": 2,
                        "motion_events": false, "frame_width": 1920, "frame_height": 1080}),
                 "`gate` as was set for the detector"
             );
