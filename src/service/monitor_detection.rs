@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use super::monitor_acl::MonitorScope;
 use super::monitor_pipeline::{
-    apply_to_worker, as_offered, available, invalid_pipeline, models, reload_worker, runs_here,
+    apply_to_worker, as_offered, available, invalid_pipeline, models, reload_or_later, runs_here,
     WorkerApply,
 };
 use crate::dto::response::monitor_detection::*;
@@ -54,7 +54,7 @@ pub(super) async fn pipeline_config(
 
 /// Whether the monitor's detector takes its settings from here.
 pub(super) async fn in_use(state: &AppState, monitor_id: u32) -> AppResult<bool> {
-    Ok(runs_here(state, monitor_id).await
+    Ok(runs_here(state, monitor_id).await?
         && repo::monitor_pipeline::find_by_monitor(state.db(), monitor_id)
             .await?
             .is_none())
@@ -190,7 +190,7 @@ async fn apply(
             "monitor {}: worker refused its default pipeline ({errors:?}); restarting it",
             monitor.id
         );
-        reload_worker(state, monitor.id).await;
+        reload_or_later(state, monitor.id).await;
     }
     Ok(about_settings)
 }

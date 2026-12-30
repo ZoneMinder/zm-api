@@ -47,7 +47,7 @@ pub async fn get_by_monitor_id(
     let item = repo::monitor_status::find_by_monitor_id(state.db(), monitor_id).await?;
     let item = item.ok_or_else(|| status_not_found(monitor_id))?;
     let mut response = MonitorStatusResponse::from(&item);
-    if crate::service::monitor_pipeline::runs_here(state, monitor_id).await {
+    if crate::service::monitor_pipeline::runs_here(state, monitor_id).await? {
         use crate::entity::sea_orm_active_enums::Analysing;
         use crate::service::zmnext::alarm;
         // Any shared memory there is was left behind by zmc.

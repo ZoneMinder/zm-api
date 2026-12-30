@@ -11,7 +11,7 @@ use serde_json::json;
 use super::monitor_acl::MonitorScope;
 use super::monitor_detection::{in_use, visible, worker};
 use super::monitor_pipeline::{
-    apply_to_worker, available, invalid_pipeline, refresh_soon, reload_worker, WorkerApply,
+    apply_to_worker, available, invalid_pipeline, refresh_soon, reload_or_later, WorkerApply,
 };
 use crate::cluster::system::fan_out;
 use crate::cluster::{owner, Owner};
@@ -452,7 +452,7 @@ pub async fn replace_monitor(
                 "monitor {monitor_id}: worker refused its default pipeline ({errors:?}); \
                  restarting it"
             );
-            reload_worker(state, monitor_id).await;
+            reload_or_later(state, monitor_id).await;
         }
     }
     of_monitor(state, &monitor).await

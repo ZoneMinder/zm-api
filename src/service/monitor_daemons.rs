@@ -89,12 +89,16 @@ fn log_manager(
     id: u32,
     what: &str,
     r: crate::error::AppResult<crate::daemon::ipc::DaemonResponse>,
-) {
+) -> Result<(), String> {
     match r {
         Ok(resp) if resp.success => info!("monitor {id}: {what}: {}", resp.message),
         Ok(resp) => warn!("monitor {id}: {what}: {}", resp.message),
-        Err(e) => warn!("monitor {id}: {what} failed: {e}"),
+        Err(e) => {
+            warn!("monitor {id}: {what} failed: {e}");
+            return Err(e.to_string());
+        }
     }
+    Ok(())
 }
 
 /// Whether another server's daemon manager runs this monitor. zm-api's own
@@ -121,14 +125,28 @@ pub async fn created(state: &AppState, m: &MonitorModel) {
         Some(_) if runs_elsewhere(state, m) => {}
         // The manager starts whatever it is asked to, so ask only for a
         // monitor that captures (#319).
-        Some(dm) if should_run(m) => log_manager(m.id, "start", dm.start_monitor(m.id).await),
+        Some(dm) if should_run(m) => {
+            let _ = log_manager(m.id, "start", dm.start_monitor(m.id).await);
+        }
         Some(_) => {}
         None => passive_start(state, m).await,
     }
 }
 
-/// A monitor was saved: stop its daemons as they were, start them as saved.
+/// A monitor was saved: stop its daemons as they were, start them as saved. When that
+/// can't be done now, they go on as they were and a zm-next worker is seen to later.
 pub async fn updated(state: &AppState, old: &MonitorModel, new: &MonitorModel) {
+    if try_update(state, old, new).await.is_err() {
+        super::monitor_pipeline::refresh_soon(state, new.id, "settings");
+    }
+}
+
+/// [`updated`], or why the daemons still run as they were.
+pub(super) async fn try_update(
+    state: &AppState,
+    old: &MonitorModel,
+    new: &MonitorModel,
+) -> Result<(), String> {
     match &state.daemon_manager {
         // Moved to another server: stop it here, and that server starts it.
         Some(dm) if runs_elsewhere(state, new) => {
@@ -142,6 +160,7 @@ pub async fn updated(state: &AppState, old: &MonitorModel, new: &MonitorModel) {
                 zmdc(state, "stop", old).await;
             }
             passive_start(state, new).await;
+            Ok(())
         }
     }
 }
@@ -149,7 +168,9 @@ pub async fn updated(state: &AppState, old: &MonitorModel, new: &MonitorModel) {
 /// A monitor is about to be deleted.
 pub async fn deleting(state: &AppState, m: &MonitorModel) {
     match &state.daemon_manager {
-        Some(dm) => log_manager(m.id, "stop", dm.stop_monitor(m.id).await),
+        Some(dm) => {
+            let _ = log_manager(m.id, "stop", dm.stop_monitor(m.id).await);
+        }
         None => zmdc(state, "stop", m).await,
     }
 }
@@ -159,17 +180,20 @@ pub async fn set_state(state: &AppState, m: &MonitorModel, action: Action) {
     if state.daemon_manager.is_some() && runs_elsewhere(state, m) {
         return;
     }
-    match (&state.daemon_manager, action) {
-        (Some(dm), Action::Start) => log_manager(m.id, "start", dm.start_monitor(m.id).await),
-        (Some(dm), Action::Stop) => log_manager(m.id, "stop", dm.stop_monitor(m.id).await),
-        (Some(dm), Action::Restart) => log_manager(m.id, "restart", dm.restart_monitor(m.id).await),
-        (None, Action::Start) => passive_start(state, m).await,
-        (None, Action::Stop) => zmdc(state, "stop", m).await,
-        (None, Action::Restart) => {
+    let Some(dm) = &state.daemon_manager else {
+        if action != Action::Start {
             zmdc(state, "stop", m).await;
+        }
+        if action != Action::Stop {
             passive_start(state, m).await;
         }
-    }
+        return;
+    };
+    let _ = match action {
+        Action::Start => log_manager(m.id, "start", dm.start_monitor(m.id).await),
+        Action::Stop => log_manager(m.id, "stop", dm.stop_monitor(m.id).await),
+        Action::Restart => log_manager(m.id, "restart", dm.restart_monitor(m.id).await),
+    };
 }
 
 #[cfg(test)]

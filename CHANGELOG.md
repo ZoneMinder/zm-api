@@ -128,6 +128,10 @@ recognisable path forward.
 ### Fixed
 - A stored pipeline that keeps or sends single pictures takes zone changes while it
   runs. It needed a restart for each.
+- A change of a monitor's zones or settings that can't be given to its zm-next worker
+  now is given later, and changes arrive in order. `problems` says so meanwhile.
+- A monitor on zm-next stays on it, and its worker goes on, when the database can't
+  be read for a moment.
 - A viewer who connects just after a zm-next pipeline changed starts with a picture
   from the new one.
 - Saving a zone or a monitor in ZoneMinder's own console restarts the worker of a

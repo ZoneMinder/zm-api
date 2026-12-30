@@ -224,10 +224,11 @@ pub async fn delete(state: &AppState, monitor_id: u32, scope: &MonitorScope) -> 
 /// Whether zm-next captures this monitor here. The monitor's switch stays on
 /// after a hand-back to ZoneMinder's own daemons, which start zmc whatever it
 /// says, so the switch alone doesn't tell.
-pub async fn runs_here(state: &AppState, monitor_id: u32) -> bool {
-    state.config.zmnext.enabled
-        && state.daemon_manager.is_some()
-        && repo::zmnext_monitor::is_enabled(state.db(), monitor_id).await
+pub async fn runs_here(state: &AppState, monitor_id: u32) -> AppResult<bool> {
+    match &state.daemon_manager {
+        Some(mgr) if state.config.zmnext.enabled => mgr.use_zmnext(monitor_id).await,
+        _ => Ok(false),
+    }
 }
 
 /// The monitors [`runs_here`] is true of, some of which another server may run.
@@ -296,44 +297,76 @@ pub fn zones_changed(state: &AppState, monitor_id: u32) {
 }
 
 /// Give the monitor's zm-next worker, if it has one, a pipeline made anew because
-/// `what` changed. Shortly and in the background.
+/// `what` changed. Shortly and in the background, and again until it works. The
+/// worker's status says so while it doesn't.
 pub(super) fn refresh_soon(state: &AppState, monitor_id: u32, what: &'static str) {
-    /// Monitors with an apply already on its way.
-    static PENDING: std::sync::LazyLock<dashmap::DashSet<u32>> =
-        std::sync::LazyLock::new(Default::default);
-
-    if !state.config.zmnext.enabled || state.daemon_manager.is_none() {
+    const LONGEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+    let Some(mgr) = state.daemon_manager.clone() else {
         return;
-    }
-    if !PENDING.insert(monitor_id) {
+    };
+    // One at a time does it for a monitor, until there is no newer change.
+    if !state.config.zmnext.enabled || !mgr.changes.add(monitor_id) {
         return;
     }
     let state = state.clone();
     tokio::spawn(async move {
-        tokio::time::sleep(ZONE_EDIT_SETTLE).await;
-        // Before the zones are read, so an edit from here on gets its own apply.
-        PENDING.remove(&monitor_id);
-        let Some(mgr) = &state.daemon_manager else {
-            return;
-        };
-        if !repo::zmnext_monitor::is_enabled(state.db(), monitor_id).await {
-            return;
-        }
-        if mgr.zmnext_worker_running(monitor_id).await {
-            tracing::info!("monitor {monitor_id}: {what} changed; updating its zm-next worker");
-            if let WorkerApply::Refused(errors) = apply_to_worker(&state, monitor_id).await {
-                // Left as it is, it would go on with what was just taken away.
-                tracing::warn!(
-                    "monitor {monitor_id}: worker refused its default pipeline ({errors:?}); \
-                     restarting it"
-                );
-                reload_worker(&state, monitor_id).await;
+        let mut wait = ZONE_EDIT_SETTLE;
+        loop {
+            tokio::time::sleep(wait).await;
+            // Before the zones are read, so an edit from here on gets its own apply.
+            let count = mgr.changes.count(monitor_id);
+            match refresh(&state, &mgr, monitor_id, what).await {
+                Ok(()) if mgr.changes.applied(monitor_id, count) => return,
+                Ok(()) => wait = ZONE_EDIT_SETTLE,
+                Err(why) => {
+                    tracing::warn!("monitor {monitor_id}: its new {what} aren't in use yet: {why}");
+                    let text = format!(
+                        "The monitor's new {what} aren't in use yet. zm-api keeps trying. The \
+                         reason: {why}"
+                    );
+                    mgr.changes.failed(monitor_id, text);
+                    wait = (wait * 2).min(LONGEST_WAIT);
+                }
             }
-        } else if let Err(e) = mgr.refresh_zmnext_payload(monitor_id).await {
-            // Down, perhaps waiting to be restarted after a crash.
-            tracing::warn!("monitor {monitor_id}: couldn't update its next pipeline: {e}");
         }
     });
+}
+
+/// One try of [`refresh_soon`], or why the worker still has the old pipeline.
+async fn refresh(
+    state: &AppState,
+    mgr: &crate::daemon::DaemonManager,
+    monitor_id: u32,
+    what: &str,
+) -> Result<(), String> {
+    let on = mgr.use_zmnext(monitor_id).await;
+    if !on.map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    {
+        // Not while it is being started with what was there before.
+        let _turn = mgr.pipeline_turn(monitor_id).await;
+        if !mgr.zmnext_worker_running(monitor_id).await {
+            // Down, perhaps waiting to be restarted after a crash.
+            let next = mgr.refresh_zmnext_payload(monitor_id).await;
+            next.map_err(|e| e.to_string())?;
+            if !mgr.zmnext_worker_running(monitor_id).await {
+                return Ok(());
+            }
+        }
+    }
+    tracing::info!("monitor {monitor_id}: {what} changed; updating its zm-next worker");
+    match try_apply(state, monitor_id).await? {
+        WorkerApply::Configured | WorkerApply::Restarted => Ok(()),
+        WorkerApply::Refused(errors) => {
+            // Left as it is, it would go on with what was just taken away.
+            tracing::warn!(
+                "monitor {monitor_id}: worker refused its default pipeline ({errors:?}); \
+                 restarting it"
+            );
+            reload_worker(state, monitor_id).await
+        }
+    }
 }
 
 /// Revert a monitor from zm-next: switch it off so legacy zmc/zma resume. The
@@ -346,7 +379,7 @@ pub async fn disable_zmnext(
     crate::service::monitor::get_by_id(state, monitor_id, scope).await?;
     repo::zmnext_monitor::set_enabled(state.db(), monitor_id, false, crate::util::time::utc_now())
         .await?;
-    reload_worker(state, monitor_id).await;
+    reload_or_later(state, monitor_id).await;
     Ok(())
 }
 
@@ -357,8 +390,13 @@ pub async fn worker_status(
     scope: &MonitorScope,
 ) -> AppResult<crate::dto::response::monitor_pipeline::ZmNextWorkerStatusResponse> {
     crate::service::monitor::get_by_id(state, monitor_id, scope).await?;
-    let use_zmnext = state.config.zmnext.enabled
-        && repo::zmnext_monitor::is_enabled(state.db(), monitor_id).await;
+    let use_zmnext = match &state.daemon_manager {
+        Some(_) => runs_here(state, monitor_id).await?,
+        None => {
+            state.config.zmnext.enabled
+                && repo::zmnext_monitor::is_enabled(state.db(), monitor_id).await?
+        }
+    };
     let worker = match &state.daemon_manager {
         Some(mgr) => mgr.zmnext_worker_status(monitor_id).await.map(Into::into),
         None => None,
@@ -554,8 +592,33 @@ pub(super) enum WorkerApply {
 }
 
 /// Apply the stored graph to the monitor's worker: `configure` when its hello
-/// says it can take one, otherwise a restart as before.
+/// says it can take one, otherwise a restart as before. When neither can be done now,
+/// the worker keeps its pipeline and gets this one later.
 pub(super) async fn apply_to_worker(state: &AppState, monitor_id: u32) -> WorkerApply {
+    match try_apply(state, monitor_id).await {
+        Ok(applied) => applied,
+        Err(why) => {
+            tracing::warn!("monitor {monitor_id}: can't change its pipeline now: {why}");
+            refresh_soon(state, monitor_id, "settings");
+            WorkerApply::Restarted
+        }
+    }
+}
+
+/// [`apply_to_worker`], or why the worker still has the old pipeline.
+async fn try_apply(state: &AppState, monitor_id: u32) -> Result<WorkerApply, String> {
+    if let Some(applied) = configure_worker(state, monitor_id).await? {
+        return Ok(applied);
+    }
+    reload_worker(state, monitor_id).await?;
+    Ok(WorkerApply::Restarted)
+}
+
+/// Give the worker its pipeline while it runs. `None` when it has to be restarted.
+async fn configure_worker(
+    state: &AppState,
+    monitor_id: u32,
+) -> Result<Option<WorkerApply>, String> {
     use crate::service::zmnext::control::{configure_command, configure_errors};
     use crate::streaming::source::command::CommandError;
 
@@ -564,20 +627,13 @@ pub(super) async fn apply_to_worker(state: &AppState, monitor_id: u32) -> Worker
         state.source_router.as_ref(),
         control_hello(state, monitor_id).await,
     ) else {
-        reload_worker(state, monitor_id).await;
-        return WorkerApply::Restarted;
+        return Ok(None);
     };
+    let _turn = mgr.pipeline_turn(monitor_id).await;
     let (mut pipeline, secrets) = match mgr.zmnext_configure_pipeline(monitor_id).await {
         Ok(Some(p)) => p,
-        Ok(None) => {
-            reload_worker(state, monitor_id).await;
-            return WorkerApply::Restarted;
-        }
-        Err(e) => {
-            tracing::warn!("monitor {monitor_id}: couldn't build configure ({e}); restarting");
-            reload_worker(state, monitor_id).await;
-            return WorkerApply::Restarted;
-        }
+        Ok(None) => return Ok(None),
+        Err(e) => return Err(e.to_string()),
     };
     if let Some((schemas, _)) = own_schemas(state, monitor_id).await {
         let left_out = fit::leave_out_unknown(&mut pipeline, &schemas);
@@ -589,8 +645,7 @@ pub(super) async fn apply_to_worker(state: &AppState, monitor_id: u32) -> Worker
             .iter()
             .any(|what| what.contains("`output_stream_id`"))
         {
-            reload_worker(state, monitor_id).await;
-            return WorkerApply::Restarted;
+            return Ok(None);
         }
     }
     crate::service::zmnext::pipeline::let_rules_pick_sounds(
@@ -604,8 +659,7 @@ pub(super) async fn apply_to_worker(state: &AppState, monitor_id: u32) -> Worker
         Ok(salt) => salt,
         Err(e) => {
             tracing::warn!("monitor {monitor_id}: no secrets salt ({e}); restarting instead");
-            reload_worker(state, monitor_id).await;
-            return WorkerApply::Restarted;
+            return Ok(None);
         }
     };
     let command = configure_command(&pipeline, &secrets, &salt, "restart");
@@ -626,20 +680,18 @@ pub(super) async fn apply_to_worker(state: &AppState, monitor_id: u32) -> Worker
                     "monitor {monitor_id}: a crash restart would use the old pipeline: {e}"
                 );
             }
-            WorkerApply::Configured
+            Ok(Some(WorkerApply::Configured))
         }
         // A worker that has the hello but not configure yet.
         Err(CommandError::Refused { message, .. }) if message.starts_with("unknown_command") => {
-            reload_worker(state, monitor_id).await;
-            WorkerApply::Restarted
+            Ok(None)
         }
-        Err(CommandError::Refused { message, data }) => {
-            WorkerApply::Refused(configure_errors(&message, &data))
-        }
+        Err(CommandError::Refused { message, data }) => Ok(Some(WorkerApply::Refused(
+            configure_errors(&message, &data),
+        ))),
         Err(e) => {
             tracing::warn!("monitor {monitor_id}: configure didn't complete ({e}); restarting");
-            reload_worker(state, monitor_id).await;
-            WorkerApply::Restarted
+            Ok(None)
         }
     }
 }
@@ -652,19 +704,24 @@ async fn apply_or_log(state: &AppState, monitor_id: u32) {
     }
 }
 
-/// Best-effort: restart the monitor's worker so a graph change is applied now,
-/// or leave it stopped if the monitor is switched off. Never fails the request —
-/// the change is already persisted and applies on the next (re)start regardless.
-pub(super) async fn reload_worker(state: &AppState, monitor_id: u32) {
+/// Restart the monitor's worker so a graph change is applied now, or leave it stopped
+/// if the monitor is switched off. An error means it still has the old pipeline. The
+/// change is already persisted, so that needn't fail the request.
+pub(super) async fn reload_worker(state: &AppState, monitor_id: u32) -> Result<(), String> {
     if state.daemon_manager.is_none() {
-        return;
+        return Ok(());
     }
-    match repo::monitors::find_by_id(state.db(), monitor_id).await {
-        Ok(Some(monitor)) => super::monitor_daemons::updated(state, &monitor, &monitor).await,
-        Ok(None) => {}
-        Err(e) => tracing::warn!(
-            "monitor {monitor_id}: its pipeline is saved, but it couldn't be restarted \
-             (applies on next start): {e}"
-        ),
+    let monitor = repo::monitors::find_by_id(state.db(), monitor_id).await;
+    match monitor.map_err(|e| e.to_string())? {
+        Some(monitor) => super::monitor_daemons::try_update(state, &monitor, &monitor).await,
+        None => Ok(()),
+    }
+}
+
+/// [`reload_worker`], and later if that can't be done now.
+pub(super) async fn reload_or_later(state: &AppState, monitor_id: u32) {
+    if let Err(why) = reload_worker(state, monitor_id).await {
+        tracing::warn!("monitor {monitor_id}: couldn't be restarted: {why}");
+        refresh_soon(state, monitor_id, "settings");
     }
 }

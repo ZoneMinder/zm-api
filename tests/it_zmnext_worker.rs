@@ -14,11 +14,11 @@ use axum::http::{Method, StatusCode};
 use common::fixtures::{insert_monitor, RowGuard};
 use common::harness::{superuser_token, TestApp};
 use common::test_db::{get_test_db, migrate_test_db};
-use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait, Set};
+use sea_orm::{ActiveModelTrait, ConnectionTrait, DatabaseConnection, EntityTrait, Set};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zm_api::configure::zmnext::ZmNextConfig;
-use zm_api::daemon::DaemonManager;
+use zm_api::daemon::{DaemonManager, ProcessState};
 use zm_api::entity::{monitors, zmnext_monitor};
 use zm_api::server::state::AppState;
 use zm_api::streaming::source::protocol::build_control_message;
@@ -43,6 +43,11 @@ struct Rig {
 impl Rig {
     async fn new(label: &str, tune: impl FnOnce(&mut ZmNextConfig)) -> Self {
         let db = get_test_db().await.expect("test database");
+        Self::on(db, label, tune).await
+    }
+
+    /// In a database of the test's own, where it can take a table away.
+    async fn on(db: DatabaseConnection, label: &str, tune: impl FnOnce(&mut ZmNextConfig)) -> Self {
         migrate_test_db(&db).await;
         let monitor = insert_monitor(&db, label).await.unwrap().id;
         let guard = RowGuard::monitor(monitor);
@@ -2646,5 +2651,146 @@ async fn the_reasons_about_events_are_the_real_ones() {
     assert!(!why.contains("nothing is detected"), "{said}");
     forget_detection(&rig).await;
     rig.send(Method::DELETE, PROVIDER, json!({})).await;
+    rig.finish().await;
+}
+
+async fn sql(db: &DatabaseConnection, text: &str) {
+    db.execute_unprepared(text).await.unwrap();
+}
+
+fn hides(pipeline: &Value) -> bool {
+    stage(pipeline, "privacy_mask").is_some()
+}
+
+/// What the worker was given last, once it is `right`.
+async fn last_given(rig: &Rig, right: impl Fn(&Value) -> bool) -> Value {
+    let mut last = Value::Null;
+    for _ in 0..150 {
+        let all = (0..).map_while(|n| given(rig.dir.path(), n));
+        if let Some(now) = all.last() {
+            last = now;
+        }
+        if right(&last) {
+            return last;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the worker was last given {last}");
+}
+
+/// A database that can't say which engine a monitor runs on leaves it on the one it
+/// has. A server that never knew starts none for a monitor with a privacy zone.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn a_monitor_keeps_its_engine_when_the_switch_cannot_be_read() {
+    let own = common::isolated::IsolatedDb::create().await;
+    let rig = Rig::on(own.connect().await, "worker_switch", |_| {}).await;
+    rig.add_zone("Privacy", "0,0 50,0 50,50 0,50").await;
+    rig.enable().await;
+    rig.pipeline(0).await;
+    let worker = format!("zm-core --monitor-id {}", rig.monitor);
+    let zmc = format!("zmc -m {}", rig.monitor);
+    let config = rig.state.config.daemon.clone();
+    let fresh = || {
+        let db = Arc::new(rig.db.clone());
+        let mut manager = DaemonManager::with_database(config.clone(), None, db);
+        let socks = rig.dir.path().to_string_lossy().into_owned();
+        manager.set_zmnext(rig.state.config.zmnext.clone(), socks, Default::default());
+        manager
+    };
+
+    for (away, back) in [
+        (
+            "RENAME TABLE zmnext_monitor TO away",
+            "RENAME TABLE away TO zmnext_monitor",
+        ),
+        (
+            "ALTER TABLE zmnext_monitor RENAME COLUMN enabled TO away",
+            "ALTER TABLE zmnext_monitor RENAME COLUMN away TO enabled",
+        ),
+    ] {
+        sql(&rig.db, away).await;
+        let _ = rig.manager.restart_monitor(rig.monitor).await;
+        let state = rig.manager.daemon_state(&worker).await;
+        assert_eq!(state, Some(ProcessState::Running), "{away}");
+        assert_eq!(rig.manager.daemon_state(&zmc).await, None, "{away}");
+        let refused = rig.manager.start_daemon(&zmc, &[]).await.unwrap();
+        assert!(refused.message.contains("zm-next"), "{}", refused.message);
+        if away.starts_with("ALTER") {
+            let unsure = fresh().start_monitor(rig.monitor).await;
+            assert!(unsure.is_err(), "{unsure:?}");
+        }
+        sql(&rig.db, back).await;
+    }
+    zm_api::entity::zones::Entity::delete_many()
+        .exec(&rig.db)
+        .await
+        .unwrap();
+    sql(
+        &rig.db,
+        "ALTER TABLE zmnext_monitor RENAME COLUMN enabled TO away",
+    )
+    .await;
+    // Nothing to hide, so zmc may record: it isn't installed here.
+    let other = fresh().start_monitor(rig.monitor).await.unwrap();
+    assert!(other.message.contains("zmc"), "{}", other.message);
+    sql(
+        &rig.db,
+        "ALTER TABLE zmnext_monitor RENAME COLUMN away TO enabled",
+    )
+    .await;
+    rig.finish().await;
+}
+
+/// A zone that can't be given to the worker yet is given later. The status says so
+/// meanwhile, and the worker goes on.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn a_zone_is_applied_once_it_can_be() {
+    let own = common::isolated::IsolatedDb::create().await;
+    let rig = Rig::on(own.connect().await, "worker_later", |_| {}).await;
+    rig.enable().await;
+    rig.pipeline(0).await;
+    let status = format!("/monitors/{}/zmnext", rig.monitor);
+    let said = async || rig.send(Method::GET, &status, json!({})).await;
+
+    rig.add_zone("Privacy", "0,0 50,0 50,50 0,50").await;
+    sql(&rig.db, "RENAME TABLE Zones TO away").await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let waiting = said().await;
+    assert_eq!(waiting["worker"]["state"], "running", "{waiting}");
+    let problem = &waiting["problem_details"][0];
+    let text = problem["text"].as_str().unwrap_or_default();
+    assert!(text.contains("zones"), "{waiting}");
+    assert_eq!(problem["stops_recording"], false);
+
+    sql(&rig.db, "RENAME TABLE away TO Zones").await;
+    last_given(&rig, hides).await;
+    for _ in 0..30 {
+        if said().await["problems"] == json!([]) {
+            rig.finish().await;
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("{}", said().await);
+}
+
+/// A worker that takes long to start gets a zone that was saved meanwhile.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn a_zone_saved_while_a_worker_starts_is_not_lost() {
+    let rig = Rig::new("worker_slow_start", |_| {}).await;
+    let bin = rig.dir.path().join("zm-core");
+    let script = std::fs::read_to_string(&bin).unwrap();
+    let slow = script.replace("--help ] && exit 0", "--help ] && sleep 3 && exit 0");
+    assert_ne!(slow, script);
+    std::fs::write(&bin, slow).unwrap();
+    let zone = async {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        rig.add_zone("Privacy", "0,0 50,0 50,50 0,50").await;
+    };
+    tokio::join!(rig.enable(), zone);
+    last_given(&rig, hides).await;
     rig.finish().await;
 }
