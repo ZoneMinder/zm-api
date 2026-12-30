@@ -17,6 +17,7 @@ use crate::daemon::ipc::{canonical_daemon_id, DaemonCommand, DaemonResponse, Sys
 use crate::daemon::manager::DaemonManager;
 use crate::daemon::ProcessState;
 use crate::error::{AppError, AppResult};
+use crate::service::audit_log::{Actor, AuditLog, Entry, Outcome};
 
 /// Longest command line a client may send, and how long it has to send it.
 /// zmdc.pl commands are a few dozen bytes; anything else is a stuck or
@@ -34,6 +35,8 @@ pub struct DaemonSocketServer {
     shutdown: Arc<Notify>,
     /// Group the socket is chgrp'd to so ZoneMinder's web user can connect.
     socket_group: Option<String>,
+    /// Where commands that change something are recorded.
+    audit_log: Option<Arc<AuditLog>>,
 }
 
 /// Whether something is already answering on the legacy socket — a live
@@ -56,7 +59,14 @@ impl DaemonSocketServer {
             manager,
             shutdown: Arc::new(Notify::new()),
             socket_group: None,
+            audit_log: None,
         }
+    }
+
+    /// Record the commands clients send.
+    pub fn with_audit_log(mut self, log: Option<Arc<AuditLog>>) -> Self {
+        self.audit_log = log;
+        self
     }
 
     /// Group to chgrp the socket to. `None` falls back to `ZM_WEB_GROUP`
@@ -154,8 +164,9 @@ impl DaemonSocketServer {
                     match result {
                         Ok((stream, _addr)) => {
                             let manager = Arc::clone(&self.manager);
+                            let audit_log = self.audit_log.clone();
                             tokio::spawn(async move {
-                                if let Err(e) = handle_client(stream, manager).await {
+                                if let Err(e) = handle_client(stream, manager, audit_log).await {
                                     warn!("Error handling client: {}", e);
                                 }
                             });
@@ -182,7 +193,11 @@ impl DaemonSocketServer {
 }
 
 /// Handle a single client connection.
-async fn handle_client(stream: UnixStream, manager: Arc<DaemonManager>) -> AppResult<()> {
+async fn handle_client(
+    stream: UnixStream,
+    manager: Arc<DaemonManager>,
+    audit_log: Option<Arc<AuditLog>>,
+) -> AppResult<()> {
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader.take(MAX_COMMAND_BYTES));
     let mut line = String::new();
@@ -220,7 +235,18 @@ async fn handle_client(stream: UnixStream, manager: Arc<DaemonManager>) -> AppRe
 
     // Parse the command
     let response = match parse_command(line) {
-        Ok(cmd) => execute_command(cmd, &manager).await,
+        Ok(cmd) => {
+            let entry = audit_log.and_then(|log| Some((log, audit_entry(&cmd)?)));
+            let response = execute_command(cmd, &manager).await;
+            if let Some((log, entry)) = entry {
+                log.record(entry.outcome(if response.success {
+                    Outcome::Success
+                } else {
+                    Outcome::Failed
+                }));
+            }
+            response
+        }
         Err(e) => DaemonResponse::error(e),
     };
 
@@ -231,6 +257,34 @@ async fn handle_client(stream: UnixStream, manager: Arc<DaemonManager>) -> AppRe
     writer.flush().await?;
 
     Ok(())
+}
+
+/// What a command is called in the audit log, `None` for one that only asks.
+/// The socket says nothing about who sent it: it may be ZoneMinder's web page,
+/// one of its scripts, or someone at a shell.
+fn audit_entry(cmd: &DaemonCommand) -> Option<Entry> {
+    let entry = |action, kind| Entry::new(Actor::Service("zmdc"), action, kind);
+    let daemon = |action, daemon: &str, args: &[String]| {
+        entry(action, "daemon").object(canonical_daemon_id(daemon, args))
+    };
+    Some(match cmd {
+        DaemonCommand::Startup | DaemonCommand::PackageStart => entry("system.startup", "system"),
+        DaemonCommand::Shutdown | DaemonCommand::PackageStop => entry("system.shutdown", "system"),
+        DaemonCommand::PackageRestart => entry("system.restart", "system"),
+        DaemonCommand::LogRot => entry("system.logrot", "system"),
+        DaemonCommand::Start { daemon: id, args } => daemon("daemon.start", id, args),
+        DaemonCommand::Stop { daemon: id, args } => daemon("daemon.stop", id, args),
+        DaemonCommand::Restart { daemon: id, args } => daemon("daemon.restart", id, args),
+        DaemonCommand::Reload { daemon: id, args } => daemon("daemon.reload", id, args),
+        DaemonCommand::ApplyState { state_name } => {
+            let mut entry = entry("state.apply", "state");
+            entry.object_name = Some(state_name.clone());
+            entry
+        }
+        DaemonCommand::Status { .. } | DaemonCommand::Check { .. } | DaemonCommand::Version => {
+            return None
+        }
+    })
 }
 
 /// Execute a daemon command and return a response.
@@ -380,6 +434,41 @@ fn legacy_status_text(status: &SystemStatus) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a client's line becomes in the audit log.
+    #[test]
+    fn commands_that_change_something_have_an_audit_entry() {
+        let entry = |line: &str| audit_entry(&parse_command(line).expect(line));
+        let start = entry("start;zmc;-m;1").unwrap();
+        assert_eq!(start.actor, Actor::Service("zmdc"));
+        assert_eq!(start.action, "daemon.start");
+        assert_eq!(start.object_id.as_deref(), Some("zmc -m 1"));
+        assert_eq!(entry("shutdown").unwrap().action, "system.shutdown");
+        assert!(entry("status").is_none());
+        assert!(entry("check").is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_command_on_the_socket_is_recorded() {
+        let (log, mut entries) = AuditLog::for_test(
+            &Default::default(),
+            crate::util::rate_limit::IpKeyExtractor::new(false, &[]),
+        );
+        let manager = Arc::new(DaemonManager::new(Default::default(), None));
+        for line in ["status\n", "stop;zmc;-m;1\n"] {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            client.write_all(line.as_bytes()).await.unwrap();
+            handle_client(server, manager.clone(), Some(log.clone()))
+                .await
+                .unwrap();
+        }
+        let got = entries.take();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].action, "daemon.stop");
+        // There is no such daemon to stop.
+        assert_eq!(got[0].outcome, Outcome::Failed);
+    }
 
     /// 03:30 in New York just after the clocks went forward: two hours earlier
     /// was 00:30, not the 01:30 that wall-clock subtraction gives.

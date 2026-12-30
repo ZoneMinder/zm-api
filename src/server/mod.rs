@@ -145,7 +145,8 @@ impl AppServer {
                     let socket_path = config.daemon.socket_file();
                     let manager = Arc::clone(daemon_manager);
                     let socket_server = DaemonSocketServer::new(socket_path.clone(), manager)
-                        .with_socket_group(config.daemon.socket_group.clone());
+                        .with_socket_group(config.daemon.socket_group.clone())
+                        .with_audit_log(self.state.audit_log.clone());
 
                     tracing::info!("Starting daemon socket server at {:?}", socket_path);
 

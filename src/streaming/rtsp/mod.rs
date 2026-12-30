@@ -26,6 +26,7 @@ use tracing::{error, info, warn};
 
 use crate::error::AppError;
 use crate::server::state::AppState;
+use crate::service::audit_log::{Actor, Entry};
 use crate::service::media_grant::{self, RouteResource};
 use crate::streaming::source::SourceStream;
 pub use session::{Backend, Grant, Media};
@@ -53,6 +54,25 @@ fn status(e: &AppError) -> u16 {
 }
 
 impl Backend for ZmBackend {
+    fn playing(&self, grant: &Grant, monitor_id: u32, peer: &str) {
+        let Some(log) = self.state.audit_log.as_ref() else {
+            return;
+        };
+        if !log.records_viewing() {
+            return;
+        }
+        let who = Actor::User {
+            id: grant.uid,
+            name: None,
+            credential: "link",
+        };
+        let mut entry = Entry::new(who, "monitor.view", "monitor")
+            .object(monitor_id)
+            .detail("over", "rtsp");
+        entry.client_ip = peer.parse::<std::net::SocketAddr>().ok().map(|a| a.ip());
+        log.record_once(entry);
+    }
+
     async fn authorize(&self, token: &str, monitor_id: u32) -> Result<Grant, u16> {
         media_grant::authorize(&self.state, token, RouteResource::Monitor(monitor_id))
             .await

@@ -311,7 +311,8 @@ impl AppState {
                     db.clone(),
                     config.retention.clone(),
                 )
-                .with_server_id(storage_server),
+                .with_server_id(storage_server)
+                .with_audit_log(audit_log.clone()),
             );
             Arc::clone(&svc).spawn();
             tracing::info!(

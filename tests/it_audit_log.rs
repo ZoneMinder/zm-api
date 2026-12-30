@@ -771,6 +771,55 @@ async fn a_shared_link_is_named_as_one() {
     assert!(!f.stored().await.contains(link));
 }
 
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn a_retention_pass_is_one_entry() {
+    use zm_api::configure::retention::RetentionConfig;
+    let f = Fixture::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    f.db.execute_unprepared(&format!(
+        "DELETE FROM Storage; INSERT INTO Storage (Id, Path, Name, Scheme) VALUES (3, '{path}', 'Disk', 'Shallow')"
+    ))
+    .await
+    .unwrap();
+    f.db.execute_unprepared("INSERT INTO Monitors (Id, Name) VALUES (1, 'Door')")
+        .await
+        .unwrap();
+    for id in 1..=4 {
+        std::fs::create_dir_all(dir.path().join(format!("1/{id}"))).unwrap();
+        f.db.execute_unprepared(&format!(
+            "INSERT INTO Events (Id, MonitorId, StorageId, Name, StartDateTime, EndDateTime, \
+             StateId, Scheme, DiskSpace) VALUES ({id}, 1, 3, 'e', '2020-01-0{id} 10:00:00', \
+             '2020-01-0{id} 10:01:00', 1, 'Shallow', 1000)"
+        ))
+        .await
+        .unwrap();
+    }
+    let config = RetentionConfig {
+        enabled: true,
+        max_age_days: 1,
+        min_free_pct: 0.0,
+        ..Default::default()
+    };
+    let service =
+        zm_api::service::retention::RetentionService::new(Arc::new(f._own.connect().await), config)
+            .with_audit_log(Some(f.log.clone()));
+    service.reap_once().await.unwrap();
+    service.reap_once().await.unwrap();
+    let entry = f.one("action=event.expire").await;
+    assert_eq!(
+        (&entry["actor"], &entry["user_name"]),
+        (&json!("service"), &json!("retention"))
+    );
+    assert_eq!(
+        (&entry["object_id"], &entry["object_name"]),
+        (&json!("3"), &json!("Disk"))
+    );
+    // The newest event of a monitor stays.
+    assert_eq!(entry["details"]["events"], 3);
+}
+
 /// Another server did it, so that server wrote it down.
 #[tokio::test]
 #[ignore = "requires the test database (APP_PROFILE=test-db)"]
