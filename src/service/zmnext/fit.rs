@@ -22,6 +22,7 @@ const KINDS: &[&str] = &[
     "llm_event_review",
     "audio_detect",
     "analytics_rules",
+    "encode_ffmpeg",
 ];
 
 /// Settings zm-api adds to its own detector where they help. A zm-next without

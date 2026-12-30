@@ -235,7 +235,9 @@ there is one, so what is said above about zones and limits goes for them too.
 - A zone in pixels, from ZoneMinder before 1.37, can't be placed without the width
   and height. Nothing is recorded or detected until they are set. The log and
   `problems` in `GET /api/v3/monitors/{id}/zmnext` say so.
-- The recording has no sound unless zm-next's encoder passes it on.
+- The recording has sound when the monitor's `record_audio` is on. ZoneMinder has
+  that off for a new monitor. It needs a zm-next whose `encode_ffmpeg` has
+  `output_audio`.
 - zm-next records a turned monitor as the camera sends it, not turned. zm-api puts
   the zones in the right place for that.
 

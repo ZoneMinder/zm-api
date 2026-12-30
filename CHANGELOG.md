@@ -36,6 +36,7 @@ recognisable path forward.
 
 ### Fixed
 - Monitors with privacy zones detected nothing on zm-next, and recorded nothing.
+  Their recordings have sound when `record_audio` is on and zm-next can add it.
 - Zones of a monitor with an Orientation were in the wrong place on zm-next.
 - `degraded` in a zm-next worker's status kept a detector that worked again.
 

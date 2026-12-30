@@ -458,6 +458,8 @@ pub struct MonitorFrame {
     pub snapshot_dir: PathBuf,
     /// The monitor runs a stored graph, not the generated pipeline.
     pub stored: bool,
+    /// `RecordAudio`.
+    pub record_audio: bool,
 }
 
 /// Whether `node` decodes the pictures for zm-api's own [`software_detector`].
@@ -562,6 +564,10 @@ pub fn fill_monitor_frame(doc: &mut Value, monitor: &MonitorFrame) {
         }
         match kind.as_str() {
             "store_snapshot" => set_cfg(node, "root", json!(monitor.snapshot_dir)),
+            // The masked recording takes its sound from the encoder too.
+            "encode_ffmpeg" if monitor.record_audio && !monitor.stored => {
+                set_cfg(node, "output_audio", json!(true));
+            }
             "motion_pixel_diff" if cfg_value(node, "plate_export") == Some(&json!(true)) => {
                 set_cfg(node, "plate_dir", json!(monitor.plate_dir));
             }
@@ -1185,6 +1191,15 @@ pub fn set_detection(doc: &mut Value, settings: &super::detection::Settings) {
         for child in children.into_iter().flatten() {
             walk(child, settings);
         }
+        // A look at a still picture reports a parked car each time, unless the
+        // detector knows what stands still.
+        let knows_still =
+            |n: &Value| cfg_value(n, "still_after").and_then(Value::as_f64) > Some(0.0);
+        if is_detector_gate(node) && !any_node(node, &knows_still) {
+            if let Some(cfg) = node.get_mut("cfg").and_then(Value::as_object_mut) {
+                cfg.remove("probe_interval");
+            }
+        }
     }
     let plugins = doc.get_mut("plugins").and_then(Value::as_array_mut);
     for node in plugins.into_iter().flatten() {
@@ -1807,6 +1822,34 @@ pub(crate) mod tests {
                 assert_eq!(doc["plugins"][0]["children"], json!([]), "{doc}");
             }
         }
+    }
+
+    #[test]
+    fn the_masked_recording_has_sound_when_the_monitor_records_it() {
+        for (record_audio, sound) in [(true, json!(true)), (false, Value::Null)] {
+            let mut doc = made(&test_cfg(), &[privacy_zone()], Analysis::Detect);
+            let monitor = MonitorFrame {
+                record_audio,
+                ..frame(1920, 1080, false)
+            };
+            fill_monitor_frame(&mut doc, &monitor);
+            let encode = &find(&doc, "encode_ffmpeg").unwrap()["cfg"];
+            assert_eq!(encode["output_audio"], sound);
+        }
+    }
+
+    /// zm-next's detector tells a parked car from a moving one with `still_after`.
+    /// Without that, a look now and then would report the car each time.
+    #[test]
+    fn a_still_picture_is_looked_at_only_by_a_detector_that_knows_still_objects() {
+        let looks = |settings: Value| {
+            let mut doc = made(&on_processor(), &[], Analysis::Detect);
+            set_detection(&mut doc, settings.as_object().unwrap());
+            find(&doc, "motion_gate").unwrap()["cfg"]["probe_interval"].clone()
+        };
+        assert_eq!(looks(json!({"still_after": 30})), 5);
+        assert_eq!(looks(json!({"still_after": 0})), Value::Null);
+        assert_eq!(looks(json!({})), Value::Null);
     }
 
     /// The encoder makes nothing until it is told the size of its pictures, and
@@ -2559,6 +2602,7 @@ pub(crate) mod tests {
             plate_log_dir: "/e/plate-log/3".into(),
             snapshot_dir: "/e/snapshots/3".into(),
             stored,
+            record_audio: false,
         }
     }
 
