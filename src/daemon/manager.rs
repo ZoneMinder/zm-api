@@ -21,7 +21,7 @@ use crate::configure::zmnext::ZmNextConfig;
 use crate::daemon::config::DaemonConfig;
 use crate::daemon::daemons::DaemonDefinition;
 use crate::daemon::ipc::{
-    canonical_daemon_id, DaemonResponse, ProcessStatus, SystemStats, SystemStatus,
+    canonical_daemon_id, DaemonCommand, DaemonResponse, ProcessStatus, SystemStats, SystemStatus,
 };
 use crate::daemon::process::{ManagedProcess, ProcessState};
 use crate::daemon::stats;
@@ -385,6 +385,14 @@ impl DaemonManager {
             ("zm-infer", Some(rt)) => self.config.resolve_infer_binary(&self.zmcore_binary(rt)),
             _ => self.config.resolve_daemon_path(&command),
         };
+
+        // It would take the worker's socket.
+        if let Some(monitor_id) = self.zmc_on_zmnext(id).await {
+            return Ok(DaemonResponse::error(format!(
+                "Monitor {monitor_id} runs on zm-next, so it has no zmc: its daemon is \"{}\"",
+                zmnext_daemon_id(monitor_id)
+            )));
+        }
 
         // The daemon will read further inputs from the database itself. Refuse
         // to start it when one of those would reach a shell or module loader
@@ -2155,6 +2163,45 @@ impl DaemonManager {
             Some(db) => crate::repo::zmnext_monitor::is_enabled(db.as_ref(), monitor_id).await,
             None => false,
         }
+    }
+
+    /// The monitor of a `zmc -m N` when it runs on zm-next.
+    async fn zmc_on_zmnext(&self, id: &str) -> Option<u32> {
+        let monitor_id = id.strip_prefix("zmc -m ")?.trim().parse().ok()?;
+        self.use_zmnext(monitor_id).await.then_some(monitor_id)
+    }
+
+    /// Carry out a zmdc.pl command for `zmc -m N` on the worker of a monitor that
+    /// runs on zm-next. ZoneMinder's console sends one after it saved a monitor or a
+    /// zone. `None` for any other command or daemon.
+    pub async fn command_for_worker(
+        &self,
+        command: &DaemonCommand,
+    ) -> Option<AppResult<DaemonResponse>> {
+        use DaemonCommand::{Reload, Restart, Start, Stop};
+        let (Start { daemon, args }
+        | Stop { daemon, args }
+        | Restart { daemon, args }
+        | Reload { daemon, args }) = command
+        else {
+            return None;
+        };
+        let monitor_id = self
+            .zmc_on_zmnext(&canonical_daemon_id(daemon, args))
+            .await?;
+        Some(match command {
+            Start { .. } => {
+                // The console restarts with a stop and a start right after it.
+                self.wait_for_stop(&zmnext_daemon_id(monitor_id)).await;
+                self.start_monitor(monitor_id).await
+            }
+            Stop { .. } => self.stop_monitor(monitor_id).await,
+            Reload { .. } if !self.zmnext_worker_running(monitor_id).await => {
+                let next = self.refresh_zmnext_payload(monitor_id).await;
+                next.map(|_| DaemonResponse::ok("The worker's next start has the new settings"))
+            }
+            _ => self.restart_monitor(monitor_id).await,
+        })
     }
 
     /// Ensure the per-GPU `zm-infer` daemon is running (idempotent). Called before

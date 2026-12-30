@@ -124,6 +124,9 @@ recognisable path forward.
 ### Fixed
 - A stored pipeline that keeps or sends single pictures takes zone changes while it
   runs. It needed a restart for each.
+- Saving a zone or a monitor in ZoneMinder's own console restarts the worker of a
+  monitor on zm-next with the new settings. zm-api used to answer that `zmc` wasn't
+  found. It no longer starts a `zmc` for such a monitor.
 - HLS goes on when a camera's video parameters change. WebRTC and RTSP viewers are
   disconnected when its codec changes, and can connect again.
 - A zone edit reaches a zm-next worker that refuses the change while it runs. zm-api

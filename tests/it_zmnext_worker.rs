@@ -2331,3 +2331,61 @@ async fn the_setting_says_how_many_cameras_use_it() {
     }
     rig.finish().await;
 }
+
+/// ZoneMinder's own console saves a zone or a monitor and then tells zmdc.pl about
+/// its `zmc`. For a monitor on zm-next that means the worker, which gets the
+/// pipeline made anew. A `zmc` beside it would take its socket.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn the_consoles_commands_for_zmc_reach_the_worker() {
+    let rig = Rig::new("worker_console", |_| {}).await;
+    rig.enable().await;
+    let has_mask = |p: &Value| p.to_string().contains("privacy_mask");
+    assert!(!has_mask(&rig.pipeline(0).await));
+
+    let path = rig.dir.path().join("zmdc.sock");
+    let server = zm_api::daemon::ipc::DaemonSocketServer::new(path.clone(), rig.manager.clone());
+    let server = tokio::spawn(async move { server.run().await });
+    let tell = async |command: &str| {
+        let mut socket = loop {
+            match tokio::net::UnixStream::connect(&path).await {
+                Ok(socket) => break socket,
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        };
+        let line = format!("{command};zmc;-m;{}\n", rig.monitor);
+        socket.write_all(line.as_bytes()).await.unwrap();
+        let mut answer = vec![0; 500];
+        let n = socket.read(&mut answer).await.unwrap();
+        String::from_utf8_lossy(&answer[..n]).into_owned()
+    };
+
+    let zone = serde_json::from_value(json!({"name": "door", "type": "Privacy",
+        "units": "Percent", "coords": "0,0 50,0 50,50 0,50"}));
+    let zone = zm_api::repo::zones::create_for_monitor(&rig.db, rig.monitor, &zone.unwrap())
+        .await
+        .unwrap();
+    let answer = tell("reload").await;
+    assert!(answer.starts_with("OK"), "{answer}");
+    assert!(has_mask(&rig.pipeline(1).await));
+
+    zm_api::repo::zones::delete_by_id(&rig.db, zone.id)
+        .await
+        .unwrap();
+    let answer = tell("stop").await;
+    assert!(answer.starts_with("OK"), "{answer}");
+    let answer = tell("start").await;
+    assert!(answer.starts_with("OK"), "{answer}");
+    assert!(!has_mask(&rig.pipeline(2).await));
+
+    let zmc = format!("zmc -m {}", rig.monitor);
+    let answer = rig.manager.start_daemon(&zmc, &[]).await.unwrap();
+    assert!(
+        !answer.success && answer.message.contains("zm-next"),
+        "{answer:?}"
+    );
+    let daemons = rig.manager.get_status().await.daemons;
+    assert!(daemons.iter().all(|d| d.id != zmc), "{daemons:?}");
+    server.abort();
+    rig.finish().await;
+}

@@ -289,6 +289,9 @@ fn audit_entry(cmd: &DaemonCommand) -> Option<Entry> {
 
 /// Execute a daemon command and return a response.
 async fn execute_command(cmd: DaemonCommand, manager: &Arc<DaemonManager>) -> DaemonResponse {
+    if let Some(answer) = manager.command_for_worker(&cmd).await {
+        return answer.unwrap_or_else(|e| DaemonResponse::error(e.to_string()));
+    }
     match cmd {
         DaemonCommand::Startup => match manager.start_all_daemons().await {
             Ok(resp) => resp,
