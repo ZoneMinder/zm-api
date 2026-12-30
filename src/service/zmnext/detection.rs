@@ -399,7 +399,7 @@ mod tests {
 
     #[test]
     fn a_model_brings_its_input_size_along() {
-        use super::onnx_info::fake_model;
+        use super::onnx_info::fake::picture_model;
         use std::path::Path;
         let dir = tempfile::tempdir().unwrap();
         let cfg = PipelineConfig {
@@ -408,7 +408,7 @@ mod tests {
         };
         for (file, side) in [("default", None), ("small", Some(320)), ("any", None)] {
             let file = dir.path().join(format!("{file}.onnx"));
-            std::fs::write(file, fake_model(side, None)).unwrap();
+            std::fs::write(file, picture_model(side, None)).unwrap();
         }
         let names = ["small", "any", "gone"];
         let registered = names.map(|n| (n.to_string(), format!("{n}.onnx")));
