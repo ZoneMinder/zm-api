@@ -195,6 +195,24 @@ async fn a_parked_car_adds_nothing_to_an_open_event() {
     assert_eq!(rows[0].max_score, Some(60), "the person's, not the car's");
 }
 
+/// `motion_gate` reports every picture it lets through to the detector. That
+/// is no event until the detector finds something, and no frame of one either.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn a_picture_let_through_to_the_detector_makes_no_event() {
+    let moved = r#"{"type":"motion","stream_id":0,"changed":812,"pts_usec":5}"#;
+    let rig = Rig::new("ingest_gate", Recording::OnMotion, 0).await;
+    rig.send(EVENT_DETECTION, at(9), moved).await;
+    assert_eq!(rig.finish().await.len(), 0);
+
+    let rig = Rig::new("ingest_gate_open", Recording::OnMotion, 0).await;
+    rig.send(EVENT_DETECTION, at(9), PERSON).await;
+    rig.send(EVENT_DETECTION, at(8), moved).await;
+    let rows = rig.finish().await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].alarm_frames, Some(1));
+}
+
 /// A detection that no recording follows must not leave an event open.
 #[tokio::test]
 #[ignore = "requires the test database (APP_PROFILE=test-db)"]

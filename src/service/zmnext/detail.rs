@@ -83,6 +83,10 @@ pub struct DetectionDetail {
     /// A `motion` event's regions, each `[x, y, w, h]`.
     #[serde(default)]
     pub regions: Vec<[f32; 4]>,
+    /// How much of the picture changed. Only `motion_gate` sends this, for each
+    /// picture it lets through to the detector.
+    #[serde(default)]
+    pub changed: Option<u64>,
 }
 
 impl DetectionDetail {
@@ -95,10 +99,15 @@ impl DetectionDetail {
         self.objects.iter().filter(|o| !o.still)
     }
 
-    /// Whether every object in it is still. zm-next raises no alarm and starts
-    /// no recording for such a detection.
+    /// Whether it is no reason for an event: every object in it is still, for
+    /// which zm-next raises no alarm and starts no recording, or it is
+    /// `motion_gate` saying that the detector gets a picture to look at. Where
+    /// that is told to start a recording, the recording opens the event.
     pub fn nothing_moved(&self) -> bool {
-        !self.objects.is_empty() && self.active_objects().next().is_none()
+        match self.objects.is_empty() {
+            true => self.changed.is_some(),
+            false => self.active_objects().next().is_none(),
+        }
     }
 
     /// A short, human-readable cause string ("person, car") for the Event row,
@@ -456,6 +465,9 @@ mod tests {
         assert!(parse(r#"{"detections":[{"label":"car","still":true}]}"#).nothing_moved());
         // A motion event names no objects, but something moved.
         assert!(!parse(r#"{"type":"motion","regions":[[1,2,3,4]]}"#).nothing_moved());
+        assert!(!parse(r#"{"type":"motion","pixels":900}"#).nothing_moved());
+        // motion_gate's only says why the detector had a look.
+        assert!(parse(r#"{"type":"motion","changed":812}"#).nothing_moved());
     }
 
     #[test]
