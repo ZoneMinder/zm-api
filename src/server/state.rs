@@ -161,10 +161,26 @@ impl AppState {
         } else if let Err(e) = crate::client::database::migrate_database(db.as_ref()).await {
             tracing::warn!("zm-api owned-table migrations failed (features may degrade): {e}");
         }
+        let shared = config.zmnext.share_inference.enabled;
+        let gpu = config.zmnext.share_inference.gpu_id;
+        let nvidia_works = || crate::configure::zmnext::nvidia_gpu_works(gpu);
         let models = &mut config.zmnext.pipeline;
+        let mut on_gpu = models.detects_on_gpu(nvidia_works);
+        if config.zmnext.enabled {
+            let built_for = crate::service::zmnext::installed::backends(&worker).await;
+            let render_works = crate::configure::zmnext::render_node_works;
+            models.settle_detector(built_for.as_deref(), shared, nvidia_works, render_works);
+            if models.software_detect {
+                on_gpu = false;
+                tracing::info!(
+                    "zm-next detects on the processor: no GPU here works with it \
+                     (detect_hw = {:?}, built for {})",
+                    models.detect_hw,
+                    built_for.map_or("unknown hardware".into(), |hw| hw.join(", "))
+                );
+            }
+        }
         if config.zmnext.enabled && models.model_path.as_os_str().is_empty() {
-            let gpu = config.zmnext.share_inference.gpu_id;
-            let on_gpu = models.detects_on_gpu(|| crate::configure::zmnext::nvidia_gpu_works(gpu));
             // Unknown: rather keep a model than change it.
             let in_use = crate::repo::zmnext_monitor::ever_used(db.as_ref())
                 .await

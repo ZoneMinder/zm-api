@@ -1523,7 +1523,10 @@ async fn detection_settings_follow_the_shape_of_the_pipeline() {
 
     rig.add_zone("Privacy", "0,0 50,0 50,50 0,50").await;
     let masked = rig.pipeline(3).await;
-    let detect = &masked["plugins"][0]["children"][0]["children"][0]["children"][0];
+    let gate = &masked["plugins"][0]["children"][0]["children"][0]["children"][0];
+    assert_eq!(gate["kind"], "motion_gate", "{masked}");
+    assert_eq!(gate["cfg"]["gate"], true);
+    let detect = &gate["children"][0];
     assert_eq!(detect["kind"], "detect_onnx", "{masked}");
     assert_eq!(detect["cfg"]["conf_threshold"], 0.6);
     for key in ["roi_motion", "hw", "stream_filter"] {
@@ -1532,11 +1535,23 @@ async fn detection_settings_follow_the_shape_of_the_pipeline() {
     let body = rig
         .send(Method::GET, &format!("{monitor}/detection"), json!({}))
         .await;
-    assert!(body["effective"].get("roi_motion").is_none(), "{body}");
+    assert_eq!(body["effective"]["roi_motion"], true, "the gate: {body}");
     assert_eq!(
         body["applies"],
-        json!(["model_path", "input_size", "conf_threshold", "class_filter"])
+        json!([
+            "model_path",
+            "input_size",
+            "conf_threshold",
+            "class_filter",
+            "roi_motion"
+        ])
     );
+    let settings = json!({"roi_motion": false, "conf_threshold": 0.6});
+    let (status, body) = put_detection(&rig, settings).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let open = rig.pipeline(4).await;
+    let gate = &open["plugins"][0]["children"][0]["children"][0]["children"][0];
+    assert_eq!(gate["cfg"]["gate"], false, "looks at every picture");
     forget_detection(&rig).await;
     rig.finish().await;
 }

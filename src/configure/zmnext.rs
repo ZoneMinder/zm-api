@@ -129,6 +129,21 @@ pub fn nvidia_gpu_works(gpu_id: u32) -> bool {
         .is_ok()
 }
 
+/// Whether this account can open a GPU's render node, which video decoding and
+/// computing on an Intel or AMD GPU need.
+pub fn render_node_works() -> bool {
+    let nodes = std::fs::read_dir("/dev/dri")
+        .into_iter()
+        .flatten()
+        .flatten();
+    nodes
+        .filter(|node| node.file_name().to_string_lossy().starts_with("renderD"))
+        .any(|node| {
+            let mut open = std::fs::OpenOptions::new();
+            open.read(true).write(true).open(node.path()).is_ok()
+        })
+}
+
 /// On-demand worker commands (`snapshot_now`, `describe_now`) sent over the
 /// stream socket. A command whose owning plugin is missing from the pipeline
 /// never gets a result, so each one waits at most this long.
@@ -205,6 +220,11 @@ pub struct PipelineConfig {
     pub models_dir: Option<PathBuf>,
     /// Hardware selector for the detect stage ("auto"/"cpu"/"cuda"/"metal").
     pub detect_hw: String,
+    /// Whether zm-next's `decode_detect` has nothing to run on here, so that the
+    /// processor does the detecting in stages of its own. Settled at startup
+    /// ([`Self::settle_detector`]).
+    #[serde(skip)]
+    pub software_detect: bool,
     /// Square detector input size in pixels, for a model that takes any. Unset: 640.
     pub detect_input_size: Option<u32>,
     /// Detector confidence threshold (0.0–1.0) for the model above. Unset: what
@@ -264,6 +284,48 @@ impl PipelineConfig {
             .unwrap_or_else(|| MODELS_DIR.into())
     }
 
+    /// Settle `software_detect` from what the installed worker was built for and
+    /// what the server has. `built_for`: `None` for a worker too old to say. Its
+    /// `auto` takes the first kind of GPU it was built for without looking whether
+    /// there is one, so when only a later one is there, `detect_hw` names that.
+    /// `shared_inference`: `zm-infer` has the model, and `cpu` needs no other.
+    pub fn settle_detector(
+        &mut self,
+        built_for: Option<&[String]>,
+        shared_inference: bool,
+        nvidia_works: impl FnOnce() -> bool,
+        render_node_works: impl FnOnce() -> bool,
+    ) {
+        if self.detect_hw == "cpu" {
+            self.software_detect = !shared_inference;
+            return;
+        }
+        let (nvidia, render) = (nvidia_works(), render_node_works());
+        let works = |hw: &str| match hw {
+            "cuda" => nvidia,
+            "metal" => cfg!(target_os = "macos"),
+            _ => render,
+        };
+        let has = |hw: &str| match built_for {
+            Some(built_for) => built_for.iter().any(|b| b == hw),
+            None => hw == "cuda" || cfg!(target_os = "macos"),
+        };
+        if self.detect_hw != "auto" {
+            self.software_detect = !(has(&self.detect_hw) && works(&self.detect_hw));
+            return;
+        }
+        // In zm-next's order.
+        let mut built = ["metal", "cuda", "vaapi", "vulkan", "openvino"]
+            .into_iter()
+            .filter(|hw| has(hw))
+            .enumerate();
+        match built.find(|(_, hw)| works(hw)) {
+            Some((0, _)) => {}
+            Some((_, hw)) => self.detect_hw = hw.into(),
+            None => self.software_detect = true,
+        }
+    }
+
     /// Whether a GPU does the detecting. `gpu_works` is only asked when the
     /// hardware is left to zm-next. An Intel or AMD GPU it may find then counts as
     /// none, because the model has to be fast enough without one.
@@ -283,6 +345,7 @@ impl Default for PipelineConfig {
             model_path: PathBuf::new(),
             models_dir: None,
             detect_hw: "auto".to_string(),
+            software_detect: false,
             detect_input_size: None,
             detect_conf_threshold: None,
             rtsp_transport: "tcp".to_string(),
@@ -355,6 +418,44 @@ mod tests {
         assert!(on_gpu("auto", true) && on_gpu("cuda", false) && on_gpu("vaapi", false));
         assert!(!on_gpu("cpu", true) && !on_gpu("openvino", true));
         assert_eq!(on_gpu("auto", false), cfg!(target_os = "macos"));
+    }
+
+    /// zm-next's `auto` takes the first kind of GPU it was built for, whether
+    /// the server has one or not.
+    #[test]
+    fn the_detector_runs_where_it_can() {
+        let settle = |hw: &str, built_for: Option<&[&str]>, shared, nvidia, render| {
+            let mut cfg = PipelineConfig {
+                detect_hw: hw.into(),
+                ..Default::default()
+            };
+            let built_for: Option<Vec<String>> =
+                built_for.map(|b| b.iter().map(|s| s.to_string()).collect());
+            cfg.settle_detector(built_for.as_deref(), shared, || nvidia, || render);
+            (cfg.detect_hw, cfg.software_detect)
+        };
+        let gpu = |hw: &str| (hw.to_string(), false);
+        let software = |hw: &str| (hw.to_string(), true);
+        let cuda = Some(&["cuda"][..]);
+        let both = Some(&["cuda", "vaapi"][..]);
+        if !cfg!(target_os = "macos") {
+            assert_eq!(settle("auto", cuda, false, true, false), gpu("auto"));
+            assert_eq!(settle("auto", cuda, false, false, true), software("auto"));
+            assert_eq!(settle("auto", both, false, true, true), gpu("auto"));
+            assert_eq!(settle("auto", both, false, false, true), gpu("vaapi"));
+            // A worker too old to ask was built for NVIDIA or for nothing.
+            assert_eq!(settle("auto", None, false, true, false), gpu("auto"));
+            assert_eq!(settle("auto", None, false, false, true), software("auto"));
+        }
+        assert_eq!(
+            settle("auto", Some(&[]), false, true, true),
+            software("auto")
+        );
+        assert_eq!(settle("cuda", cuda, false, false, false), software("cuda"));
+        assert_eq!(settle("vaapi", cuda, false, true, true), software("vaapi"));
+        // `decode_detect` can use the processor when zm-infer has the model.
+        assert_eq!(settle("cpu", cuda, true, true, false), gpu("cpu"));
+        assert_eq!(settle("cpu", cuda, false, true, false), software("cpu"));
     }
 
     #[test]

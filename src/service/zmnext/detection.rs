@@ -41,14 +41,20 @@ pub const SETTINGS: &[&str] = &[
 ];
 
 /// Whether a `kind` detector takes the setting `key`. A monitor with privacy
-/// zones runs `detect_onnx`, which gets masked pictures from the stages above it
-/// and has no say in how they are decoded or which are looked at.
+/// zones, and every monitor on a server with no GPU, runs `detect_onnx`. That one
+/// gets its pictures from the stages above it and has no say in how they are
+/// decoded, only whether it sees those in which nothing moved.
 pub fn applies(kind: &str, key: &str) -> bool {
     match kind {
         "decode_detect" => SETTINGS.contains(&key),
         "detect_onnx" => matches!(
             key,
-            "model_path" | "model_format" | "input_size" | "conf_threshold" | "class_filter"
+            "model_path"
+                | "model_format"
+                | "input_size"
+                | "conf_threshold"
+                | "class_filter"
+                | "roi_motion"
         ),
         _ => false,
     }
@@ -210,7 +216,7 @@ impl Detection {
             own.remove("stream_filter");
         }
 
-        let kind = if around.masked {
+        let kind = if around.masked || cfg.software_detect {
             "detect_onnx"
         } else {
             "decode_detect"
@@ -389,8 +395,15 @@ mod tests {
         let (applies, _) = layer(None, false);
         assert!(applies.contains(&"hw") && !applies.contains(&"motion"));
         let (applies, effective) = layer(Some(&schema()), true);
-        assert_eq!(applies, ["model_path", "input_size", "conf_threshold"]);
+        let takes = ["model_path", "input_size", "conf_threshold", "roi_motion"];
+        assert_eq!(applies, takes);
         assert_eq!(effective["conf_threshold"], 0.5);
+        let software = PipelineConfig {
+            software_detect: true,
+            ..Default::default()
+        };
+        let d = Detection::layer(&software, &models, Some(&schema()), PLAIN, own.clone());
+        assert_eq!(d.applies, takes, "a server with no GPU");
     }
 
     #[test]
