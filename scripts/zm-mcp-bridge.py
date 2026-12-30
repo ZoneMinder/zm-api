@@ -20,6 +20,7 @@ For a certificate from your own authority, set SSL_CERT_FILE to its file.
 
 import json
 import os
+import queue
 import sys
 import threading
 import urllib.error
@@ -123,17 +124,46 @@ class Bridge:
             raise RuntimeError("zm-api has no /mcp: set enabled = true under [mcp]")
         raise RuntimeError(f"zm-api answered with status {status}")
 
+    def ask_in_time(self, message):
+        """The answer to `message`, or an error once the time for it is up.
+
+        The timeout of a connection is for each piece that arrives, so a server
+        that sends a little now and then could go on for ever.
+        """
+        found = queue.Queue()
+
+        def ask():
+            try:
+                found.put((self.ask(message), None))
+            except Exception as error:
+                found.put((None, error))
+
+        threading.Thread(target=ask, daemon=True).start()
+        try:
+            answer, error = found.get(timeout=self.timeout)
+        except queue.Empty:
+            raise RuntimeError(
+                f"zm-api gave no answer within {self.timeout:g} seconds"
+            ) from None
+        if error:
+            raise error
+        return answer
+
     def handle(self, message):
         try:
-            answer = self.ask(message)
-        except (OSError, RuntimeError, KeyError, ValueError) as error:
-            print(f"zm-mcp-bridge: {error}", file=sys.stderr, flush=True)
+            answer = self.ask_in_time(message)
+        # Whatever it is, the client waits for an answer.
+        except Exception as error:
+            why = str(error)
+            if not isinstance(error, RuntimeError):
+                why = f"{type(error).__name__}: {why}"
+            print(f"zm-mcp-bridge: {why}", file=sys.stderr, flush=True)
             if "id" not in message:
                 return
             answer = {
                 "jsonrpc": "2.0",
                 "id": message["id"],
-                "error": {"code": -32000, "message": str(error)},
+                "error": {"code": -32000, "message": why},
             }
         if answer is not None:
             with self.output_lock:
@@ -149,11 +179,17 @@ def main():
     url = os.environ["ZM_URL"]
     if not url.startswith(("http://", "https://")):
         sys.exit("zm-mcp-bridge: ZM_URL must begin with http:// or https://")
-    timeout = float(os.environ.get("ZM_TIMEOUT", "90"))
+    try:
+        timeout = float(os.environ.get("ZM_TIMEOUT", "90"))
+    except ValueError:
+        timeout = 0
+    if not 0 < timeout < threading.TIMEOUT_MAX:
+        sys.exit("zm-mcp-bridge: ZM_TIMEOUT must be a number of seconds")
     bridge = Bridge(url, os.environ["ZM_USER"], os.environ["ZM_PASSWORD"], timeout)
 
     with ThreadPoolExecutor(max_workers=4) as pool:
-        for line in sys.stdin:
+        # Bytes, because the messages are in UTF-8 whatever the system uses.
+        for line in sys.stdin.buffer:
             if not line.strip():
                 continue
             try:

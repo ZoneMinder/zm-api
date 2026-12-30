@@ -301,7 +301,7 @@ enabled = false
 # in the cloud, such as Claude, then receives the picture. Without this it gets
 # words and numbers only, and those go to the cloud just the same.
 send_pictures = false
-call_timeout_seconds = 10   # for one tool call
+call_timeout_seconds = 10   # for one tool call, and for each database query in it
 
 # Daemon controller configuration (replaces zmdc.pl/zmpkg.pl)
 [daemon]

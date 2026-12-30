@@ -156,13 +156,34 @@ Without event search, an object such as "person" is found by the words in the
 event's notes and tags. An event nothing was written about is missed, and the
 result says so.
 
+### How events are counted
+
+- **An event is counted where it began.** One that runs over midnight is in the
+  count of the first day. The result names an event that was already running when
+  the time you asked about began.
+- **A list also has the events that were already running**, as the list over the
+  API does. Its total can therefore be higher than the count for the same time.
+  An event that began more than two days earlier is not looked for, and a search
+  by description goes by when an event began.
+- **An event that is still being recorded** says `still_recording`. After a crash
+  an event can stay open. It says `end_unknown`, because nobody can tell when it
+  ended. An event counts as being recorded if it is the newest of its monitor,
+  began in the last 24 hours, and the monitor is connected.
+- **When the clocks go back**, an hour comes twice, and ZoneMinder does not note
+  which one an event is from. A result about that time has the events of both and
+  says so.
+
 ## Limits
 
 - One call covers at most 31 days and returns at most 50 rows. A result that was
   cut off says so and still gives the total, which the database counted.
 - A call stops after `call_timeout_seconds`, 10 by default. `describe_live_view`
-  gets longer, because the model on the camera's pipeline needs it.
-- One user can run 4 calls at a time, and all users together 16.
+  gets longer, because the model on the camera's pipeline needs it. The database
+  stops the call's query too.
+- `recap` leaves out the parts there is no time for, and says which. With a
+  million events in the period that is usually the count by object.
+- One user can run 4 calls at a time, and all users together 16. Each has a
+  database connection of its own while it runs.
 
 ## Text you didn't write
 
