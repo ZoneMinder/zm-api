@@ -213,6 +213,26 @@ async fn a_picture_let_through_to_the_detector_makes_no_event() {
     assert_eq!(rows[0].alarm_frames, Some(1));
 }
 
+/// Movement alone makes an event only where it starts a recording, and that opens
+/// the event.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn movement_makes_an_event_when_it_is_recorded() {
+    let moved = r#"{"type":"motion","algorithm":"pixel_diff","monitor":3,"pixels":900}"#;
+    let rig = Rig::new("ingest_moved", Recording::OnMotion, 0).await;
+    rig.send(EVENT_DETECTION, at(9), moved).await;
+    assert_eq!(rig.finish().await.len(), 0);
+
+    let rig = Rig::new("ingest_moved_rec", Recording::OnMotion, 0).await;
+    let opening = r#"{"clip_token":"a","trigger":"motion"}"#;
+    rig.send(EVENT_RECORDING_OPENING, at(9), opening).await;
+    rig.send(EVENT_DETECTION, at(8), moved).await;
+    let rows = rig.finish().await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].cause.as_deref(), Some("Motion"));
+    assert_eq!(rows[0].alarm_frames, Some(1));
+}
+
 /// A detection that no recording follows must not leave an event open.
 #[tokio::test]
 #[ignore = "requires the test database (APP_PROFILE=test-db)"]

@@ -410,6 +410,10 @@ impl EventIngestor {
         if detail.nothing_moved() || !self.makes_events(monitor_id).await? {
             return Ok(());
         }
+        // Where movement is a reason to record, the recording opens the event.
+        if detail.only_movement() && !self.open.contains_key(&monitor_id) {
+            return Ok(());
+        }
         let when = event_time(ev);
         let cause = non_empty(detail.cause_summary());
         let score = detail.peak_score();

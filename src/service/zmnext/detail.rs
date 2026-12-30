@@ -99,6 +99,11 @@ impl DetectionDetail {
         self.objects.iter().filter(|o| !o.still)
     }
 
+    /// Whether it says only that something moved, not what.
+    pub fn only_movement(&self) -> bool {
+        self.kind.as_deref() == Some("motion") && self.objects.is_empty()
+    }
+
     /// Whether it is no reason for an event: every object in it is still, for
     /// which zm-next raises no alarm and starts no recording, or it is
     /// `motion_gate` saying that the detector gets a picture to look at. Where
