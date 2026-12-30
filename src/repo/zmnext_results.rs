@@ -119,18 +119,25 @@ pub async fn find_by_event<E: ResultTable>(
         .await
 }
 
-/// The event `at` falls in on this monitor, or that ended no more than `slack`
-/// before it.
+/// The finished event `at` falls in on this monitor, or that ended no more than
+/// `slack` before it. `running` is the one the caller knows is still open, which
+/// began after `at`. Any other with no end was left so by a crash, and nobody
+/// can tell when it stopped.
 pub async fn event_at(
     db: &DatabaseConnection,
     monitor_id: u32,
     at: Timestamp,
     slack: SignedDuration,
+    running: Option<u64>,
 ) -> Result<Option<u64>, DbErr> {
     let column = |t: Timestamp| crate::util::utc_to_datetime(t);
     // The columns keep whole seconds. No event is a day long, and the bound
     // lets the index on the start time answer.
-    let newest: Option<(u64, Option<prelude::DateTime>)> = events::Entity::find()
+    let mut query = events::Entity::find();
+    if let Some(id) = running {
+        query = query.filter(events::Column::Id.ne(id));
+    }
+    let newest: Option<(u64, Option<prelude::DateTime>)> = query
         .select_only()
         .column(events::Column::Id)
         .column(events::Column::EndDateTime)
@@ -143,7 +150,7 @@ pub async fn event_at(
         .one(db)
         .await?;
     Ok(newest
-        .filter(|(_, end)| end.is_none_or(|end| crate::util::datetime_to_utc(end) + slack >= at))
+        .filter(|(_, end)| end.is_some_and(|end| crate::util::datetime_to_utc(end) + slack >= at))
         .map(|(id, _)| id))
 }
 

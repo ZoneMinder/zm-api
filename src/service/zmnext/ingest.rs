@@ -638,13 +638,14 @@ impl EventIngestor {
             Some(at) => (at, FRAME_SLACK),
             None => (sent, slack),
         };
-        let open = self
-            .open
-            .get(&monitor_id)
-            .filter(|open| open.start <= at + SignedDuration::from_secs(1));
-        let event_id = match open {
-            Some(open) => Some(open.event_id),
-            None => repo::zmnext_results::event_at(&self.db, monitor_id, at, slack).await?,
+        // Workers stop with zm-api, so an event that is still running is one
+        // this task opened.
+        let event_id = match self.open.get(&monitor_id) {
+            Some(open) if open.start <= at + SignedDuration::from_secs(1) => Some(open.event_id),
+            open => {
+                let running = open.map(|open| open.event_id);
+                repo::zmnext_results::event_at(&self.db, monitor_id, at, slack, running).await?
+            }
         };
         Ok(Place {
             monitor_id,
