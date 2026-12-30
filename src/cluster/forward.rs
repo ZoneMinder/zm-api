@@ -47,7 +47,7 @@ const HOP_BY_HOP: [HeaderName; 9] = [
 
 /// Whether a route stays on this server even for another server's monitor.
 ///
-/// - Reading a monitor's row is a database read any server can do.
+/// - Reading a monitor's row or its zones is a database read any server can do.
 /// - A signed playlist link is minted here, so the client keeps the one
 ///   address it already has. The link is valid on every server, and the
 ///   playlist requests that follow it are relayed.
@@ -56,11 +56,14 @@ fn stays_local(method: &Method, path: &str) -> bool {
     if path.ends_with("/hls/link") {
         return true;
     }
-    let is_read = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
     let last_is_the_id = path
         .rsplit_once('/')
         .is_some_and(|(parent, last)| parent.ends_with("/monitors") && last.parse::<u32>().is_ok());
-    is_read && last_is_the_id
+    is_read(method) && (last_is_the_id || path.ends_with("/zones"))
+}
+
+fn is_read(method: &Method) -> bool {
+    matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
 }
 
 /// The middleware. Apply with `route_layer`, inside the guards.
@@ -81,9 +84,42 @@ pub async fn forward_to_owner(
     if stays_local(request.method(), path) {
         return Ok(next.run(request).await);
     }
+    to_monitors_server(state, monitor_id, request, next).await
+}
+
+/// The middleware for `/zones/{id}`. Apply as the others.
+///
+/// The server that runs the zone's monitor gives the zones to its worker, so
+/// a change goes there. Any server can read a zone.
+pub async fn forward_to_zone_owner(
+    State(state): State<AppState>,
+    params: RawPathParams,
+    request: Request,
+    next: Next,
+) -> Result<Response, AppError> {
+    if !state.cluster.relays() || is_read(request.method()) {
+        return Ok(next.run(request).await);
+    }
+    let zone = match monitor_acl::path_monitor_id(&params) {
+        Some(zone_id) => crate::repo::zones::find_by_id(state.db(), zone_id).await?,
+        None => None,
+    };
+    match zone {
+        Some(zone) => to_monitors_server(state, zone.monitor_id, request, next).await,
+        None => Ok(next.run(request).await),
+    }
+}
+
+async fn to_monitors_server(
+    state: AppState,
+    monitor_id: u32,
+    request: Request,
+    next: Next,
+) -> Result<Response, AppError> {
     let Owner::Peer(server_id) = state.cluster.monitor_owner(state.db(), monitor_id).await? else {
         return Ok(next.run(request).await);
     };
+    let path_and_query = original_path_and_query(&request);
 
     // The caller must be able to see the monitor before anything leaves this
     // server. The owning server checks again, with the level the route needs.

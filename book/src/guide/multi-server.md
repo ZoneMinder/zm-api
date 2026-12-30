@@ -20,11 +20,12 @@ What is relayed:
 - forcing and cancelling an alarm
 - PTZ
 - a monitor's state (start, stop, restart), its pipeline, and edits to and deletion of its row
+- adding, editing and deleting its zones, because the server that runs the monitor gives them to its worker
 - running a monitor action
 
 - an event's recording and files (see [Recordings](#recordings))
 
-What stays on the server the client asked: anything that only reads or writes the database, such as listing monitors, reading a monitor's row, listing events, reading or editing an event's row, tags and users.
+What stays on the server the client asked: anything that only reads or writes the database, such as listing monitors, reading a monitor's row or zones, listing events, reading or editing an event's row, tags and users.
 
 ## WebSockets
 
