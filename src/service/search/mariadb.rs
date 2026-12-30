@@ -33,8 +33,8 @@ const EXACT_ROWS: u64 = 20_000;
 /// Events [`VectorStore::unindexed`] looks at in one step.
 const EVENT_PAGE: u64 = 500;
 
-/// Rows [`VectorStore::prune`] deletes in one statement.
-const PRUNE_BATCH: u64 = 1000;
+/// Deleted events whose rows [`VectorStore::prune`] drops in one statement.
+const PRUNE_BATCH: usize = 1000;
 
 /// The condition that event `e` is over and has text.
 const HAS_TEXT: &str = "e.EndDateTime IS NOT NULL AND e.StartDateTime IS NOT NULL \
@@ -157,6 +157,48 @@ impl MariaDbVectorStore {
             .query_all_raw(self.st(sql, params))
             .await
             .map_err(store_err)
+    }
+
+    async fn execute(&self, sql: String, params: Vec<Value>) -> SearchResult<u64> {
+        let done = self.db.execute_raw(self.st(sql, params)).await;
+        Ok(done.map_err(store_err)?.rows_affected())
+    }
+
+    /// Drop the rows of `table` whose event is gone. The ids are read first,
+    /// because a DELETE that looks at Events locks every row it looks at until it
+    /// ends, and ZoneMinder's updates of those events wait for it.
+    async fn prune_table(&self, table: &str) -> SearchResult<u64> {
+        let gone = format!(
+            "SELECT DISTINCT t.event_id FROM {table} t WHERE t.event_id > ? AND NOT {} \
+             ORDER BY t.event_id LIMIT {PRUNE_BATCH}",
+            event_exists("t")
+        );
+        let mut last = 0u64;
+        let mut total = 0;
+        loop {
+            let ids = self
+                .rows(gone.clone(), vec![Value::from(last)])
+                .await?
+                .iter()
+                .map(|r| r.try_get("", "event_id"))
+                .collect::<Result<Vec<u64>, _>>()
+                .map_err(store_err)?;
+            let Some(&end) = ids.last() else {
+                return Ok(total);
+            };
+            let marks = vec!["?"; ids.len()].join(",");
+            let batch = ids.len();
+            total += self
+                .execute(
+                    format!("DELETE FROM {table} WHERE event_id IN ({marks})"),
+                    ids.into_iter().map(Value::from).collect(),
+                )
+                .await?;
+            if batch < PRUNE_BATCH {
+                return Ok(total);
+            }
+            last = end;
+        }
     }
 
     /// One row's number `n`.
@@ -451,23 +493,7 @@ impl VectorStore for MariaDbVectorStore {
     }
 
     async fn prune(&self) -> SearchResult<u64> {
-        let sql = format!(
-            "DELETE FROM {TABLE} WHERE event_id IS NOT NULL AND NOT {} LIMIT {PRUNE_BATCH}",
-            event_exists(TABLE)
-        );
-        let mut total = 0;
-        loop {
-            let deleted = self
-                .db
-                .execute_raw(self.st(sql.as_str(), vec![]))
-                .await
-                .map_err(store_err)?
-                .rows_affected();
-            total += deleted;
-            if deleted < PRUNE_BATCH {
-                return Ok(total);
-            }
-        }
+        self.prune_table(TABLE).await
     }
 
     fn backend(&self) -> &'static str {

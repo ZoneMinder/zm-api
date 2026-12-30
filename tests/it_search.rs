@@ -14,7 +14,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use common::fixtures::{insert_monitor, RowGuard};
 use common::test_db::{get_test_db, migrate_test_db};
-use sea_orm::{ConnectionTrait, Statement};
+use sea_orm::{ConnectionTrait, Statement, TransactionTrait};
 use zm_api::configure::search::{BackendPref, SearchConfig, SearchEnabled};
 use zm_api::service::search::backfill::{Backfill, BackfillProgress, BackfillState, Pace};
 use zm_api::service::search::mariadb::MariaDbVectorStore;
@@ -820,6 +820,54 @@ async fn an_event_without_a_description_is_found_by_its_objects() {
     let snippets: Vec<&str> = out.citations.iter().map(|h| h.snippet.as_str()).collect();
     assert_eq!(snippets, ["a man", "car, person"]);
     drop_rows(&db, 996_001, 996_002).await;
+}
+
+/// The text and classes of an event's row.
+async fn row(db: &sea_orm::DatabaseConnection, event_id: u64) -> Option<(String, String)> {
+    db.query_one_raw(Statement::from_string(
+        db.get_database_backend(),
+        format!("SELECT `text`, classes FROM zmnext_event_vectors WHERE event_id = {event_id}"),
+    ))
+    .await
+    .unwrap()
+    .map(|r| {
+        (
+            r.try_get("", "text").unwrap(),
+            r.try_get("", "classes").unwrap(),
+        )
+    })
+}
+
+/// ZoneMinder updates an event while the index is cleaned.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn cleaning_the_index_does_not_wait_for_events() {
+    let _guard = TABLE_LOCK.lock().await;
+    let db = get_test_db().await.expect("test db");
+    let Some(store) = vector_store(&db).await else {
+        return;
+    };
+    let (first, last) = (1_010_001, 1_010_003);
+    drop_rows(&db, first, last).await;
+    insert_events(&db, &[1_010_001, 1_010_003], 990_011).await;
+    let items: Vec<UpsertItem> = (first..=last)
+        .map(|id| item(id, vec![1.0, 0.0, 0.0, 0.0], &[], "x"))
+        .collect();
+    store.upsert(&items).await.unwrap();
+
+    let update = db.begin().await.unwrap();
+    update
+        .execute_unprepared("UPDATE Events SET Notes = 'y' WHERE Id IN (1010001, 1010003)")
+        .await
+        .unwrap();
+    let pruned = tokio::time::timeout(Duration::from_secs(5), store.prune()).await;
+    update.rollback().await.unwrap();
+    let pruned = pruned.expect("it waits for the event's update").unwrap();
+    assert!(pruned >= 1);
+    assert!(row(&db, 1_010_001).await.is_some());
+    assert!(row(&db, 1_010_002).await.is_none(), "its event is gone");
+    assert!(row(&db, 1_010_003).await.is_some());
+    drop_rows(&db, first, last).await;
 }
 
 /// Keeps what is indexed, on any database.
