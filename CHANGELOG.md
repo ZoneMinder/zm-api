@@ -116,6 +116,9 @@ recognisable path forward.
 - A generated answer no longer cites events that were not in the results.
 - A finished media job keeps its `started_at` on servers without zm-api's
   `media_jobs` table.
+- Motion synopsis had nothing in it for real recordings. zm-next sends boxes with
+  fractions of a pixel, which zm-api refused, and the outlines of a minute of
+  traffic didn't fit in the database.
 - Monitors with privacy zones detected nothing on zm-next, and recorded nothing.
   Their recordings have sound when `record_audio` is on and zm-next can add it.
 - Zones of a monitor with an Orientation were in the wrong place on zm-next.

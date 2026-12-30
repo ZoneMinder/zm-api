@@ -456,8 +456,8 @@ pub struct TubeSample {
     pub pts_us: i64,
     #[serde(default)]
     pub wallclock_ms: i64,
-    /// `[x, y, w, h]` in source coords.
-    #[serde(default)]
+    /// `[x, y, w, h]` in source coords. zm-next sends fractions of a pixel.
+    #[serde(default, deserialize_with = "whole_pixels")]
     pub bbox: [i32; 4],
     /// Premultiplied-RGB cutout JPEG (background → black), relative to
     /// `path_base`.
@@ -470,6 +470,10 @@ pub struct TubeSample {
     /// Optional alpha-edge mask. Absent → use the premultiplied cutout as-is.
     #[serde(default)]
     pub mask: Option<Mask>,
+}
+
+fn whole_pixels<'de, D: serde::Deserializer<'de>>(from: D) -> Result<[i32; 4], D::Error> {
+    Ok(<[f64; 4]>::deserialize(from)?.map(|side| side.round() as i32))
 }
 
 /// A per-sample alpha mask.
@@ -692,6 +696,13 @@ mod tests {
              ]}
         ]
     }"#;
+
+    #[test]
+    fn a_box_with_fractions_of_a_pixel_is_rounded() {
+        let sent = SAMPLE_MANIFEST.replace("[840,120,96,220]", "[840.4,119.6,96,219.5]");
+        let manifest = TubeManifest::parse(&sent).unwrap();
+        assert_eq!(manifest.tubes[0].samples[0].bbox, [840, 120, 96, 220]);
+    }
 
     #[test]
     fn manifest_parses_fully() {
