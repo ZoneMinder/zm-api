@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use sea_orm::{
-    ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DatabaseConnectionType,
+    ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DatabaseConnectionType, DbErr,
     SqlxMySqlConnector,
 };
 use sea_orm_migration::MigratorTrait;
@@ -78,6 +78,11 @@ pub fn connection_with_query_limit(
         })
         .connect_lazy_with((*options).clone());
     Some(SqlxMySqlConnector::from_sqlx_mysql_pool(pool))
+}
+
+/// Change the limit of a [`connection_with_query_limit`].
+pub async fn set_query_limit(db: &DatabaseConnection, limit: Duration) -> Result<(), DbErr> {
+    db.execute_unprepared(&query_limit(limit)).await.map(|_| ())
 }
 
 async fn create_database(db: &DatabaseConnection, database_name: &str) -> AppResult {

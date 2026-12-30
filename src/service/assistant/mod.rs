@@ -17,6 +17,7 @@ pub mod args;
 mod tools;
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,7 +26,7 @@ use jiff::Zoned;
 use serde_json::{json, Value};
 use tokio::time::Instant;
 
-use crate::client::database::connection_with_query_limit;
+use crate::client::database::{connection_with_query_limit, set_query_limit};
 use crate::error::AppError;
 use crate::server::state::AppState;
 use crate::service::monitor_acl::{self, MonitorScope};
@@ -55,6 +56,9 @@ const MAX_CALLS_PER_USER: usize = 4;
 #[derive(Default)]
 pub struct Calls {
     places: Arc<UserSlots>,
+    /// Held while the disks are asked for their sizes. One that is gone may
+    /// never answer, and must not take a thread for each time someone asks.
+    disks: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// A tool: what the assistant is told about it, who may use it and what it does.
@@ -84,6 +88,8 @@ pub struct ToolCtx {
     pub scope: MonitorScope,
     /// One time for the whole call.
     pub now: Zoned,
+    /// When a tool should come to an end with what it has.
+    enough: Instant,
 }
 
 impl ToolCtx {
@@ -94,6 +100,25 @@ impl ToolCtx {
     /// The search service, if it is on.
     fn search(&self) -> Option<&Arc<SearchService>> {
         self.state.search_service.as_ref().filter(|s| s.enabled())
+    }
+
+    /// One part of an answer, or `None` when there is no time for it. The
+    /// database stops its query then, so nothing goes on behind the answer.
+    async fn in_time<T>(&self, part: impl Future<Output = ToolResult<T>>) -> ToolResult<Option<T>> {
+        let left = self.enough.saturating_duration_since(Instant::now());
+        if left < Duration::from_millis(100) {
+            return Ok(None);
+        }
+        set_query_limit(self.state.db(), left).await?;
+        // The database counts the wait for a lock in whole seconds.
+        let nearly = self.enough - Duration::from_secs(1);
+        match part.await {
+            Err(ToolError::Failed(e)) if Instant::now() >= nearly => {
+                tracing::warn!("no time for a part of an assistant's answer: {e}");
+                Ok(None)
+            }
+            found => found.map(Some),
+        }
     }
 
     /// The names of these monitors. The caller got the ids through their own
@@ -136,14 +161,10 @@ pub enum ToolError {
 pub type ToolResult<T> = Result<T, ToolError>;
 
 impl From<AppError> for ToolError {
+    /// Its words can repeat a model's or name an address, so whoever wants to
+    /// tell the caller more has to say it in their own.
     fn from(e: AppError) -> Self {
-        match e {
-            // These say why in words meant for the caller.
-            AppError::ConflictError(why)
-            | AppError::ServiceUnavailableError(why)
-            | AppError::RetryLaterError(why, _) => Self::Told(why),
-            other => Self::Failed(other),
-        }
+        Self::Failed(e)
     }
 }
 
@@ -249,7 +270,7 @@ async fn limited(
     let claims = claims.clone();
     let (tell, answer) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        let mut call = std::pin::pin!(run(tool, state, claims, arguments));
+        let mut call = std::pin::pin!(run(tool, state, claims, arguments, limit));
         let result = tokio::time::timeout(limit, call.as_mut()).await;
         let stopped = result.is_err();
         let _ = tell.send(result.unwrap_or_else(|_| {
@@ -284,12 +305,15 @@ async fn run(
     state: AppState,
     claims: UserClaims,
     arguments: Value,
+    limit: Duration,
 ) -> ToolResult<Output> {
+    let enough = Instant::now() + limit * 3 / 4;
     let ctx = ToolCtx {
         scope: monitor_acl::resolve(state.db(), claims.uid, claims.perms.monitors).await?,
         state,
         claims,
         now: Zoned::now(),
+        enough,
     };
     let mut output = (tool.run)(&ctx, arguments).await?;
     if let Value::Object(data) = &mut output.data {
