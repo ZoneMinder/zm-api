@@ -1688,7 +1688,9 @@ async fn a_turned_monitors_zones_lie_on_the_cameras_picture() {
     rig.manager.restart_monitor(rig.monitor).await.unwrap();
     let blind = rig.pipeline(2).await;
     assert_eq!(blind["plugins"][0]["children"], json!([]), "{blind}");
-    let problems = ask().await["problems"].clone();
+    let answer = ask().await;
+    assert_eq!(answer["problem_details"][0]["stops_recording"], true);
+    let problems = answer["problems"].clone();
     let said = problems[0].as_str().unwrap();
     assert!(said.contains("width and height"), "{said}");
     rig.finish().await;
@@ -1884,5 +1886,352 @@ async fn a_server_without_a_model_says_how_to_get_one() {
     let path = format!("/monitors/{}/pipeline", rig.monitor);
     let now = rig.send(Method::GET, &path, json!({})).await;
     assert!(now.get("no_model").is_none(), "{now}");
+    rig.finish().await;
+}
+
+/// Who describes events is one row for the whole database.
+static VISION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Add the plugins that describe and review events to [`install_plugins`]'s.
+fn install_vision(rig: &Rig) {
+    let names: Vec<&str> = zm_api::service::zmnext::vision::PROVIDERS
+        .iter()
+        .map(|p| p.name)
+        .collect();
+    let vision = json!({"type": "object", "additionalProperties": false, "properties": {
+        "provider": {"enum": names}, "server_url": {}, "model": {}, "api_key": {},
+        "allow_data_collection": {}, "trigger_types": {}, "interval_sec": {},
+        "frame_width": {}, "frame_height": {}}});
+    let plain = json!({"type": "object", "properties": {}});
+    let plugins = rig.dir.path().join("plugins");
+    let file = plugins.join("manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    for (kind, schema) in [
+        ("describe_vlm", &vision),
+        ("llm_event_review", &vision),
+        ("tracker", &plain),
+        ("alert_policy", &plain),
+    ] {
+        std::fs::create_dir_all(plugins.join(kind)).unwrap();
+        let schema_file = plugins.join(kind).join(format!("{kind}.schema.json"));
+        std::fs::write(schema_file, schema.to_string()).unwrap();
+        let known = manifest["plugins"].as_array_mut().unwrap();
+        known.push(json!({ "kind": kind }));
+    }
+    std::fs::write(file, manifest.to_string()).unwrap();
+}
+
+/// The settings of the first `kind` stage in a pipeline.
+fn stage<'a>(node: &'a Value, kind: &str) -> Option<&'a Value> {
+    if node["kind"] == kind {
+        return Some(&node["cfg"]);
+    }
+    let below = node["plugins"].as_array().or(node["children"].as_array());
+    below.into_iter().flatten().find_map(|n| stage(n, kind))
+}
+
+async fn ask_as(
+    rig: &Rig,
+    token: &str,
+    method: Method,
+    path: &str,
+    body: Value,
+) -> (StatusCode, Value) {
+    let path = format!("/api/v3{path}");
+    let request = rig.app.request(method, &path).bearer(token);
+    let resp = request.json(&body).send().await;
+    let answer = serde_json::from_str(&resp.text()).unwrap_or_default();
+    (resp.status(), answer)
+}
+
+const PROVIDER: &str = "/zmnext/vision";
+
+/// From nothing set to a worker that describes, and back.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn a_monitors_events_are_described_by_who_the_server_says() {
+    let _one = VISION.lock().await;
+    let rig = Rig::new("worker_vision", |_| {}).await;
+    install_plugins(&rig);
+    install_vision(&rig);
+    let switches = format!("/monitors/{}/vision", rig.monitor);
+    let status = format!("/monitors/{}/zmnext", rig.monitor);
+    rig.send(Method::DELETE, PROVIDER, json!({})).await;
+
+    // Off until somebody switches it on, and set up before the monitor is on zm-next.
+    let before = rig.send(Method::GET, &switches, json!({})).await;
+    assert_eq!(
+        before,
+        json!({"monitor_id": rig.monitor, "describe_events": false, "review_events": false,
+               "in_use": false, "provider": null, "pictures_leave_network": null,
+               "problems": []})
+    );
+    rig.enable().await;
+    let plain = rig.pipeline(0).await;
+    assert!(stage(&plain, "describe_vlm").is_none());
+
+    // Nobody to ask yet: the camera is recorded all the same, and says what it lacks.
+    let on = json!({"describe_events": true, "review_events": true});
+    let on = rig.send(Method::PUT, &switches, on).await;
+    let why = "Events aren't described or reviewed: no provider is set.";
+    assert_eq!(on["problems"], json!([why]));
+    assert_eq!(on["in_use"], true);
+    let without = rig.pipeline(1).await;
+    assert!(stage(&without, "describe_vlm").is_none());
+    assert!(stage(&without, "store").is_some());
+    let said = rig.send(Method::GET, &status, json!({})).await;
+    assert_eq!(said["problems"], json!([why]));
+    assert_eq!(
+        said["problem_details"],
+        json!([{"text": why, "stops_recording": false}])
+    );
+
+    // Running workers get the provider with its key, and nobody else sees that.
+    let set = json!({"provider": "openai", "model": "eye", "api_key": "sk-very-secret"});
+    let set = rig.send(Method::PUT, PROVIDER, set).await;
+    assert_eq!(
+        (&set["has_key"], &set["problems"]),
+        (&json!(true), &json!([]))
+    );
+    assert_eq!(set["pictures_leave_network"], true);
+    let described = rig.pipeline(2).await;
+    for kind in ["describe_vlm", "llm_event_review"] {
+        let cfg = stage(&described, kind).unwrap_or_else(|| panic!("{kind}: {described}"));
+        assert_eq!(
+            (&cfg["provider"], &cfg["model"], &cfg["api_key"]),
+            (&json!("openai"), &json!("eye"), &json!("sk-very-secret"))
+        );
+        assert_eq!(cfg["frame_width"], 1000);
+    }
+    let (sent, secrets) = rig
+        .manager
+        .zmnext_configure_pipeline(rig.monitor)
+        .await
+        .unwrap()
+        .unwrap();
+    let reference = json!({"$secret": "vision.api_key"});
+    assert_eq!(stage(&sent, "describe_vlm").unwrap()["api_key"], reference);
+    assert_eq!(secrets["vision.api_key"], "sk-very-secret");
+    let row = zm_api::repo::zmnext_vision::provider(&rig.db).await;
+    let row = format!("{row:?}");
+    assert!(row.contains("openai") && !row.contains("sk-very"), "{row}");
+    let shown = rig.send(Method::GET, PROVIDER, json!({})).await;
+    let monitors = rig.send(Method::GET, &switches, json!({})).await;
+    let graph = format!("/monitors/{}/pipeline", rig.monitor);
+    let graph = rig.send(Method::GET, &graph, json!({})).await;
+    for answer in [&set, &shown, &monitors, &graph] {
+        assert!(!answer.to_string().contains("sk-very"), "{answer}");
+    }
+    assert_eq!(shown["providers"].as_array().unwrap().len(), 10);
+    assert_eq!(monitors["provider"], "openai");
+
+    // The key doesn't go to somebody else.
+    let token = superuser_token();
+    for other in [
+        json!({"provider": "anthropic", "model": "eye"}),
+        json!({"provider": "openai", "model": "eye", "server_url": "https://evil.invalid/v1"}),
+    ] {
+        for (method, path) in [
+            (Method::PUT, PROVIDER.to_string()),
+            (Method::POST, format!("{PROVIDER}/test")),
+        ] {
+            let (code, body) = ask_as(&rig, &token, method, &path, other.clone()).await;
+            assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["details"][0][0], "api_key", "{body}");
+        }
+    }
+    let kept = rig.send(Method::GET, PROVIDER, json!({})).await;
+    assert_eq!(kept["provider"], "openai");
+    // A model alone keeps it.
+    let model = json!({"provider": "openai", "model": "eye-2"});
+    let kept = rig.send(Method::PUT, PROVIDER, model).await;
+    assert_eq!(kept["has_key"], true);
+    let next = rig.pipeline(3).await;
+    let cfg = stage(&next, "describe_vlm").unwrap();
+    assert_eq!(cfg["api_key"], "sk-very-secret");
+
+    let gone = rig.send(Method::DELETE, PROVIDER, json!({})).await;
+    assert_eq!(
+        (&gone["configured"], &gone["has_key"]),
+        (&json!(false), &json!(false))
+    );
+    let after = rig.pipeline(4).await;
+    assert!(stage(&after, "describe_vlm").is_none());
+    let kept = rig.send(Method::GET, &switches, json!({})).await;
+    assert_eq!(kept["describe_events"], true);
+    rig.finish().await;
+}
+
+/// A pipeline somebody wrote has the stages they chose.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn a_stored_pipeline_is_left_as_it_is() {
+    let _one = VISION.lock().await;
+    let rig = Rig::new("worker_vision_own", |_| {}).await;
+    install_plugins(&rig);
+    install_vision(&rig);
+    let monitor = format!("/monitors/{}", rig.monitor);
+    let local = json!({"provider": "local", "model": "eye"});
+    let local = rig.send(Method::PUT, PROVIDER, local).await;
+    assert_eq!(local["pictures_leave_network"], false);
+    rig.enable().await;
+    rig.pipeline(0).await;
+    let graph = json!({"plugins": [{"kind": "decode_detect", "cfg": {}}]});
+    rig.send(Method::PUT, &format!("{monitor}/pipeline"), graph)
+        .await;
+    rig.pipeline(1).await;
+    let on = json!({"describe_events": true, "review_events": false});
+    let on = rig
+        .send(Method::PUT, &format!("{monitor}/vision"), on)
+        .await;
+    assert_eq!(on["in_use"], false, "{on}");
+    let other = json!({"provider": "local", "model": "other"});
+    rig.send(Method::PUT, PROVIDER, other).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(given(rig.dir.path(), 2).is_none(), "restarted for nothing");
+    rig.manager.restart_monitor(rig.monitor).await.unwrap();
+    let own = rig.pipeline(2).await;
+    assert!(stage(&own, "decode_detect").is_some());
+    assert!(stage(&own, "describe_vlm").is_none(), "{own}");
+    rig.send(Method::DELETE, PROVIDER, json!({})).await;
+    rig.finish().await;
+}
+
+/// An older zm-next refuses a pipeline with stages it doesn't have.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn a_zm_next_that_cannot_describe_says_so() {
+    let _one = VISION.lock().await;
+    let rig = Rig::new("worker_vision_old", |_| {}).await;
+    install_plugins(&rig);
+    let local = json!({"provider": "local", "model": "eye"});
+    let set = rig.send(Method::PUT, PROVIDER, local).await;
+    let why = "no `describe_vlm`. Install a newer one";
+    assert!(set["problems"][0].as_str().unwrap().contains(why), "{set}");
+    let on = json!({"describe_events": true, "review_events": false});
+    let switches = format!("/monitors/{}/vision", rig.monitor);
+    let on = rig.send(Method::PUT, &switches, on).await;
+    assert!(on["problems"][0].as_str().unwrap().contains(why), "{on}");
+    rig.enable().await;
+    let pipeline = rig.pipeline(0).await;
+    assert!(stage(&pipeline, "store").is_some());
+    assert!(stage(&pipeline, "describe_vlm").is_none());
+    rig.send(Method::DELETE, PROVIDER, json!({})).await;
+    rig.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn only_who_runs_the_server_chooses_who_sees_the_pictures() {
+    use zm_api::util::authz::{Level, UserPermissions};
+    let _one = VISION.lock().await;
+    let rig = Rig::new("worker_vision_who", |_| {}).await;
+    let test = format!("{PROVIDER}/test");
+    let set = json!({"provider": "local", "model": "eye"});
+    let may = |system| {
+        common::harness::token_with(UserPermissions {
+            system,
+            ..UserPermissions::superuser()
+        })
+    };
+    let (nobody, reader) = (may(Level::None), may(Level::View));
+    let ask = |token: String, method, path: String| {
+        let (rig, set) = (&rig, set.clone());
+        async move { ask_as(rig, &token, method, &path, set).await.0 }
+    };
+    let get = ask(nobody.clone(), Method::GET, PROVIDER.into()).await;
+    assert_eq!(get, StatusCode::FORBIDDEN);
+    let get = ask(reader.clone(), Method::GET, PROVIDER.into()).await;
+    assert_eq!(get, StatusCode::OK);
+    for (method, path) in [
+        (Method::PUT, PROVIDER.to_string()),
+        (Method::DELETE, PROVIDER.to_string()),
+        (Method::POST, test),
+    ] {
+        for token in [&nobody, &reader] {
+            let code = ask(token.clone(), method.clone(), path.clone()).await;
+            assert_eq!(code, StatusCode::FORBIDDEN, "{method} {path}");
+        }
+    }
+
+    // A monitor's switches: whoever may edit every monitor.
+    let switches = format!("/monitors/{}/vision", rig.monitor);
+    let on = json!({"describe_events": true, "review_events": true});
+    let (code, _) = ask_as(&rig, &nobody, Method::PUT, &switches, on.clone()).await;
+    assert_eq!(code, StatusCode::OK);
+    let user = 990_731;
+    common::fixtures::insert_user_with_id(&rig.db, user, "VisionUser")
+        .await
+        .unwrap();
+    let _user = RowGuard::user(user);
+    let edit = zm_api::entity::sea_orm_active_enums::Permission::Edit;
+    common::fixtures::grant_monitor_permission(&rig.db, rig.monitor, user, edit)
+        .await
+        .unwrap();
+    let some = common::harness::token_for(user, UserPermissions::superuser());
+    let (code, _) = ask_as(&rig, &some, Method::GET, &switches, json!({})).await;
+    assert_eq!(code, StatusCode::OK);
+    let (code, _) = ask_as(&rig, &some, Method::PUT, &switches, on).await;
+    assert_eq!(code, StatusCode::FORBIDDEN);
+    let unknown = "/monitors/4000000/vision";
+    let (code, _) = ask_as(&rig, &superuser_token(), Method::GET, unknown, json!({})).await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    rig.finish().await;
+}
+
+/// The test asks with the stored key, or with what is in the form.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn a_provider_can_be_tried() {
+    let _one = VISION.lock().await;
+    let rig = Rig::new("worker_vision_test", |_| {}).await;
+    let test = format!("{PROVIDER}/test");
+    rig.send(Method::DELETE, PROVIDER, json!({})).await;
+    let (code, _) = ask_as(&rig, &superuser_token(), Method::POST, &test, json!({})).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "nothing is set");
+
+    // Answers whoever has the key.
+    let app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(|headers: axum::http::HeaderMap| async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if headers["authorization"] == "Bearer sk-right-one" {
+                let said = json!({"choices": [{"message": {"content": "A red circle."}}]});
+                (StatusCode::OK, axum::Json(said))
+            } else {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    axum::Json(json!({"error": {"message": "no"}})),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let set =
+        |key| json!({"provider": "custom", "model": "eye", "server_url": address, "api_key": key});
+    rig.send(Method::PUT, PROVIDER, set("sk-right-one")).await;
+
+    let token = superuser_token();
+    let (first, second) = tokio::join!(
+        ask_as(&rig, &token, Method::POST, &test, json!({})),
+        async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            ask_as(&rig, &token, Method::POST, &test, json!({})).await
+        }
+    );
+    assert_eq!(first.1["ok"], true, "{}", first.1);
+    assert_eq!(first.1["answer"], "A red circle.");
+    assert_eq!(second.0, StatusCode::CONFLICT, "one at a time");
+    let wrong = rig.send(Method::POST, &test, set("sk-wrong-one")).await;
+    assert_eq!(wrong["ok"], false);
+    assert_eq!(wrong["error"]["code"], "wrong_key");
+    assert!(!wrong.to_string().contains("sk-"), "{wrong}");
+    // Trying another key doesn't store it.
+    let again = rig.send(Method::POST, &test, json!({})).await;
+    assert_eq!(again["ok"], true);
+    server.abort();
+    rig.send(Method::DELETE, PROVIDER, json!({})).await;
     rig.finish().await;
 }

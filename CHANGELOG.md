@@ -9,6 +9,16 @@ recognisable path forward.
 ## [Unreleased]
 
 ### Added
+- **Event descriptions and event review without a pipeline of your own.** Set who
+  looks at the pictures once, with `PUT /api/v3/zmnext/vision`: a model on your own
+  network or a company you have a key for. Then switch either on for a monitor with
+  `PUT /api/v3/monitors/{id}/vision`. Both are off by default. The answer says
+  whether the pictures leave your network, and `POST /api/v3/zmnext/vision/test`
+  tries a setting with a picture zm-api draws. Monitors with a stored pipeline stay
+  as they are. See
+  [Configuration](https://zoneminder.github.io/zm-api/guide/configuration.html#event-descriptions-and-review).
+- `GET /api/v3/monitors/{id}/zmnext` has `problem_details`, which says of each of its
+  `problems` whether it stops the recording.
 - **An audit log of who did what.** zm-api now records sign-ins, failed
   sign-ins, sign-outs, every change made through the API with the old and new
   values, daemon control, PTZ, exports and downloads. Administrators read it at

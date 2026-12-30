@@ -188,7 +188,9 @@ pub async fn delete(state: &AppState) -> AppResult<VisionSettingsResponse> {
 /// server's take it when they start.
 async fn tell_workers(state: &AppState) -> AppResult<()> {
     for monitor_id in repo::monitors_using_it(state.db()).await? {
-        refresh_soon(state, monitor_id, "event descriptions");
+        if in_use(state, monitor_id).await? {
+            refresh_soon(state, monitor_id, "event descriptions");
+        }
     }
     Ok(())
 }
