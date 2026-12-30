@@ -138,6 +138,9 @@ async fn purge_needs_a_deleted_monitor_and_removes_it_with_its_events() {
     let _e = RowGuard::new(format!("Events#{event_id}"), move |db| async move {
         let _ = events::Entity::delete_by_id(event_id).exec(&db).await;
     });
+    set_everything(&app.db, m.id).await;
+    let settings = settings_of(&app.db, m.id).await;
+    assert!(settings.iter().all(|(_, there)| *there), "{settings:?}");
     let path = format!("/api/v3/monitors/{}", m.id);
     let purge = format!("{path}?purge=true");
 
@@ -150,6 +153,8 @@ async fn purge_needs_a_deleted_monitor_and_removes_it_with_its_events() {
 
     let resp = app.delete(&path, &token).await;
     assert_status(&resp, StatusCode::OK);
+    let kept = settings_of(&app.db, m.id).await;
+    assert!(kept.iter().all(|(_, there)| *there), "{kept:?}");
     let resp = app.delete(&purge, &token).await;
     assert_status(&resp, StatusCode::ACCEPTED);
 
@@ -168,4 +173,52 @@ async fn purge_needs_a_deleted_monitor_and_removes_it_with_its_events() {
         .await
         .expect("query");
     assert!(left.is_none(), "the purged monitor's event is still there");
+    let left = settings_of(&app.db, m.id).await;
+    assert!(left.iter().all(|(_, there)| !*there), "{left:?}");
+}
+
+/// Give a monitor a row in each of zm-api's own tables with settings.
+async fn set_everything(db: &sea_orm::DatabaseConnection, monitor_id: u32) {
+    use zm_api::repo::{
+        monitor_pipeline, zmnext_detection, zmnext_monitor, zmnext_secret, zmnext_vision,
+    };
+    let now = zm_api::util::time::utc_now();
+    let switched = zmnext_monitor::set_enabled(db, monitor_id, true, now).await;
+    switched.unwrap();
+    let graph = r#"{"plugins":[]}"#.to_string();
+    let stored = monitor_pipeline::upsert(db, monitor_id, graph, 1, now).await;
+    stored.unwrap();
+    let secret = zmnext_secret::upsert(db, monitor_id, "key", "sealed".into(), now).await;
+    secret.unwrap();
+    let detection = zmnext_detection::save(db, monitor_id, Some("{}".into()), now).await;
+    detection.unwrap();
+    let vision = zm_api::entity::zmnext_vision_monitor::Model {
+        monitor_id,
+        describe_events: true,
+        review_events: false,
+        updated_at: zm_api::util::time::db_datetime(now),
+    };
+    zmnext_vision::save_monitor(db, vision).await.unwrap();
+}
+
+/// Whether each of zm-api's own tables has the monitor's settings.
+async fn settings_of(
+    db: &sea_orm::DatabaseConnection,
+    monitor_id: u32,
+) -> Vec<(&'static str, bool)> {
+    use zm_api::repo::{
+        monitor_pipeline, zmnext_detection, zmnext_monitor, zmnext_secret, zmnext_vision,
+    };
+    let switched = zmnext_monitor::enabled_ids(db).await.unwrap();
+    let pipeline = monitor_pipeline::find_by_monitor(db, monitor_id).await;
+    let secrets = zmnext_secret::find_by_monitor(db, monitor_id).await;
+    let vision = zmnext_vision::of_monitor(db, monitor_id).await;
+    let detection = zmnext_detection::find(db, monitor_id).await;
+    vec![
+        ("zmnext_monitor", switched.contains(&monitor_id)),
+        ("monitor_pipeline", pipeline.unwrap().is_some()),
+        ("zmnext_secret", !secrets.unwrap().is_empty()),
+        ("zmnext_vision_monitor", vision.unwrap().is_some()),
+        ("zmnext_detection", detection.unwrap().is_some()),
+    ]
 }

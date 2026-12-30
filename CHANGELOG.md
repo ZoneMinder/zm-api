@@ -116,6 +116,8 @@ recognisable path forward.
 - An older zm-next is not sent settings it doesn't have.
 
 ### Fixed
+- Purging a monitor also deletes its zm-next settings, its stored pipeline and the
+  secrets in it. They stayed in the database.
 - A zone edit reaches a zm-next worker that refuses the change while it runs. zm-api
   now restarts such a worker. Before, it went on with the old zones.
 - A slow model server for event search held up the recordings of every camera.
