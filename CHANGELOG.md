@@ -132,8 +132,9 @@ recognisable path forward.
   now is given later, and changes arrive in order. `problems` says so meanwhile.
 - A monitor on zm-next stays on it, and its worker goes on, when the database can't
   be read for a moment.
-- A viewer who connects just after a zm-next pipeline changed starts with a picture
-  from the new one.
+- A viewer who connects just after a zm-next pipeline changed, or while its worker
+  is away, starts with a picture from the new one. HLS playlists and snapshots start
+  anew too.
 - Saving a zone or a monitor in ZoneMinder's own console restarts the worker of a
   monitor on zm-next with the new settings. zm-api used to answer that `zmc` wasn't
   found. It no longer starts a `zmc` for such a monitor.

@@ -49,6 +49,11 @@ pub struct HlsSession {
     /// with now.
     new_sets: Vec<Vec<u8>>,
     sets: Vec<Vec<u8>>,
+    sets_codec: VideoCodec,
+    /// The next video is another pipeline's, whatever parameter sets it has.
+    anew: bool,
+    /// The pipeline whose video this shows ([`VideoPacket::pipeline`]).
+    pipeline: u64,
     /// The number of the first segment that needs an init segment still to be made.
     renewing: Option<u64>,
     /// The init segments after the first, by the number of the first segment that
@@ -96,6 +101,9 @@ impl HlsSession {
             last_access: Mutex::new(Instant::now()),
             new_sets: Vec::new(),
             sets: Vec::new(),
+            sets_codec: VideoCodec::Unknown,
+            anew: false,
+            pipeline: 0,
             renewing: None,
             later_inits: BTreeMap::new(),
         }
@@ -105,12 +113,7 @@ impl HlsSession {
     /// sets than the ones before: the camera or its pipeline was changed. Gives
     /// the segment that was open, which ends there.
     fn follow_parameter_sets(&mut self, packet: &VideoPacket) -> Option<FMP4Segment> {
-        let is_set = match packet.codec {
-            VideoCodec::H264 => matches!(h264_nal_type(&packet.data), Some(7 | 8)),
-            VideoCodec::H265 => matches!(h265_nal_type(&packet.data), Some(32..=34)),
-            VideoCodec::Unknown => false,
-        };
-        if is_set {
+        if set_type(packet.codec, &packet.data).is_some() {
             if self.new_sets.len() < MAX_PARAMETER_SETS && !self.new_sets.contains(&packet.data) {
                 self.new_sets.push(packet.data.clone());
             }
@@ -119,10 +122,19 @@ impl HlsSession {
         if !packet.is_keyframe || self.new_sets.is_empty() {
             return None;
         }
-        let sets = std::mem::take(&mut self.new_sets);
-        if sets == self.sets {
-            return None;
+        let mut sets = std::mem::take(&mut self.new_sets);
+        // A camera may repeat only some of them.
+        if packet.codec == self.sets_codec && !self.anew {
+            let kind = |set: &Vec<u8>| set_type(packet.codec, set);
+            let came: Vec<_> = sets.iter().map(kind).collect();
+            let rest = self.sets.iter().filter(|old| !came.contains(&kind(old)));
+            sets.extend(rest.cloned());
+            if sets.len() == self.sets.len() && sets.iter().all(|set| self.sets.contains(set)) {
+                return None;
+            }
         }
+        self.anew = false;
+        self.sets_codec = packet.codec;
         let mut last = None;
         if !self.sets.is_empty() {
             info!(
@@ -135,6 +147,20 @@ impl HlsSession {
         }
         self.sets = sets;
         last
+    }
+
+    /// Show nothing any more of the video so far, which a pipeline made that is no more.
+    /// The session goes on with the next keyframe.
+    fn start_anew(&mut self) {
+        let _ = self.segmenter.start_over(self.sets_codec, &[]);
+        self.new_sets.clear();
+        self.anew = true;
+        self.later_inits.clear();
+        self.playlist.trim_to_size(0);
+        if !self.sets.is_empty() {
+            // Each segment to come names its own.
+            self.playlist.init_segment_uri = None;
+        }
     }
 
     /// Mark the session as freshly accessed (a client fetched its playlist or
@@ -293,6 +319,15 @@ pub struct HlsSessionStats {
     pub has_init_segment: bool,
 }
 
+/// The NAL type of a parameter set. `None` for anything else.
+fn set_type(codec: VideoCodec, nal: &[u8]) -> Option<u8> {
+    match codec {
+        VideoCodec::H264 => h264_nal_type(nal).filter(|t| matches!(t, 7 | 8)),
+        VideoCodec::H265 => h265_nal_type(nal).filter(|t| matches!(t, 32..=34)),
+        VideoCodec::Unknown => None,
+    }
+}
+
 mod duration_serde {
     use serde::{Serialize, Serializer};
     use std::time::Duration;
@@ -382,6 +417,7 @@ impl HlsSessionManager {
     /// Process a packet for a session
     pub async fn process_packet(&self, packet: &VideoPacket) -> Result<(), HlsError> {
         let monitor_id = packet.monitor_id;
+        self.follow_pipeline(monitor_id, packet.pipeline).await?;
 
         let segment = {
             let mut sessions = self.sessions.write().await;
@@ -389,6 +425,9 @@ impl HlsSessionManager {
                 .get_mut(&monitor_id)
                 .ok_or(HlsError::SessionNotFound(monitor_id))?;
 
+            if packet.pipeline < session.pipeline {
+                return Ok(());
+            }
             let last = session.follow_parameter_sets(packet);
 
             // Process the packet first — this extracts SPS/PPS from NAL units.
@@ -432,6 +471,23 @@ impl HlsSessionManager {
             }
         }
 
+        Ok(())
+    }
+
+    /// Show only what `pipeline` and those after it make. What a session has from an
+    /// earlier one goes, in the playlist and on disk.
+    pub async fn follow_pipeline(&self, monitor_id: u32, pipeline: u64) -> Result<(), HlsError> {
+        let mut sessions = self.sessions.write().await;
+        let session = sessions
+            .get_mut(&monitor_id)
+            .ok_or(HlsError::SessionNotFound(monitor_id))?;
+        if pipeline <= session.pipeline {
+            return Ok(());
+        }
+        session.pipeline = pipeline;
+        session.start_anew();
+        info!("Monitor {monitor_id}: its pipeline changed; the HLS session starts anew");
+        self.storage.clean_monitor(monitor_id).await?;
         Ok(())
     }
 
@@ -784,6 +840,7 @@ mod tests {
                 };
                 manager
                     .process_packet(&VideoPacket {
+                        pipeline: 0,
                         monitor_id: 7,
                         timestamp_us: from_us + i * 100_000,
                         is_keyframe: key,
@@ -830,6 +887,16 @@ mod tests {
     /// `pictures` at 10 a second from `from_us`, with `sets` before each keyframe,
     /// one a second.
     async fn play(manager: &HlsSessionManager, sets: &[&[u8]], from_us: i64, pictures: i64) {
+        play_from(manager, 0, sets, from_us, pictures).await;
+    }
+
+    async fn play_from(
+        manager: &HlsSessionManager,
+        pipeline: u64,
+        sets: &[&[u8]],
+        from_us: i64,
+        pictures: i64,
+    ) {
         use crate::streaming::source::VideoCodec;
         for i in 0..pictures {
             let key = i % 10 == 0;
@@ -840,6 +907,7 @@ mod tests {
             };
             for nal in sets.iter().filter(|_| key).copied().chain([slice]) {
                 let packet = VideoPacket {
+                    pipeline,
                     monitor_id: 7,
                     timestamp_us: from_us + i * 100_000,
                     is_keyframe: key && nal == slice,
@@ -912,6 +980,54 @@ mod tests {
         }
     }
 
+    /// A viewer who comes after a change of the pipeline sees only the new one's video,
+    /// also when it has the same parameter sets, or none comes.
+    #[tokio::test]
+    async fn nothing_is_left_from_before_a_change_of_the_pipeline() {
+        for sets in [&SETS_A, &SETS_B] {
+            let (manager, tmp) = session_7().await;
+            play(&manager, &SETS_A, 60_000_000, 45).await;
+            assert!(manager.get_segment(7, 1).await.is_ok());
+            manager.follow_pipeline(7, 1).await.unwrap();
+            // Still on its way.
+            play(&manager, &SETS_A, 65_000_000, 25).await;
+            let empty = manager.get_playlist(7).await.unwrap();
+            assert!(!empty.contains("segment_") && !empty.contains("EXT-X-MAP"));
+            assert!(empty.contains("#EXT-X-MEDIA-SEQUENCE:2\n"), "{empty}");
+            for old in 0..3 {
+                assert!(manager.get_segment(7, old).await.is_err());
+            }
+            let left = std::fs::read_dir(tmp.path().join("7")).unwrap().count();
+            assert_eq!(left, 0);
+
+            play_from(&manager, 1, sets, 0, 45).await;
+            let playlist = manager.get_playlist(7).await.unwrap();
+            let first = playlist.lines().find(|l| l.starts_with("segment_"));
+            let first: u64 = first.unwrap()[8..13].parse().unwrap();
+            assert!(first >= 2, "{playlist}");
+            let map = format!("#EXT-X-MAP:URI=\"init_{first:05}.mp4\"");
+            assert_eq!(playlist.matches("#EXT-X-MAP").count(), 1, "{playlist}");
+            assert!(playlist.contains(&map), "{playlist}");
+            let init = manager.get_later_init_segment(7, first).await.unwrap();
+            assert!(holds(&init, sets[0]) && holds(&init, sets[1]));
+        }
+    }
+
+    /// Before the first segment there is nothing to forget but what is open.
+    #[tokio::test]
+    async fn a_change_of_the_pipeline_at_the_start_does_no_harm() {
+        let (manager, _tmp) = session_7().await;
+        play_from(&manager, 1, &SETS_A, 0, 5).await;
+        play_from(&manager, 2, &SETS_B, 0, 45).await;
+        let playlist = manager.get_playlist(7).await.unwrap();
+        let map = playlist.lines().rfind(|l| l.starts_with("#EXT-X-MAP"));
+        let init = match map.unwrap().split(['_', '.']).nth(1).unwrap().parse() {
+            Ok(first) => manager.get_later_init_segment(7, first).await,
+            Err(_) => manager.get_init_segment(7).await,
+        };
+        assert!(holds(&init.unwrap(), SETS_B[0]), "{playlist}");
+    }
+
     /// A segment without its init segment stops a player, so the first one waits no
     /// longer for announced sound that doesn't come. Neither does the first with
     /// other parameter sets.
@@ -953,9 +1069,15 @@ mod tests {
         play(&manager, &SETS_A, 60_000_000, 45).await;
         let twice = [SETS_A[0], SETS_A[1], SETS_A[0], SETS_A[1]];
         play(&manager, &twice, 0, 45).await;
+        play(&manager, &[SETS_A[1]], 4_500_000, 5).await;
+        play(&manager, &[SETS_A[1], SETS_A[0]], 5_000_000, 5).await;
         let playlist = manager.get_playlist(7).await.unwrap();
         assert!(playlist.contains("URI=\"init.mp4\""), "{playlist}");
         assert!(playlist.contains("segment_00000.m4s"), "{playlist}");
         assert!(playlist.contains("segment_00004.m4s"), "{playlist}");
+        assert_eq!(playlist.matches("#EXT-X-MAP").count(), 1, "{playlist}");
+        assert!(manager.sessions.read().await[&7]
+            .get_init_segment()
+            .is_some());
     }
 }

@@ -154,7 +154,13 @@ pub(super) async fn try_update(
         }
         // Saved as not capturing, or deleted: stop it and start nothing.
         Some(dm) if !should_run(new) => log_manager(new.id, "stop", dm.stop_monitor(new.id).await),
-        Some(dm) => log_manager(new.id, "restart", dm.restart_monitor(new.id).await),
+        Some(dm) => {
+            log_manager(new.id, "restart", dm.restart_monitor(new.id).await)?;
+            if let Some(snapshots) = &state.snapshot_service {
+                snapshots.forget(new.id);
+            }
+            Ok(())
+        }
         None => {
             if old.r#type != MonitorType::WebSite {
                 zmdc(state, "stop", old).await;

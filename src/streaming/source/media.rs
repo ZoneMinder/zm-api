@@ -46,6 +46,9 @@ pub struct VideoPacket {
     pub data: Vec<u8>,
     pub is_keyframe: bool,
     pub codec: VideoCodec,
+    /// Which of the pipelines the source has had made it
+    /// ([`MonitorSource::subscribe_pipeline`](super::MonitorSource::subscribe_pipeline)).
+    pub pipeline: u64,
 }
 
 /// Audio codec types

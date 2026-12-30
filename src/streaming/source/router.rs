@@ -228,6 +228,8 @@ pub struct CachedKeyframe {
     pub codec: VideoCodec,
     /// Timestamp in microseconds (from reader's monotonic clock)
     pub timestamp_us: i64,
+    /// [`VideoPacket::pipeline`].
+    pub pipeline: u64,
 }
 
 /// Tracks parameter sets across NALs so a complete [`CachedKeyframe`] can be
@@ -277,6 +279,7 @@ impl KeyframeCacheBuilder {
                         profile_level_id: plid.clone(),
                         codec: VideoCodec::H264,
                         timestamp_us: packet.timestamp_us,
+                        pipeline: packet.pipeline,
                     })
                 }
                 _ => None,
@@ -312,6 +315,7 @@ impl KeyframeCacheBuilder {
                         profile_level_id: String::new(),
                         codec: VideoCodec::H265,
                         timestamp_us: packet.timestamp_us,
+                        pipeline: packet.pipeline,
                     })
                 }
                 _ => None,
@@ -353,6 +357,8 @@ pub struct MonitorSource {
     /// Updated each time an IDR is seen by the reader task.
     keyframe_cache_tx: watch::Sender<Option<CachedKeyframe>>,
     keyframe_cache_rx: watch::Receiver<Option<CachedKeyframe>>,
+    /// Counts the pipelines a zm-next worker made the pictures with.
+    pipeline_tx: watch::Sender<u64>,
     /// The live connection's control handle and broker connection id; `None`
     /// while disconnected. On-demand commands are sent through it.
     control_tx: watch::Sender<Option<(u64, ControlReply)>>,
@@ -392,6 +398,7 @@ impl MonitorSource {
             stream_info_rx,
             keyframe_cache_tx,
             keyframe_cache_rx,
+            pipeline_tx: watch::Sender::new(0),
             control_tx,
             control_rx,
             hello_tx,
@@ -493,6 +500,17 @@ impl MonitorSource {
     /// Returns `None` if no keyframe has been seen yet by the reader task.
     pub fn cached_keyframe(&self) -> Option<CachedKeyframe> {
         self.keyframe_cache_rx.borrow().clone()
+    }
+
+    /// Changes when the pictures sent so far were made by a pipeline that is no more.
+    /// What is kept of them is not to be shown any longer.
+    pub fn subscribe_pipeline(&self) -> watch::Receiver<u64> {
+        self.pipeline_tx.subscribe()
+    }
+
+    fn forget_pictures(&self) {
+        self.keyframe_cache_tx.send_replace(None);
+        self.pipeline_tx.send_modify(|n| *n += 1);
     }
 
     /// Subscribe to keyframe cache updates.
@@ -885,8 +903,8 @@ impl SourceRouter {
                 // Keyframe cache state — tracks parameter sets across NALs so
                 // we can assemble a complete CachedKeyframe when a keyframe
                 // arrives. Re-initialized on each reconnect (new parameter
-                // sets expected). The watch channel is NOT cleared — old
-                // cache is still usable during brief reconnects.
+                // sets expected). The watch channel is not cleared here: zmc's
+                // last keyframe is still usable during brief reconnects.
                 let mut keyframe_cache_builder = KeyframeCacheBuilder::default();
 
                 match reader.connect().await {
@@ -1045,7 +1063,8 @@ impl SourceRouter {
                         }
                         // Still on its way when it was turned off.
                         Ok(SocketEvent::Video(_) | SocketEvent::Audio(_)) if !want_media => {}
-                        Ok(SocketEvent::Video(packet)) => {
+                        Ok(SocketEvent::Video(mut packet)) => {
+                            packet.pipeline = *source_for_task.pipeline_tx.borrow();
                             if !announced {
                                 announced = true;
                                 let _ = stream_info_tx.send(Some(StreamInfo {
@@ -1090,7 +1109,7 @@ impl SourceRouter {
                             let before = status.pipeline();
                             let change = status.apply_hello(monitor_id, &hello);
                             if status.pipeline() != before {
-                                let _ = keyframe_cache_tx.send(None);
+                                source_for_task.forget_pictures();
                             }
                             drop(status);
                             let _ = status_tx.send(change);
@@ -1115,7 +1134,7 @@ impl SourceRouter {
                             // The last keyframe is the old pipeline's, and the new
                             // one may make no video at all.
                             if status.pipeline() != before {
-                                let _ = keyframe_cache_tx.send(None);
+                                source_for_task.forget_pictures();
                             }
                             drop(status);
                             if let Some(change) = change {
@@ -1172,6 +1191,10 @@ impl SourceRouter {
                     }
                 }
 
+                if hello_seen.load(Ordering::Relaxed) {
+                    source_for_task.forget_pictures();
+                }
+
                 // Signal reconnecting before the delay
                 *source_for_task.active.write().await = false;
                 let _ = health_tx.send(ReaderHealth::Reconnecting);
@@ -1196,8 +1219,9 @@ impl SourceRouter {
             .clone();
 
         source.media_wanted.send_replace(false);
+        // The next viewer comes later.
+        source.keyframe_cache_tx.send_replace(None);
         if self.kept.contains(&monitor_id) {
-            source.keyframe_cache_tx.send_replace(None);
             info!(
                 "Stopped media for monitor {}, still reading events",
                 monitor_id
@@ -1718,6 +1742,7 @@ mod tests {
         let mut data = vec![0x00, 0x00, 0x00, 0x01, nal_byte];
         data.extend_from_slice(payload);
         VideoPacket {
+            pipeline: 0,
             monitor_id: 1,
             timestamp_us: 100,
             data,
@@ -1730,6 +1755,7 @@ mod tests {
         let mut data = vec![0x00, 0x00, 0x00, 0x01, nal_type << 1, 0x01];
         data.extend_from_slice(payload);
         VideoPacket {
+            pipeline: 0,
             monitor_id: 1,
             timestamp_us: 100,
             data,
@@ -1837,6 +1863,7 @@ mod tests {
 
         // Simulate the reader task populating the cache
         let cached = CachedKeyframe {
+            pipeline: 0,
             sps: vec![0x00, 0x00, 0x00, 0x01, 0x67, 0x4D, 0x00, 0x33],
             pps: vec![0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80],
             keyframe_au: vec![
@@ -1871,6 +1898,7 @@ mod tests {
 
         // Send a cached keyframe
         let cached = CachedKeyframe {
+            pipeline: 0,
             sps: vec![0x00, 0x00, 0x00, 0x01, 0x67, 0x4D, 0x00, 0x33],
             pps: vec![0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80],
             keyframe_au: vec![0x00, 0x00, 0x00, 0x01, 0x65, 0x88],
@@ -2866,6 +2894,31 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(source.cached_keyframe().is_none());
         worker.task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The next worker may have another pipeline, and may be long in coming.
+    #[tokio::test]
+    async fn a_worker_that_goes_takes_its_pictures_with_it() {
+        let dir = test_sock_dir("router_worker_gone");
+        let router = SourceRouter::from_zoneminder_config(test_zm_config(&dir));
+        let worker = ScriptedWorker::spawn(dir.join("stream_50.sock"));
+        let source = router.get_source(50).await.unwrap();
+        let mut cache = source.subscribe_keyframe_cache();
+        let mut pipeline = source.subscribe_pipeline();
+        worker.send.send(connect_script(false)).await.unwrap();
+        let wait = Duration::from_secs(3);
+        tokio::time::timeout(wait, cache.wait_for(Option::is_some))
+            .await
+            .expect("a keyframe is cached")
+            .unwrap();
+        pipeline.borrow_and_update();
+        drop(worker);
+        tokio::time::timeout(wait, cache.wait_for(Option::is_none))
+            .await
+            .expect("it is forgotten")
+            .unwrap();
+        assert!(pipeline.has_changed().unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

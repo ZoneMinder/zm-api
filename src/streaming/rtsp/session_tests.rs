@@ -72,6 +72,7 @@ impl Fake {
             loop {
                 for nal in nal_units(feed.stream) {
                     let _ = feed.packets.send(VideoPacket {
+                        pipeline: 0,
                         monitor_id: 1,
                         timestamp_us: ts,
                         data: annexb(nal),
@@ -128,6 +129,8 @@ impl Backend for Fake {
             keyframe: self.keyframe(),
             keyframe_us: 0,
             packets: self.packets.subscribe(),
+            keyframe_pipeline: 0,
+            pipeline: watch::channel(0).1,
         })
     }
 
@@ -331,6 +334,15 @@ async fn a_connection_stays_on_its_monitor_and_tcp_only() {
 /// keyframe at `keyframe_us`. `true` marks a keyframe. The last frame only
 /// completes the one before it.
 async fn sent_timestamps(keyframe_us: i64, frames: &[(i64, bool)]) -> Vec<u32> {
+    let (_same, pipeline) = watch::channel(0);
+    sent_since(pipeline, keyframe_us, frames).await
+}
+
+async fn sent_since(
+    pipeline: watch::Receiver<u64>,
+    keyframe_us: i64,
+    frames: &[(i64, bool)],
+) -> Vec<u32> {
     let fake = Fake::new(VideoCodec::H264, H264);
     let nals = nal_units(H264);
     let idr = *nals.iter().find(|n| is_key(VideoCodec::H264, n)).unwrap();
@@ -338,6 +350,7 @@ async fn sent_timestamps(keyframe_us: i64, frames: &[(i64, bool)]) -> Vec<u32> {
     let (live, packets) = broadcast::channel(16);
     for &(timestamp_us, is_keyframe) in frames {
         live.send(VideoPacket {
+            pipeline: 0,
             monitor_id: 1,
             timestamp_us,
             data: annexb(if is_keyframe { idr } else { delta }),
@@ -352,6 +365,8 @@ async fn sent_timestamps(keyframe_us: i64, frames: &[(i64, bool)]) -> Vec<u32> {
         keyframe: fake.keyframe(),
         keyframe_us,
         packets,
+        keyframe_pipeline: 0,
+        pipeline,
     };
     let (tx, mut rx) = mpsc::channel(64);
     stream(
@@ -458,6 +473,7 @@ async fn another_codec_ends_the_stream() {
     ));
     rx.recv().await.expect("the keyframe");
     live.send(VideoPacket {
+        pipeline: 0,
         monitor_id: 1,
         timestamp_us: 0,
         data: annexb(nal_units(H264)[0]),
@@ -676,4 +692,16 @@ async fn an_idle_connection_ends_when_its_link_expires() {
         }
     }
     assert!(!open, "keepalives held an expired link's connection");
+}
+
+/// What was kept at `DESCRIBE` is out of date when the pipeline changes before `PLAY`.
+#[tokio::test]
+async fn a_viewer_gets_nothing_from_before_a_change_of_the_pipeline() {
+    let frames = [(40_000, true), (80_000, false), (120_000, true)];
+    let (changes, pipeline) = watch::channel(0);
+    assert!(!sent_since(pipeline.clone(), 40_000, &frames)
+        .await
+        .is_empty());
+    changes.send(1).unwrap();
+    assert!(sent_since(pipeline, 40_000, &frames).await.is_empty());
 }

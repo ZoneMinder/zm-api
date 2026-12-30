@@ -820,21 +820,18 @@ pub async fn webrtc_websocket_handler(
 /// Inject a keyframe at DTLS-connected time so the viewer sees a picture
 /// immediately instead of waiting a full GOP for the next natural IDR.
 ///
-/// Crucially this re-reads the source's keyframe cache **live**. On a cold
-/// start the cache is empty when signaling begins, but the socket reader almost
-/// always populates it during the seconds of ICE/DTLS negotiation. The old code
-/// injected the snapshot captured *before* signaling (`pre_signaling`), which on
-/// a cold start was `None` — throwing away the freshly-cached keyframe and
-/// forcing a GOP-length stall (1–8s depending on the camera). We prefer the live
-/// read, fall back to the pre-signaling snapshot, then to nothing (the normal
-/// access-unit path then waits for the next keyframe). See REVIEW_FIXES_PLAN §2.1.
+/// Crucially this reads the source's keyframe cache **live**. On a cold start the
+/// cache is empty when signaling begins, but the socket reader almost always
+/// populates it during the seconds of ICE/DTLS negotiation. When there is none, the
+/// normal access-unit path waits for the next keyframe. One read before signaling
+/// is no substitute: the source may have dropped it since, for a reason. See
+/// REVIEW_FIXES_PLAN §2.1.
 async fn inject_startup_keyframe(
     webrtc_manager: &WebRtcLiveManager,
     source: &MonitorSource,
-    pre_signaling: &Option<CachedKeyframe>,
     pump: &mut crate::streaming::live::webrtc::MediaPump,
 ) -> bool {
-    let keyframe = source.cached_keyframe().or_else(|| pre_signaling.clone());
+    let keyframe = source.cached_keyframe();
     pump.inject_keyframe(webrtc_manager, keyframe.as_ref())
         .await
 }
@@ -1083,7 +1080,7 @@ async fn handle_webrtc_websocket(
                                                     source_router.record_webrtc_connected(monitor_id, connect_at.elapsed().as_millis() as u64);
                                                     // Inject the freshest keyframe for instant video start
                                                     if !cache_injected {
-                                                        cache_injected = inject_startup_keyframe(&webrtc_manager, &source, &cached, &mut pump).await;
+                                                        cache_injected = inject_startup_keyframe(&webrtc_manager, &source, &mut pump).await;
                                                         if cache_injected {
                                                             info!("Injected startup keyframe for session {} (fast start)", session_id);
                                                         }
@@ -1158,7 +1155,7 @@ async fn handle_webrtc_websocket(
                                 source_router.record_webrtc_connected(monitor_id, connect_at.elapsed().as_millis() as u64);
                                 // Inject the freshest keyframe for instant video start
                                 if !cache_injected {
-                                    cache_injected = inject_startup_keyframe(&webrtc_manager, &source, &cached, &mut pump).await;
+                                    cache_injected = inject_startup_keyframe(&webrtc_manager, &source, &mut pump).await;
                                     if cache_injected {
                                         info!("Injected startup keyframe for session {} (fast start)", session_id);
                                     }

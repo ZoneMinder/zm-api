@@ -608,6 +608,9 @@ pub(super) async fn apply_to_worker(state: &AppState, monitor_id: u32) -> Worker
 /// [`apply_to_worker`], or why the worker still has the old pipeline.
 async fn try_apply(state: &AppState, monitor_id: u32) -> Result<WorkerApply, String> {
     if let Some(applied) = configure_worker(state, monitor_id).await? {
+        if let (WorkerApply::Configured, Some(snapshots)) = (&applied, &state.snapshot_service) {
+            snapshots.forget(monitor_id);
+        }
         return Ok(applied);
     }
     reload_worker(state, monitor_id).await?;

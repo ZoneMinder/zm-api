@@ -2060,6 +2060,7 @@ mod tests {
         }
         data.extend_from_slice(extra);
         VideoPacket {
+            pipeline: 0,
             monitor_id: 1,
             timestamp_us: 0,
             data,
@@ -2076,6 +2077,7 @@ mod tests {
         // 0x00 slice-header byte → leading Exp-Golomb bit clear → MB index > 0.
         let data = vec![0x00, 0x00, 0x00, 0x01, nal_type, 0x00, 0xAA];
         VideoPacket {
+            pipeline: 0,
             monitor_id: 1,
             timestamp_us: 0,
             data,
@@ -2110,6 +2112,7 @@ mod tests {
             data.push(byte);
         }
         VideoPacket {
+            pipeline: 0,
             monitor_id: 1,
             timestamp_us: 0,
             data,
@@ -2339,6 +2342,7 @@ mod tests {
     fn test_au_assembler_empty_packet_ignored() {
         let mut asm = AccessUnitAssembler::new();
         let empty = VideoPacket {
+            pipeline: 0,
             monitor_id: 1,
             timestamp_us: 0,
             data: vec![],
@@ -2448,6 +2452,7 @@ mod tests {
         }
         data.extend_from_slice(extra);
         VideoPacket {
+            pipeline: 0,
             monitor_id: 1,
             timestamp_us: 0,
             data,
@@ -2461,6 +2466,7 @@ mod tests {
     fn make_h265_continuation_slice(nal_type: u8) -> VideoPacket {
         let data = vec![0x00, 0x00, 0x00, 0x01, nal_type << 1, 0x01, 0x00, 0xAA];
         VideoPacket {
+            pipeline: 0,
             monitor_id: 1,
             timestamp_us: 0,
             data,
@@ -2571,6 +2577,7 @@ mod tests {
         data.push(if first_mb_zero { 0x88 } else { 0x48 });
         data.resize(len.max(6), 0xAB);
         VideoPacket {
+            pipeline: 0,
             monitor_id: 1,
             timestamp_us: 0,
             data,

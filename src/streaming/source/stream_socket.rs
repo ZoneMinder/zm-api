@@ -610,6 +610,7 @@ impl StreamSocketReader {
                 for nal in nals {
                     let is_keyframe = nal_is_keyframe(&nal, codec);
                     self.pending.push_back(SocketEvent::Video(VideoPacket {
+                        pipeline: 0,
                         monitor_id: self.monitor_id,
                         timestamp_us,
                         data: nal,

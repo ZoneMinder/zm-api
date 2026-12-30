@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{broadcast, mpsc, Notify};
+use tokio::sync::{broadcast, mpsc, watch, Notify};
 use tokio::task::JoinHandle;
 use tracing::{debug, info};
 
@@ -39,6 +39,9 @@ pub struct Media {
     pub keyframe: Vec<u8>,
     pub keyframe_us: i64,
     pub packets: broadcast::Receiver<VideoPacket>,
+    /// The pipeline that made the keyframe, and the one the source has now.
+    pub keyframe_pipeline: u64,
+    pub pipeline: watch::Receiver<u64>,
 }
 
 /// What the server needs from the rest of zm-api. Errors are RTSP status
@@ -406,6 +409,13 @@ async fn stream<B: Backend>(
     tx: mpsc::Sender<Vec<u8>>,
     closed: Arc<Notify>,
 ) {
+    let mut need_keyframe = false;
+    // It may have changed since `DESCRIBE`, and what was kept is the old one's.
+    let pipeline = *media.pipeline.borrow();
+    if media.keyframe_pipeline != pipeline {
+        media.keyframe.clear();
+        need_keyframe = true;
+    }
     let joined_us = media.keyframe_us;
     let mut first_us = joined_us;
     let mut last_us = joined_us;
@@ -429,7 +439,6 @@ async fn stream<B: Backend>(
     };
 
     let mut assembler = AccessUnitAssembler::new();
-    let mut need_keyframe = false;
     // `packets` was subscribed before the keyframe was read. The first viewer
     // of a stream waits for that keyframe, so the queue starts with the frames
     // that came before it, and the keyframe itself.
@@ -446,6 +455,7 @@ async fn stream<B: Backend>(
     loop {
         tokio::select! {
             pkt = media.packets.recv() => match pkt {
+                Ok(pkt) if pkt.pipeline < pipeline => {}
                 Ok(pkt) if pkt.codec != media.codec => {
                     info!(
                         "rtsp: monitor {monitor_id} now sends {}; closing",

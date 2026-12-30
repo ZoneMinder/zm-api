@@ -6,6 +6,7 @@
 //! requests.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -59,6 +60,8 @@ pub struct SnapshotService {
     source_router: Arc<SourceRouter>,
     cache: DashMap<u32, CachedSnapshot>,
     cache_ttl: Duration,
+    /// How often [`forget`](Self::forget) was called.
+    forgotten: AtomicU64,
 }
 
 impl SnapshotService {
@@ -68,7 +71,15 @@ impl SnapshotService {
             source_router,
             cache: DashMap::new(),
             cache_ttl,
+            forgotten: AtomicU64::new(0),
         }
+    }
+
+    /// The monitor's pictures are made in another way from now on, so a kept one isn't
+    /// what it shows.
+    pub fn forget(&self, monitor_id: u32) {
+        self.forgotten.fetch_add(1, Ordering::Relaxed);
+        self.cache.remove(&monitor_id);
     }
 
     /// Create with default TTL
@@ -86,6 +97,7 @@ impl SnapshotService {
             }
         }
 
+        let forgotten = self.forgotten.load(Ordering::Relaxed);
         // Capture fresh snapshot
         let (video_data, codec) = self.capture_keyframe(monitor_id).await?;
         let jpeg = Self::decode_to_jpeg(&video_data, codec).await?;
@@ -98,6 +110,9 @@ impl SnapshotService {
                 captured_at: Instant::now(),
             },
         );
+        if self.forgotten.load(Ordering::Relaxed) != forgotten {
+            self.cache.remove(&monitor_id);
+        }
 
         Ok(jpeg)
     }
@@ -666,6 +681,22 @@ mod tests {
     use super::*;
 
     /// Decodes past the limit wait; they are not all started at once.
+    /// A picture kept from before a change isn't given out after it.
+    #[tokio::test]
+    async fn a_changed_monitor_is_not_shown_as_it_was() {
+        let service = SnapshotService::with_defaults(Arc::new(SourceRouter::new()));
+        let kept = || CachedSnapshot {
+            jpeg: vec![1],
+            captured_at: Instant::now(),
+        };
+        service.cache.insert(5, kept());
+        service.cache.insert(6, kept());
+        assert_eq!(service.get_snapshot(5).await.unwrap(), [1]);
+        service.forget(5);
+        assert!(service.get_snapshot(5).await.is_err());
+        assert_eq!(service.get_snapshot(6).await.unwrap(), [1]);
+    }
+
     #[tokio::test]
     async fn decodes_are_limited_to_the_number_of_cores() {
         assert!(decode_limit() >= 2);
@@ -685,6 +716,7 @@ mod tests {
     /// (lower 5 bits select the type: 7 = SPS, 8 = PPS, 5 = IDR slice).
     fn nal_packet(nal_type: u8, ts: i64, is_keyframe: bool) -> VideoPacket {
         VideoPacket {
+            pipeline: 0,
             monitor_id: 1,
             timestamp_us: ts,
             data: vec![0x00, 0x00, 0x00, 0x01, nal_type, 0xAA, 0xBB],
@@ -763,6 +795,7 @@ mod tests {
         // HEVC's two-byte NAL header carries the type in bits 1–6 of byte 0.
         let header0 = (nal_type << 1) & 0x7E;
         VideoPacket {
+            pipeline: 0,
             monitor_id: 1,
             timestamp_us: ts,
             data: vec![0x00, 0x00, 0x00, 0x01, header0, 0x01, 0xAA, 0xBB],
