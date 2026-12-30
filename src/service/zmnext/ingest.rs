@@ -852,6 +852,8 @@ impl EventIngestor {
             );
             return Ok(());
         };
+        let whole = whole_manifest(json).await;
+        let json = whole.as_deref().unwrap_or(json);
 
         let manifest = match TubeManifest::parse(json) {
             Ok(m) if m.is_review_assets() => m,
@@ -1083,6 +1085,22 @@ impl EventIngestor {
         let video_name = format!("{event_id}-video.mp4");
         Some((dir, video_name))
     }
+}
+
+/// The manifest from the file beside the clip, when the socket cut `json` off.
+/// The length of a message field is 16 bits, so it holds 64 KB.
+async fn whole_manifest(json: &str) -> Option<String> {
+    if json.len() < usize::from(u16::MAX) || TubeManifest::parse(json).is_ok() {
+        return None;
+    }
+    let file = TubeManifest::file_of_cut(json)?;
+    if crate::util::path::contains_traversal(&file) {
+        return None;
+    }
+    tokio::fs::read_to_string(&file)
+        .await
+        .inspect_err(|e| warn!("zm-next ingest: could not read {}: {e}", file.display()))
+        .ok()
 }
 
 /// The size of everything in the event's directory, which has its clip in it.

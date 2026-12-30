@@ -520,6 +520,18 @@ impl TubeManifest {
         serde_json::from_str(json)
     }
 
+    /// Where zm-next also writes the manifest, read from the start of one that
+    /// the socket cut off. `clip_path` comes before the long part.
+    pub fn file_of_cut(json: &str) -> Option<PathBuf> {
+        let (_, rest) = json.split_once("\"clip_path\":")?;
+        let clip = serde_json::Deserializer::from_str(rest)
+            .into_iter::<String>()
+            .next()?
+            .ok()?;
+        let dir = Path::new(&clip).parent().filter(|dir| dir.is_absolute())?;
+        Some(dir.join("synopsis/manifest.json"))
+    }
+
     /// True iff this is the expected discriminator.
     pub fn is_review_assets(&self) -> bool {
         self.kind == "review_assets"
@@ -696,6 +708,18 @@ mod tests {
              ]}
         ]
     }"#;
+
+    #[test]
+    fn a_manifest_that_was_cut_off_names_its_file() {
+        let file = |json| TubeManifest::file_of_cut(json);
+        assert_eq!(
+            file(r#"{"cause":"x","clip_path":"/events/1/7/7-video.mp4","tubes":[{"cl"#),
+            Some("/events/1/7/synopsis/manifest.json".into())
+        );
+        assert_eq!(file(r#"{"clip_path":"7-video.mp4","tubes":[{"cl"#), None);
+        assert_eq!(file(r#"{"clip_path":"/events/1/7/7-vi"#), None);
+        assert_eq!(file("{"), None);
+    }
 
     #[test]
     fn a_box_with_fractions_of_a_pixel_is_rounded() {
