@@ -8,6 +8,34 @@ recognisable path forward.
 
 ## [Unreleased]
 
+### Added
+- **Event search indexes the events you already have**, newest first and in the
+  background. `GET /api/v3/search/index` shows how far it is. Set
+  `backfill = false` under `[search]` to leave them out.
+- **Event search reads times and objects in the question**, such as "cars last
+  night" or "between 2 and 4pm". `understood` in the response shows what it read.
+- Event search takes an OpenAI-style embeddings endpoint, so one llama.cpp server
+  can do everything it needs. See
+  [Event search](https://zoneminder.github.io/zm-api/guide/search.html).
+- `GET /api/v3/search/status` tells any signed-in user whether event search is on,
+  and why not. The 503 of a search has the same `reason`.
+- Search results have a `monitor_id`.
+- `timeout_seconds` under `[search]` limits a request to a model server. It is 30
+  seconds, where it was a fixed 120.
+
+### Changed
+- `count` in a search response follows the question. When a word can't be counted
+  by, as in "how many red cars", `count` is null and `approximate_count` has the
+  number and the words it leaves out.
+
+### Fixed
+- Event search was on, and always empty, with a database that can't store
+  vectors. It is off there now.
+- A search with a narrow filter, such as one day, could miss events that matched.
+- An event that zm-next detected something in, but did not describe, could not be
+  found.
+- A generated answer no longer cites events that were not in the results.
+
 ## [3.0.0-alpha.4]
 
 **This version works beside ZoneMinder 1.39.41 and newer.** alpha.3 needed

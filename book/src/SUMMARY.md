@@ -25,6 +25,7 @@
 - [Permissions](guide/permissions.md)
 - [Live streaming](guide/streaming.md)
 - [Live events](guide/live-events.md)
+- [Event search](guide/search.md)
 - [API reference](reference/api.md)
 
 # Reference

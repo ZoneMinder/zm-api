@@ -1,10 +1,12 @@
 # Natural-Language Event Search + Vector Store — zm-api Implementation Plan
 
-> **Status (2026-06-28):** Done — follow-ups. Vertical slice shipped on
-> MariaDB 11.8 native VECTOR (Option A). Open: stand up local inference
-> servers and verify end-to-end answers; sqlite-vec floor for non-11.8
-> deployments; response caching/ETag; `image_embed`. See the in-doc
-> "Implementation status" section for the canonical state.
+> **Status (2026-12-30):** Done, with follow-ups. It runs on MariaDB 11.8's
+> native VECTOR and is off with a reason on any other database: the sqlite floor
+> below was never built. Since the first slice it indexes older events, reads time
+> and object words by rules (`understand.rs`), checks the events an answer cites
+> (`cite.rs`) and takes an OpenAI-style embeddings endpoint. It was checked end to
+> end with one llama.cpp server. Open: response caching/ETag; `image_embed`. How to
+> set it up is in the book, `book/src/guide/search.md`.
 
 **Audience:** an engineer/AI working in the **zm-api** (Rust/Axum) repo. This is an execution-ready
 plan to build semantic + natural-language search over zm-next events — the single largest shipped-
@@ -25,21 +27,23 @@ is added, a non-11.8 server resolves to the no-op `NullVectorStore` (search repo
 Built (all green; lib tests + `tests/it_search.rs` verified on real MariaDB 11.8):
 - **Backend selection** — functional capability probe (`SELECT VEC_DISTANCE_COSINE(VEC_FromText(...))`,
   pool-safe, *not* a version string) → `choose_backend`/`detect_backend`. `src/service/search/store.rs`.
-- **MariaDB-native store** — `VECTOR(dim)` + `VECTOR INDEX … DISTANCE=cosine` + `FULLTEXT`, oversampled
-  ANN-with-metadata-prefilter, `fts`, `similar`, `count`, idempotent `ensure_schema`, replace-on-upsert.
+- **MariaDB-native store.** `VECTOR(dim)` + `VECTOR INDEX … DISTANCE=cosine` + `FULLTEXT`, an
+  exact scan for a filter that matches few rows and oversampled ANN for the rest, `fts`, `similar`, `count`, idempotent `ensure_schema`, replace-on-upsert.
   `src/service/search/mariadb.rs`.
 - **Providers** — `EmbeddingProvider`/`RerankProvider`/`ChatProvider` over `reqwest` to local
-  `embed_url`/`rerank_url`/`router_url` (TEI `/embed`+`/rerank`, OpenAI `/chat/completions`), Matryoshka
+  `embed_url`/`rerank_url`/`router_url` (TEI `/embed`+`/rerank`, OpenAI `/v1/embeddings` and `/chat/completions`), Matryoshka
   truncation to `embed_dim`. `src/service/search/provider.rs`.
 - **Orchestration** — `SearchService`: embed-query → ANN + FTS → RRF fuse (`fusion.rs`) → cross-encoder
-  rerank → grounded strict-citation answer; `is_count_query` → SQL count tool (never an LLM tally).
+  rerank → grounded strict-citation answer; `understand::is_count` → SQL count tool (never an LLM tally).
 - **Embed-at-ingest** — `EventIngestor` embeds the zm-next description text and tags it with the
   accumulated detection labels (class pre-filter); failures are logged, never break ingest.
 - **HTTP API** — `GET /api/v3/search` + `GET /api/v3/events/{id}/similar`, JWT + `Feature::Events` +
   row-level `MonitorScope` ACL (a monitor outside scope → empty, never a leak). OpenAPI registered.
+- **Backfill.** `backfill.rs` indexes finished events that have text and no row, newest first.
+- **What a query says.** `understand.rs` turns time and object words into filters; `cite.rs` drops
+  sentences of the answer that cite an event which was not found.
 
-Remaining / not yet done: stand up the real local inference servers and verify end-to-end answers;
-sqlite-vec floor for non-11.8 deployments (optional); response caching/ETag; `image_embed`; the
+Remaining / not yet done: response caching/ETag; `image_embed`; the
 `zmnext_event_vectors` schema ships via `ensure_schema` at startup (no separate migration file).
 
 ## zm-api current state (VERIFIED — corrects earlier assumptions)
