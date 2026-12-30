@@ -31,8 +31,6 @@ pub mod media;
 pub mod media2;
 #[cfg(feature = "onvif-ptz")]
 pub mod ptz;
-#[cfg(feature = "onvif-media")]
-mod xml_tree;
 
 pub use error::{OnvifError, OnvifResult};
 pub use security::{password_digest, wsse_username_token};

@@ -389,8 +389,8 @@ impl Camera {
             _ => &["Profile_1", "Profile_2"],
         };
         let encoders = [
-            encoder2("VideoEncoder", "Encoder_1", "H265", 3840, 2160),
-            encoder2("VideoEncoder", "Encoder_2", "H264", 640, 360),
+            encoder2("Encoder_1", "H265", 3840, 2160),
+            encoder2("Encoder_2", "H264", 640, 360),
         ];
         match op.name.as_str() {
             "GetProfiles" => {
@@ -417,48 +417,20 @@ impl Camera {
                     "<tr2:GetProfilesResponse>{list}</tr2:GetProfilesResponse>"
                 ))
             }
-            "GetStreamUri" | "GetSnapshotUri" => {
+            "GetStreamUri" => {
                 let token = op.field("ProfileToken").unwrap_or_default();
                 if !known.contains(&token) {
                     return fault("ter:NoProfile", "no such profile");
                 }
-                let address = match (op.name.as_str(), op.field("Protocol")) {
-                    ("GetSnapshotUri", _) => {
-                        format!("http://{host}/media2/snapshot?a=1&amp;p={token}")
-                    }
-                    (_, Some("RTSP")) => format!("rtsp://{host}/media2/stream?a=1&amp;p={token}"),
-                    _ => return fault("ter:InvalidStreamSetup", "protocol not supported"),
-                };
+                if op.field("Protocol") != Some("RTSP") {
+                    return fault("ter:InvalidStreamSetup", "protocol not supported");
+                }
                 soap(&format!(
-                    "<tr2:{op}Response><tr2:Uri>{address}</tr2:Uri></tr2:{op}Response>",
-                    op = op.name
+                    "<tr2:GetStreamUriResponse>\
+                     <tr2:Uri>rtsp://{host}/media2/stream?a=1&amp;p={token}</tr2:Uri>\
+                     </tr2:GetStreamUriResponse>"
                 ))
             }
-            "GetVideoEncoderConfigurations" => soap(&format!(
-                "<tr2:GetVideoEncoderConfigurationsResponse>{}{}\
-                 </tr2:GetVideoEncoderConfigurationsResponse>",
-                encoder2("Configurations", "Encoder_1", "H265", 3840, 2160),
-                encoder2("Configurations", "Encoder_2", "H264", 640, 360),
-            )),
-            "GetVideoEncoderConfigurationOptions" => soap(
-                "<tr2:GetVideoEncoderConfigurationOptionsResponse>\
-                 <tr2:Options GovLengthRange=\"1 400\" FrameRatesSupported=\"25 20 12.5 1\" \
-                 ProfilesSupported=\"Main Main10\" ConstantBitRateSupported=\"true\">\
-                 <tt:Encoding>H265</tt:Encoding>\
-                 <tt:QualityRange><tt:Min>0</tt:Min><tt:Max>5</tt:Max></tt:QualityRange>\
-                 <tt:ResolutionsAvailable><tt:Width>3840</tt:Width><tt:Height>2160</tt:Height></tt:ResolutionsAvailable>\
-                 <tt:ResolutionsAvailable><tt:Width>1920</tt:Width><tt:Height>1080</tt:Height></tt:ResolutionsAvailable>\
-                 <tt:BitrateRange><tt:Min>32</tt:Min><tt:Max>16384</tt:Max></tt:BitrateRange>\
-                 </tr2:Options>\
-                 <tr2:Options GovLengthRange=\"1 250\" FrameRatesSupported=\"25 1\" \
-                 ProfilesSupported=\"Main High\">\
-                 <tt:Encoding>H264</tt:Encoding>\
-                 <tt:QualityRange><tt:Min>0</tt:Min><tt:Max>5</tt:Max></tt:QualityRange>\
-                 <tt:ResolutionsAvailable><tt:Width>640</tt:Width><tt:Height>360</tt:Height></tt:ResolutionsAvailable>\
-                 <tt:BitrateRange><tt:Min>32</tt:Min><tt:Max>8192</tt:Max></tt:BitrateRange>\
-                 </tr2:Options>\
-                 </tr2:GetVideoEncoderConfigurationOptionsResponse>",
-            ),
             "GetMetadataConfigurations" => soap(&format!(
                 "<tr2:GetMetadataConfigurationsResponse>\
                  <tr2:Configurations token=\"Metadata_1\">\
@@ -483,45 +455,22 @@ fn media(op: &Operation, host: &str) -> Response {
              <trt:Profiles token=\"Profile_1\" fixed=\"true\"><tt:Name>MainStream</tt:Name></trt:Profiles>\
              <trt:Profiles token=\"Profile_2\" fixed=\"true\"><tt:Name>SubStream</tt:Name>{}</trt:Profiles>\
              </trt:GetProfilesResponse>",
-            encoder("tt:VideoEncoderConfiguration")
+            encoder()
         )),
-        "GetStreamUri" | "GetSnapshotUri" => {
+        "GetStreamUri" => {
             let token = op.field("ProfileToken").unwrap_or_default();
             if !["Profile_1", "Profile_2"].contains(&token) {
                 return fault("ter:NoProfile", "no such profile");
             }
-            let address = match (op.name.as_str(), op.field("Stream"), op.field("Protocol")) {
-                ("GetSnapshotUri", ..) => format!("http://{host}/media/snapshot?p={token}"),
-                (_, Some("RTP-Unicast"), Some("RTSP")) => format!("rtsp://{host}/media/{token}"),
-                _ => return fault("ter:InvalidStreamSetup", "stream setup not supported"),
-            };
+            if (op.field("Stream"), op.field("Protocol")) != (Some("RTP-Unicast"), Some("RTSP")) {
+                return fault("ter:InvalidStreamSetup", "stream setup not supported");
+            }
             soap(&format!(
-                "<trt:{op}Response><trt:MediaUri><tt:Uri>{address}</tt:Uri>\
+                "<trt:GetStreamUriResponse><trt:MediaUri>\
+                 <tt:Uri>rtsp://{host}/media/{token}</tt:Uri>\
                  <tt:InvalidAfterConnect>false</tt:InvalidAfterConnect>\
                  <tt:InvalidAfterReboot>false</tt:InvalidAfterReboot>\
-                 <tt:Timeout>PT0S</tt:Timeout></trt:MediaUri></trt:{op}Response>",
-                op = op.name
-            ))
-        }
-        "GetVideoEncoderConfigurations" => soap(&format!(
-            "<trt:GetVideoEncoderConfigurationsResponse>{}\
-             </trt:GetVideoEncoderConfigurationsResponse>",
-            encoder("trt:Configurations")
-        )),
-        "GetVideoEncoderConfigurationOptions" => {
-            let h264 = "<tt:ResolutionsAvailable><tt:Width>640</tt:Width><tt:Height>360</tt:Height></tt:ResolutionsAvailable>\
-                        <tt:GovLengthRange><tt:Min>1</tt:Min><tt:Max>250</tt:Max></tt:GovLengthRange>\
-                        <tt:FrameRateRange><tt:Min>1</tt:Min><tt:Max>25</tt:Max></tt:FrameRateRange>\
-                        <tt:EncodingIntervalRange><tt:Min>1</tt:Min><tt:Max>1</tt:Max></tt:EncodingIntervalRange>\
-                        <tt:H264ProfilesSupported>Main</tt:H264ProfilesSupported>\
-                        <tt:H264ProfilesSupported>High</tt:H264ProfilesSupported>";
-            soap(&format!(
-                "<trt:GetVideoEncoderConfigurationOptionsResponse><trt:Options>\
-                 <tt:QualityRange><tt:Min>0</tt:Min><tt:Max>5</tt:Max></tt:QualityRange>\
-                 <tt:H264>{h264}</tt:H264>\
-                 <tt:Extension><tt:H264>{h264}<tt:BitrateRange><tt:Min>32</tt:Min>\
-                 <tt:Max>8192</tt:Max></tt:BitrateRange></tt:H264></tt:Extension>\
-                 </trt:Options></trt:GetVideoEncoderConfigurationOptionsResponse>"
+                 <tt:Timeout>PT0S</tt:Timeout></trt:MediaUri></trt:GetStreamUriResponse>"
             ))
         }
         _ => fault("ter:ActionNotSupported", "not supported"),
@@ -535,7 +484,7 @@ fn hollow(op: &Operation) -> Response {
             "<tr2:Profiles token=\"Profile_1\"><tr2:Name>MainStream</tr2:Name></tr2:Profiles>\
              <tr2:Profiles token=\"Profile_2\"><tr2:Name>SubStream</tr2:Name></tr2:Profiles>"
         }
-        "GetStreamUri" | "GetSnapshotUri" => "<tr2:Uri></tr2:Uri>",
+        "GetStreamUri" => "<tr2:Uri></tr2:Uri>",
         _ => "",
     };
     soap(&format!(
@@ -549,30 +498,30 @@ const MULTICAST: &str =
      </tt:Address><tt:Port>0</tt:Port><tt:TTL>1</tt:TTL><tt:AutoStart>false</tt:AutoStart></tt:Multicast>";
 
 /// A Media2 encoder configuration (`tt:VideoEncoder2Configuration`).
-fn encoder2(element: &str, token: &str, encoding: &str, width: u32, height: u32) -> String {
+fn encoder2(token: &str, encoding: &str, width: u32, height: u32) -> String {
     format!(
-        "<tr2:{element} token=\"{token}\" GovLength=\"50\" Profile=\"Main\">\
+        "<tr2:VideoEncoder token=\"{token}\" GovLength=\"50\" Profile=\"Main\">\
          <tt:Name>{token}</tt:Name><tt:UseCount>1</tt:UseCount>\
          <tt:Encoding>{encoding}</tt:Encoding>\
          <tt:Resolution><tt:Width>{width}</tt:Width><tt:Height>{height}</tt:Height></tt:Resolution>\
          <tt:RateControl ConstantBitRate=\"false\"><tt:FrameRateLimit>12.5</tt:FrameRateLimit>\
          <tt:BitrateLimit>4096</tt:BitrateLimit></tt:RateControl>\
-         <tt:Quality>3</tt:Quality></tr2:{element}>"
+         <tt:Quality>3</tt:Quality></tr2:VideoEncoder>"
     )
 }
 
 /// The sub stream's encoder as the older service gives it
 /// (`tt:VideoEncoderConfiguration`).
-fn encoder(element: &str) -> String {
+fn encoder() -> String {
     format!(
-        "<{element} token=\"Encoder_2\"><tt:Name>Encoder_2</tt:Name><tt:UseCount>1</tt:UseCount>\
+        "<tt:VideoEncoderConfiguration token=\"Encoder_2\"><tt:Name>Encoder_2</tt:Name><tt:UseCount>1</tt:UseCount>\
          <tt:Encoding>H264</tt:Encoding>\
          <tt:Resolution><tt:Width>640</tt:Width><tt:Height>360</tt:Height></tt:Resolution>\
          <tt:Quality>3</tt:Quality>\
          <tt:RateControl><tt:FrameRateLimit>12</tt:FrameRateLimit>\
          <tt:EncodingInterval>1</tt:EncodingInterval><tt:BitrateLimit>512</tt:BitrateLimit></tt:RateControl>\
          <tt:H264><tt:GovLength>50</tt:GovLength><tt:H264Profile>Main</tt:H264Profile></tt:H264>\
-         {MULTICAST}<tt:SessionTimeout>PT60S</tt:SessionTimeout></{element}>"
+         {MULTICAST}<tt:SessionTimeout>PT60S</tt:SessionTimeout></tt:VideoEncoderConfiguration>"
     )
 }
 

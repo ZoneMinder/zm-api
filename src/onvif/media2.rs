@@ -10,14 +10,17 @@
 
 use std::time::Duration;
 
+use quick_xml::events::Event;
+use quick_xml::reader::Reader;
+
 use crate::onvif::error::{OnvifError, OnvifResult};
 use crate::onvif::media::{
-    parse_bool, parse_media_uri, parse_profiles, parse_video_encoders, range, resolutions,
-    xml_escape, MediaClient, MediaProfile, MediaUri, VideoEncoder, VideoEncoderOptions,
+    local_name, parse_bool, parse_media_uri, parse_profiles, xml_escape, MediaClient, MediaProfile,
+    MediaUri,
 };
 use crate::onvif::transport::OnvifTransport;
 use crate::onvif::types::Credentials;
-use crate::onvif::xml_tree::Element;
+use crate::onvif::xml::text_content;
 
 /// ONVIF Media2 service WSDL namespace (`tr2:` by convention).
 const MEDIA2_NS: &str = "http://www.onvif.org/ver20/media/wsdl";
@@ -91,41 +94,6 @@ impl Media2Client {
         parse_media_uri(&self.call("GetStreamUri", &parameters).await?)
     }
 
-    /// `GetSnapshotUri` — the address of a JPEG of a profile.
-    pub async fn get_snapshot_uri(&self, profile_token: &str) -> OnvifResult<MediaUri> {
-        let parameters = format!(
-            "<tr2:ProfileToken>{}</tr2:ProfileToken>",
-            xml_escape(profile_token)
-        );
-        parse_media_uri(&self.call("GetSnapshotUri", &parameters).await?)
-    }
-
-    /// `GetVideoEncoderConfigurations` — how the video encoders are set.
-    pub async fn get_video_encoders(&self) -> OnvifResult<Vec<VideoEncoder>> {
-        let mut encoders =
-            parse_video_encoders(&self.call("GetVideoEncoderConfigurations", "").await?)?;
-        for e in &mut encoders {
-            e.encoding = e.encoding.take().map(encoding_name);
-        }
-        Ok(encoders)
-    }
-
-    /// `GetVideoEncoderConfigurationOptions` — what one encoder can be set to,
-    /// an entry per encoding.
-    pub async fn get_video_encoder_options(
-        &self,
-        encoder_token: &str,
-    ) -> OnvifResult<Vec<VideoEncoderOptions>> {
-        let parameters = format!(
-            "<tr2:ConfigurationToken>{}</tr2:ConfigurationToken>",
-            xml_escape(encoder_token)
-        );
-        let xml = self
-            .call("GetVideoEncoderConfigurationOptions", &parameters)
-            .await?;
-        parse_video_encoder_options(&xml)
-    }
-
     /// `GetMetadataConfigurations` — whether one of the camera's metadata
     /// configurations has analytics in it. That is the metadata Profile M is
     /// about: what the camera itself detected.
@@ -143,59 +111,41 @@ fn encoding_name(encoding: String) -> String {
     }
 }
 
-/// Parse a `GetVideoEncoderConfigurationOptionsResponse`: one `<Options>` per
-/// encoding, with the lists in attributes.
-fn parse_video_encoder_options(xml: &str) -> OnvifResult<Vec<VideoEncoderOptions>> {
-    let doc = Element::parse(xml)?;
-    let response = doc
-        .find("GetVideoEncoderConfigurationOptionsResponse")
-        .ok_or_else(|| OnvifError::Parse("no encoder options".to_string()))?;
-    Ok(response
-        .children("Options")
-        .filter_map(|o| {
-            let numbers = |name| -> Vec<f32> {
-                let list = o.attribute(name).unwrap_or_default().split_whitespace();
-                list.filter_map(|v| v.parse().ok()).collect()
-            };
-            let frame_rates = numbers("FrameRatesSupported");
-            let gov = numbers("GovLengthRange");
-            Some(VideoEncoderOptions {
-                encoding: encoding_name(o.text_of("Encoding")?.to_string()),
-                resolutions: resolutions(o),
-                frame_rate: bounds(&frame_rates),
-                frame_rates,
-                bitrate: range(o, "BitrateRange"),
-                gov_length: bounds(&gov).map(|(low, high)| (low as u32, high as u32)),
-                quality: range(o, "QualityRange"),
-                profiles: o
-                    .attribute("ProfilesSupported")
-                    .unwrap_or_default()
-                    .split_whitespace()
-                    .map(String::from)
-                    .collect(),
-            })
-        })
-        .collect())
-}
-
-/// The lowest and highest of `values`, which come in any order.
-fn bounds(values: &[f32]) -> Option<(f32, f32)> {
-    let low = values.iter().copied().reduce(f32::min)?;
-    let high = values.iter().copied().reduce(f32::max)?;
-    Some((low, high))
-}
-
 /// Whether a `GetMetadataConfigurationsResponse` has a configuration with
 /// `<Analytics>` on.
 fn parse_has_analytics(xml: &str) -> OnvifResult<bool> {
-    let doc = Element::parse(xml)?;
-    let response = doc
-        .find("GetMetadataConfigurationsResponse")
-        .ok_or_else(|| OnvifError::Parse("no metadata configurations".to_string()))?;
-    let on = response
-        .children("Configurations")
-        .any(|c| c.text_of("Analytics").and_then(parse_bool) == Some(true));
-    Ok(on)
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().expand_empty_elements = true;
+
+    let mut open: Vec<String> = Vec::new();
+    let mut answered = false;
+    let mut on = false;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => open.push(local_name(e.name().as_ref())),
+            Ok(Event::Text(t)) => {
+                if let [.., parent, element] = open.as_slice() {
+                    if parent == "Configurations" && element == "Analytics" {
+                        on |= parse_bool(&text_content(&t)) == Some(true);
+                    }
+                }
+            }
+            Ok(Event::End(_)) => {
+                let closed = open.pop();
+                answered |= closed.as_deref() == Some("GetMetadataConfigurationsResponse");
+            }
+            Ok(Event::Eof) if answered => return Ok(on),
+            Ok(Event::Eof) => {
+                return Err(OnvifError::Parse("no metadata configurations".to_string()))
+            }
+            Err(e) => {
+                return Err(OnvifError::Parse(format!(
+                    "GetMetadataConfigurations XML: {e}"
+                )))
+            }
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -209,28 +159,6 @@ mod tests {
              xmlns:m=\"{MEDIA2_NS}\" xmlns=\"http://www.onvif.org/ver10/schema\">\
              <e:Body>{body}</e:Body></e:Envelope>"
         )
-    }
-
-    #[test]
-    fn options_without_their_lists_still_parse() {
-        let xml = envelope(
-            "<m:GetVideoEncoderConfigurationOptionsResponse>\
-             <m:Options><Encoding>MPV4-ES</Encoding>\
-             <ResolutionsAvailable><Width>704</Width><Height>576</Height></ResolutionsAvailable>\
-             <ResolutionsAvailable><Width>wide</Width></ResolutionsAvailable></m:Options>\
-             <m:Options><QualityRange><Min>1</Min><Max>5</Max></QualityRange></m:Options>\
-             </m:GetVideoEncoderConfigurationOptionsResponse>",
-        );
-        let options = parse_video_encoder_options(&xml).unwrap();
-        // The second has no encoding, so there is nothing to say it is for.
-        assert_eq!(
-            options,
-            [VideoEncoderOptions {
-                encoding: "MPEG4".to_string(),
-                resolutions: vec![(704, 576)],
-                ..Default::default()
-            }]
-        );
     }
 
     #[test]
@@ -254,7 +182,8 @@ mod tests {
             ));
             assert_eq!(parse_has_analytics(&xml).unwrap(), expected, "{xml}");
         }
-        // Not an answer to the question at all.
+        // Not an answer to the question at all, and one that is cut short.
         assert!(parse_has_analytics(&envelope("<m:Other/>")).is_err());
+        assert!(parse_has_analytics("<m:GetMetadataConfigurationsResponse>").is_err());
     }
 }

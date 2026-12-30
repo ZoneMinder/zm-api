@@ -57,10 +57,9 @@ src/onvif/
                   (HTTP Digest is in transport.rs, through the http-auth crate)
   discovery.rs    WS-Discovery Probe → ProbeMatch over UDP multicast
   device.rs       GetDeviceInformation, GetCapabilities
-  media.rs        Media (ver10): profiles, stream and snapshot URIs, encoder settings + options
-  media2.rs       Media2 (ver20): the same, plus whether analytics metadata is set up
+  media.rs        Media (ver10): profiles, stream and snapshot URIs
+  media2.rs       Media2 (ver20): profiles, stream URIs, whether analytics metadata is set up
   camera_media.rs Media2 first, Media where that fails, per call
-  xml_tree.rs     small element tree for the nested replies
   ptz.rs          PTZ ops (ContinuousMove, AbsoluteMove, Stop, GetStatus)
   events.rs       CreatePullPointSubscription, PullMessages, Renew, Unsubscribe
 
@@ -98,9 +97,6 @@ H.265. The older Media service can't.
 - The first request carries a WS-Security token. A camera that answers 401 with
   an HTTP Digest challenge (MD5 or SHA-256) gets it once more with that login
   and no token. A Basic challenge goes unanswered.
-
-The API doesn't give out the snapshot address or the encoder settings and
-options yet. `CameraMedia` reads them.
 
 This is tested against a fake camera, `tests/common/fake_onvif_camera.rs`, with
 Media only, Media2 only, both, and Media2 that faults, answers without content
