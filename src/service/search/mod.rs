@@ -346,15 +346,18 @@ impl SearchService {
         // Cross-encoder rerank (best-effort: keep RRF order if the endpoint fails).
         if self.config.rerank && fused.len() > 1 {
             let docs: Vec<String> = fused.iter().map(|h| h.snippet.clone()).collect();
-            if let Ok(scores) = self.rerank.rerank(query, &docs).await {
-                for (h, s) in fused.iter_mut().zip(scores) {
-                    h.score = s;
+            match self.rerank.rerank(query, &docs).await {
+                Ok(scores) => {
+                    for (h, s) in fused.iter_mut().zip(scores) {
+                        h.score = s;
+                    }
+                    fused.sort_by(|a, b| {
+                        b.score
+                            .partial_cmp(&a.score)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
                 }
-                fused.sort_by(|a, b| {
-                    b.score
-                        .partial_cmp(&a.score)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
+                Err(e) => warn!("event search: the results are not reranked: {e}"),
             }
         }
         fused.truncate(k);

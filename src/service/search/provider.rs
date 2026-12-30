@@ -166,6 +166,10 @@ struct ChatRespMsg {
     content: String,
 }
 
+/// Texts in one rerank request. Text Embeddings Inference refuses more, unless
+/// its --max-client-batch-size says otherwise.
+const RERANK_BATCH: usize = 32;
+
 /// The first `max` characters.
 fn cut(text: &str, max: usize) -> &str {
     text.char_indices()
@@ -238,31 +242,33 @@ impl EmbeddingProvider for HttpInference {
 #[async_trait]
 impl RerankProvider for HttpInference {
     async fn rerank(&self, query: &str, docs: &[String]) -> SearchResult<Vec<f32>> {
-        if docs.is_empty() {
-            return Ok(Vec::new());
-        }
-        let items: Vec<RerankItem> = self
-            .post(&self.rerank_url)
-            .json(&RerankReq {
-                query,
-                texts: docs,
-                model: &self.rerank_model,
-            })
-            .send()
-            .await
-            .map_err(Self::provider_err("rerank request"))?
-            .error_for_status()
-            .map_err(Self::provider_err("rerank status"))?
-            .json()
-            .await
-            .map_err(Self::provider_err("rerank decode"))?;
+        // A text is scored on its own, so the scores of all batches compare.
+        let mut scores = Vec::with_capacity(docs.len());
+        for texts in docs.chunks(RERANK_BATCH) {
+            let items: Vec<RerankItem> = self
+                .post(&self.rerank_url)
+                .json(&RerankReq {
+                    query,
+                    texts,
+                    model: &self.rerank_model,
+                })
+                .send()
+                .await
+                .map_err(Self::provider_err("rerank request"))?
+                .error_for_status()
+                .map_err(Self::provider_err("rerank status"))?
+                .json()
+                .await
+                .map_err(Self::provider_err("rerank decode"))?;
 
-        // Re-order scores back into doc order.
-        let mut scores = vec![0.0f32; docs.len()];
-        for it in items {
-            if let Some(s) = scores.get_mut(it.index) {
-                *s = it.score;
+            // Re-order scores back into doc order.
+            let mut batch = vec![0.0f32; texts.len()];
+            for it in items {
+                if let Some(s) = batch.get_mut(it.index) {
+                    *s = it.score;
+                }
             }
+            scores.append(&mut batch);
         }
         Ok(scores)
     }
@@ -434,6 +440,41 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert_eq!(seen[0], json!({"query": "q", "texts": ["a", "b"]}));
         assert_eq!(seen[1]["model"], "reranker");
+    }
+
+    /// TEI refuses a request with more texts than it is set to take.
+    #[tokio::test]
+    async fn many_texts_are_reranked_a_few_at_a_time() {
+        async fn handle(Json(body): Json<Value>) -> Result<Json<Value>, axum::http::StatusCode> {
+            let texts = body["texts"].as_array().unwrap();
+            if texts.len() > 32 {
+                return Err(axum::http::StatusCode::PAYLOAD_TOO_LARGE);
+            }
+            // Best first, as TEI answers. Each text is its score.
+            let mut scores: Vec<(usize, f32)> = texts
+                .iter()
+                .map(|t| t.as_str().unwrap().parse().unwrap())
+                .enumerate()
+                .collect();
+            scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let answer = scores
+                .iter()
+                .map(|(index, score)| json!({"index": index, "score": score}))
+                .collect();
+            Ok(Json(answer))
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route("/rerank", post(handle));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let c = client(SearchConfig {
+            rerank_url: format!("{url}/rerank"),
+            ..Default::default()
+        });
+        let docs: Vec<String> = (0..70).map(|i| (i * 37 % 70).to_string()).collect();
+        let scores = c.rerank("q", &docs).await.unwrap();
+        let expected: Vec<f32> = docs.iter().map(|d| d.parse().unwrap()).collect();
+        assert_eq!(scores, expected);
     }
 
     #[test]

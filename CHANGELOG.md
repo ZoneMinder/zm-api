@@ -34,6 +34,8 @@ recognisable path forward.
   number and the words it leaves out.
 
 ### Fixed
+- Reranking failed, without a trace, on Text Embeddings Inference with more than
+  32 results to sort. They go 32 at a time now, and the log has any failure.
 - Event search was on, and always empty, with a database that can't store
   vectors. It is off there now.
 - A search with a narrow filter, such as one day, could miss events that matched.
