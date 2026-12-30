@@ -5,7 +5,8 @@
 //! frame rate, a scale or size, optionally greyscale, named the way
 //! `zmvideo.pl` names its files so both list each other's.
 //!
-//! One worker runs jobs in order. Videos are made in-process with libav
+//! Videos and redactions (see [`crate::service::redact`]) each have a queue of
+//! their own, whose jobs run in order. Videos are made in-process with libav
 //! ([`crate::service::video_encode`]); no program is run, and
 //! `ZM_FFMPEG_*_OPTIONS` only contribute allowlisted encoder settings.
 
@@ -14,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::dto::request::media_jobs::{GenerateVideoRequest, JobListQuery, VideoTransform};
@@ -476,7 +478,7 @@ pub(crate) async fn enqueue(state: &AppState, job: NewJob) -> AppResult<MediaJob
         )));
     }
     let job = store.insert(state.db(), job).await?;
-    state.media_job_wake.notify_one();
+    wake(state, Queue::of(&job.kind)).notify_one();
     Ok(MediaJobResponse::from(&job))
 }
 
@@ -551,6 +553,10 @@ pub(crate) async fn remove(state: &AppState, job: &media_jobs::Model) -> AppResu
             if !store.cancel_queued(state.db(), id, now()).await? {
                 return Err(AppError::ConflictError("the job has started".into()));
             }
+            // It may have run until zm-api restarted.
+            if redact::is_redaction(&job.kind) {
+                redact::delete_files(state, id).await?;
+            }
             Ok(())
         }
         _ => {
@@ -584,17 +590,48 @@ impl From<String> for Stopped {
     }
 }
 
-/// Run queued jobs until none is left; returns how many ran. The worker
-/// calls it; so can a test.
+/// A redaction can take hours, so generated videos don't wait for one.
+#[derive(Clone, Copy, PartialEq)]
+enum Queue {
+    Videos,
+    Redactions,
+}
+
+impl Queue {
+    fn of(kind: &str) -> Self {
+        if redact::is_redaction(kind) {
+            Self::Redactions
+        } else {
+            Self::Videos
+        }
+    }
+}
+
+fn wake(state: &AppState, queue: Queue) -> &tokio::sync::Notify {
+    match queue {
+        Queue::Videos => &state.media_job_wake,
+        Queue::Redactions => &state.redactions.wake,
+    }
+}
+
+/// Run queued jobs until none is left; returns how many ran. The worker does
+/// the same with its queues side by side. This is for a test.
 pub async fn run_pending(state: &AppState) -> usize {
+    run_queue(state, Queue::Videos).await + run_queue(state, Queue::Redactions).await
+}
+
+async fn run_queue(state: &AppState, queue: Queue) -> usize {
     let store = jobs(state).await;
     let mut ran = 0;
-    // Jobs for events whose files another server holds. They stay queued for
-    // that server's worker (the table is shared) and are not looked at again
-    // this round.
+    // Another server's jobs: those it was given, and those for events whose
+    // files it holds. They stay queued for that server's worker (the table is
+    // shared) and are not looked at again this round.
     let mut elsewhere: Vec<u32> = Vec::new();
     loop {
-        let job = match store.next_queued(state.db(), &elsewhere).await {
+        let job = match store
+            .next_queued(state.db(), queue == Queue::Redactions, &elsewhere)
+            .await
+        {
             Ok(Some(j)) => j,
             Ok(None) => return ran,
             Err(e) => {
@@ -602,16 +639,9 @@ pub async fn run_pending(state: &AppState) -> usize {
                 return ran;
             }
         };
-        match state
-            .cluster
-            .event_storage_owner(state.db(), job.event_id)
-            .await
-        {
+        match owner(state, &job).await {
             Ok(crate::cluster::Owner::Peer(server)) => {
-                debug!(
-                    "media job {}: event {} is on server {server}; leaving it to that server",
-                    job.id, job.event_id
-                );
+                debug!("media job {}: leaving it to server {server}", job.id);
                 elsewhere.push(job.id);
                 continue;
             }
@@ -630,6 +660,7 @@ pub async fn run_pending(state: &AppState) -> usize {
             continue;
         }
         let mut finished = job.clone();
+        finished.params = store::on_server(&job.params, state.cluster.this_server());
         let result = match job.kind.as_str() {
             KIND_VIDEO => run_video(state, &job).await.map_err(Stopped::Failed),
             kind if redact::is_redaction(kind) => {
@@ -659,10 +690,35 @@ pub async fn run_pending(state: &AppState) -> usize {
         }
         match store.finish(state.db(), finished).await {
             Ok(true) => {}
-            Ok(false) => info!("media job {}: it was cancelled meanwhile", job.id),
+            Ok(false) => {
+                info!("media job {}: it was cancelled meanwhile", job.id);
+                if queue == Queue::Redactions {
+                    if let Err(e) = redact::delete_files(state, job.id).await {
+                        warn!("media job {}: deleting its files: {e}", job.id);
+                    }
+                }
+            }
             Err(e) => warn!("media job {}: recording the result: {e}", job.id),
         }
         ran += 1;
+    }
+}
+
+/// The server that runs a job.
+pub(crate) async fn owner(
+    state: &AppState,
+    job: &media_jobs::Model,
+) -> AppResult<crate::cluster::Owner> {
+    use crate::cluster::Owner;
+    let given = store::server_of(&job.params);
+    match crate::cluster::owner(state.cluster.this_server(), given) {
+        Owner::Here if given.is_none() => {
+            state
+                .cluster
+                .event_storage_owner(state.db(), job.event_id)
+                .await
+        }
+        owner => Ok(owner),
     }
 }
 
@@ -692,7 +748,16 @@ async fn run_video(state: &AppState, job: &media_jobs::Model) -> Result<String, 
     }
     // Written beside the target, then renamed, so a reader never sees half.
     let partial = dir.join(format!(".{name}.part.{format}"));
-    if let Err(e) = render(state, &event, &dir, &req, partial.clone()).await {
+    if let Err(e) = render(
+        state,
+        &event,
+        &dir,
+        &req,
+        partial.clone(),
+        &CancellationToken::new(),
+    )
+    .await
+    {
         let _ = tokio::fs::remove_file(&partial).await;
         return Err(e);
     }
@@ -711,14 +776,18 @@ impl Drop for StopOnDrop {
     }
 }
 
+/// How long a stopped render or `zm-redact` gets to end.
+pub(crate) const ENDING: Duration = Duration::from_secs(60);
+
 /// Make a video of the event, whose files are in `dir`, from its recording or
-/// else its capture JPEGs.
+/// else its capture JPEGs. When this returns it writes no more, stopped or not.
 pub(crate) async fn render(
     state: &AppState,
     event: &EventModel,
     dir: &Path,
     req: &GenerateVideoRequest,
     output: PathBuf,
+    stop: &CancellationToken,
 ) -> Result<(), String> {
     let digits = config(state, "ZM_EVENT_IMAGE_DIGITS")
         .await
@@ -761,16 +830,24 @@ pub(crate) async fn render(
     };
     let cancel = Arc::new(AtomicBool::new(false));
     let _stop = StopOnDrop(cancel.clone());
-    let run = tokio::task::spawn_blocking(move || video_encode::render(&job, &cancel));
-    match tokio::time::timeout(VIDEO_TIMEOUT, run).await {
-        Ok(Ok(made)) => made.map(|_| ()),
-        Ok(Err(e)) => Err(format!("video task failed: {e}")),
-        Err(_) => Err("making the video took too long".into()),
-    }
+    let ended = cancel.clone();
+    let mut run = tokio::task::spawn_blocking(move || video_encode::render(&job, &cancel));
+    let why = tokio::select! {
+        made = &mut run => {
+            return made
+                .map_err(|e| format!("video task failed: {e}"))?
+                .map(|_| ())
+        }
+        () = tokio::time::sleep(VIDEO_TIMEOUT) => "making the video took too long",
+        () = stop.cancelled() => "making the video was stopped",
+    };
+    ended.store(true, Ordering::Relaxed);
+    let _ = tokio::time::timeout(ENDING, run).await;
+    Err(why.into())
 }
 
-/// The queue's worker: re-queues jobs a restart interrupted, then runs jobs
-/// as they arrive.
+/// The queues' worker: re-queues jobs a restart interrupted, then runs jobs as
+/// they arrive, and deletes what has expired.
 pub async fn worker(state: AppState) {
     let this_server = state.cluster.this_server();
     if let Err(e) = jobs(&state)
@@ -780,14 +857,25 @@ pub async fn worker(state: AppState) {
     {
         warn!("media jobs: re-queueing interrupted jobs: {e}");
     }
-    loop {
-        run_pending(&state).await;
-        redact::delete_expired(&state).await;
-        tokio::select! {
-            _ = state.media_job_wake.notified() => {}
-            _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+    let run = |queue| {
+        let state = &state;
+        async move {
+            loop {
+                run_queue(state, queue).await;
+                tokio::select! {
+                    _ = wake(state, queue).notified() => {}
+                    _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                }
+            }
         }
-    }
+    };
+    let clean = async {
+        loop {
+            redact::delete_expired(&state).await;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+    };
+    tokio::join!(run(Queue::Videos), run(Queue::Redactions), clean);
 }
 
 #[cfg(test)]

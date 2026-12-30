@@ -249,7 +249,9 @@ enabled_monitors = []
 # Copies of recordings with people, faces, plates or vehicles covered. zm-next's
 # zm-redact makes them.
 [redact]
-dir = "/var/lib/zm-api/redacted"
+# Where they are kept. Unset: "redacted" in zm-api's state directory, which is
+# /var/lib/zm-api. A copy of an hour of 4K can need 18 GB while it is made.
+# dir = "/srv/redacted"
 # Days a finished copy is kept.
 keep_days = 7
 # Processor threads for detection and decoding.
@@ -261,6 +263,9 @@ threads = 4
 # none. Unset: 2 for a large picture. 1 is about five times as fast and misses more
 # small people.
 # tiles = 1
+# Minutes a job may run. Unset: 15, and 20 times the length of the recording, but 12
+# hours at most.
+# max_minutes = 240
 # With a plate finder, "plates" covers the plate instead of the whole vehicle.
 # The keys are those of zm-next's lpr plugin.
 # [redact.plate]

@@ -367,9 +367,9 @@ async fn requests_sent_together_share_the_limit() {
     .unwrap();
     let (app, token) = (&app, &superuser_token());
     let url = &format!("/api/v3/events/{}/videos", event.id);
-    let answers = futures_util::future::join_all((0..20).map(|_| async move {
-        app.post_json(url, token, &json!({})).await.status()
-    }))
+    let answers = futures_util::future::join_all(
+        (0..20).map(|_| async move { app.post_json(url, token, &json!({})).await.status() }),
+    )
     .await;
     let queued = answers
         .iter()
@@ -415,7 +415,11 @@ async fn a_restart_queues_only_its_own_jobs_again() {
     store.requeue_running(&db, Some(1)).await.unwrap();
     assert_eq!(status(ids[0]).await, "queued");
     assert_eq!(status(ids[1]).await, "running");
-    assert_eq!(status(ids[2]).await, "queued", "nobody else says it is theirs");
+    assert_eq!(
+        status(ids[2]).await,
+        "queued",
+        "nobody else says it is theirs"
+    );
 
     let mut job = store.get(&db, ids[0]).await.unwrap().unwrap();
     assert!(store.cancel_queued(&db, job.id, now).await.unwrap());

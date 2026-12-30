@@ -40,6 +40,12 @@ pub struct NewJob {
     pub created_at: sea_orm::prelude::DateTime,
 }
 
+/// Kinds of job that have a queue of their own.
+const REDACTIONS: [&str; 2] = [
+    crate::service::redact::KIND_PREVIEW,
+    crate::service::redact::KIND_COPY,
+];
+
 /// The parameter that says which server runs a job. It is not a column, because
 /// zm-api leaves the tables in ZoneMinder's database as they are, and a response
 /// leaves it out.
@@ -51,7 +57,7 @@ pub fn server_of(params: &str) -> Option<u32> {
     params.get(SERVER)?.as_u64()?.try_into().ok()
 }
 
-fn on_server(params: &str, server: Option<u32>) -> String {
+pub(crate) fn on_server(params: &str, server: Option<u32>) -> String {
     match (
         server,
         serde_json::from_str::<serde_json::Map<_, _>>(params),
@@ -228,21 +234,29 @@ impl JobStore {
         }
     }
 
-    /// The oldest queued job, leaving out the ids in `skip`: jobs this server
+    /// The oldest queued job, of the redactions or of the rest, leaving out the
+    /// ids in `skip`: jobs this server
     /// has seen and can't run (their event's files are on another server).
     pub async fn next_queued(
         &self,
         db: &DatabaseConnection,
+        redactions: bool,
         skip: &[u32],
     ) -> AppResult<Option<Model>> {
+        let of_kind = if redactions {
+            media_jobs::Column::Kind.is_in(REDACTIONS)
+        } else {
+            media_jobs::Column::Kind.is_not_in(REDACTIONS)
+        };
         match self {
             JobStore::Table => Ok(media_jobs::Entity::find()
                 .filter(media_jobs::Column::Status.eq(QUEUED))
+                .filter(of_kind)
                 .filter(media_jobs::Column::Id.is_not_in(skip.iter().copied()))
                 .order_by_asc(media_jobs::Column::Id)
                 .one(db)
                 .await?),
-            JobStore::File(f) => Ok(f.next_queued(skip).await),
+            JobStore::File(f) => Ok(f.next_queued(redactions, skip).await),
         }
     }
 
@@ -424,6 +438,10 @@ pub struct FileJobs {
 }
 
 impl FileJobs {
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
     /// Read `path`, or start empty when it's missing or unreadable.
     pub async fn load(path: PathBuf) -> Self {
         let state = match tokio::fs::read(&path).await {
@@ -563,12 +581,16 @@ impl FileJobs {
         self.save(&jobs).await
     }
 
-    async fn next_queued(&self, skip: &[u32]) -> Option<Model> {
+    async fn next_queued(&self, redactions: bool, skip: &[u32]) -> Option<Model> {
         self.jobs
             .lock()
             .await
             .iter()
-            .find(|j| j.status == QUEUED && !skip.contains(&j.id))
+            .find(|j| {
+                j.status == QUEUED
+                    && REDACTIONS.contains(&j.kind.as_str()) == redactions
+                    && !skip.contains(&j.id)
+            })
             .cloned()
     }
 
@@ -626,7 +648,7 @@ mod tests {
         // A restart: the running job goes back in the queue, ids continue.
         let store = JobStore::File(FileJobs::load(path).await);
         store.requeue_running(&db, None).await.unwrap();
-        let next = store.next_queued(&db, &[]).await.unwrap().unwrap();
+        let next = store.next_queued(&db, false, &[]).await.unwrap().unwrap();
         assert_eq!(next.id, a.id);
         assert_eq!(next.created_at, from_ms(1_760_000_000_123));
         let c = store.insert(&db, new_job(12, 1)).await.unwrap();
@@ -640,13 +662,15 @@ mod tests {
         let db = db();
         let a = store.insert(&db, new_job(10, 1)).await.unwrap();
         let b = store.insert(&db, new_job(11, 1)).await.unwrap();
-        let next = store.next_queued(&db, &[a.id]).await.unwrap().unwrap();
+        let next = store.next_queued(&db, false, &[a.id]).await;
+        let next = next.unwrap().unwrap();
         assert_eq!(next.id, b.id);
         assert!(store
-            .next_queued(&db, &[a.id, b.id])
+            .next_queued(&db, false, &[a.id, b.id])
             .await
             .unwrap()
             .is_none());
+        assert!(store.next_queued(&db, true, &[]).await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -703,7 +727,7 @@ mod tests {
         assert_eq!(got.output.as_deref(), Some("Event-2.mp4"));
         store.delete(&db, a.id).await.unwrap();
         assert!(store.get(&db, a.id).await.unwrap().is_none());
-        assert!(store.next_queued(&db, &[]).await.unwrap().is_none());
+        assert!(store.next_queued(&db, false, &[]).await.unwrap().is_none());
     }
 
     #[tokio::test]
