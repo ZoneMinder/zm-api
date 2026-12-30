@@ -21,6 +21,8 @@ use common::isolated::IsolatedDb;
 use rust_decimal::Decimal;
 use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait, Set};
 use serde_json::{json, Value};
+use zm_api::cluster::Cluster;
+use zm_api::configure::cluster::ClusterConfig;
 use zm_api::entity::sea_orm_active_enums::{Orientation, Scheme, Units, ZoneType};
 use zm_api::entity::{events, media_jobs, monitors, zones};
 use zm_api::server::state::AppState;
@@ -806,6 +808,87 @@ async fn nothing_outlives_its_event() {
         let r = s.app.get(&format!("/api/v3/jobs/{id}"), &token).await;
         assert_eq!(r.status(), StatusCode::OK);
     }
+}
+
+/// Two servers with the events on shared storage: the one that was asked does the
+/// work and keeps the files, and the other sends everyone there.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn a_copy_is_on_the_server_that_was_asked() {
+    use common::cluster::{serve_router, server_row};
+    let one = Setup::with(true, |state| {
+        state.server_id = Some(1);
+        state.cluster = Arc::new(Cluster::new(Some(1), &ClusterConfig::default(), 0, false));
+    })
+    .await;
+    let _rows = (
+        server_row(&one.db, 1, "one").await,
+        server_row(&one.db, 2, "two").await,
+    );
+    let mut config = ClusterConfig::default();
+    config
+        .peers
+        .insert("1".to_string(), serve_router(one.app.router()).await);
+    let mut two = one.state.clone();
+    two.server_id = Some(2);
+    two.cluster = Arc::new(Cluster::new(Some(2), &config, 0, false));
+    two.redactions = Default::default();
+    let mut its_own = (*two.config).clone();
+    its_own.redact.dir = one.tmp.path().join("redacted-two");
+    two.config = Arc::new(its_own);
+    let app_two = TestApp::from_state(two.clone());
+
+    let token = viewer(4001);
+    let (status, job) = one.post("/preview", &token, &json!({})).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert!(job["params"]["server_id"].is_null(), "{job}");
+    assert_eq!(run_pending(&two).await, 0, "it is server 1's");
+    assert_eq!(run_pending(&one.state).await, 1);
+    let preview = &job["id"];
+    for rest in ["", "/preview", "/frames/frame-1.jpg"] {
+        let r = app_two
+            .get(&one.url(&format!("/{preview}{rest}")), &token)
+            .await;
+        assert_eq!(r.status(), StatusCode::OK, "{rest}: {}", r.text());
+    }
+    // The copy needs the preview, so it is made where that is.
+    let ask = json!({"cover": ["people"], "keep": [1], "preview_job_id": preview});
+    let r = app_two.post_json(&one.url(""), &token, &ask).await;
+    assert_eq!(r.status(), StatusCode::ACCEPTED, "{}", r.text());
+    let copy = r.json::<Value>()["id"].clone();
+    assert_eq!(run_pending(&two).await, 0);
+    assert_eq!(run_pending(&one.state).await, 1);
+    let video = one.url(&format!("/{copy}/video"));
+    let r = app_two.get(&video, &token).await;
+    assert_eq!(r.status(), StatusCode::OK, "{}", r.text());
+    assert_eq!(&r.body[..], b"the redacted copy");
+
+    // Its own jobs stay with server 2.
+    let r = app_two
+        .post_json(&one.url(""), &token, &json!({"cover": ["people"]}))
+        .await;
+    assert_eq!(r.status(), StatusCode::ACCEPTED);
+    assert_eq!(run_pending(&one.state).await, 0);
+    assert_eq!(run_pending(&two).await, 1);
+
+    // How far it is, and stopping it, through either address of a job.
+    one.flag("hang", true);
+    let (running, queue) = one.running("", &token).await;
+    let url = format!("/api/v3/jobs/{running}");
+    let now: Value = app_two.get(&url, &token).await.json();
+    assert_eq!(now["progress"]["stage"], "scan", "{now}");
+    let r = app_two
+        .delete(&one.url(&format!("/{running}")), &token)
+        .await;
+    assert_eq!(r.status(), StatusCode::NO_CONTENT, "{}", r.text());
+    tokio::time::timeout(Duration::from_secs(20), queue)
+        .await
+        .expect("it stops")
+        .unwrap();
+    assert_eq!(
+        app_two.get(&url, &token).await.json::<Value>()["status"],
+        "cancelled"
+    );
 }
 
 /// A long redaction holds up neither the generated videos nor the clean-up.

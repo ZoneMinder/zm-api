@@ -13,7 +13,7 @@ use axum::middleware::Next;
 use axum::response::Response;
 use tracing::{debug, warn};
 
-use super::{Owner, Peer};
+use super::{EventHome, Owner, Peer};
 use crate::error::{AppError, AppResult, Resource, ResourceType};
 use crate::server::state::AppState;
 use crate::service::monitor_acl::{self, MonitorScope};
@@ -146,6 +146,114 @@ pub async fn forward_to_storage_owner(
         &state,
         server_id,
         &format!("the files of event {event_id} are on"),
+        &path_and_query,
+        request,
+    )
+    .await
+}
+
+/// The middleware for a media job's routes. Apply as the others.
+///
+/// A redaction's files, its progress and the process are on the server that runs
+/// it, which the job says. For a job that doesn't say, a route that names the event
+/// goes where that event's files are.
+pub async fn forward_to_job_server(
+    State(state): State<AppState>,
+    params: RawPathParams,
+    request: Request,
+    next: Next,
+) -> Result<Response, AppError> {
+    let named = |wanted: &str| {
+        params
+            .iter()
+            .find(|(name, _)| *name == wanted)
+            .and_then(|(_, value)| value.parse::<u64>().ok())
+    };
+    // `/events/{id}/redactions/{job_id}`, or `/jobs/{id}`.
+    let (event_id, job_id) = match named("job_id") {
+        Some(job_id) => (named("id"), Some(job_id)),
+        None => (None, named("id")),
+    };
+    match redaction_home(&state, job_id, event_id).await? {
+        Some((job_id, home)) => to_job_server(state, job_id, home, request, next).await,
+        None if event_id.is_some() => {
+            forward_to_storage_owner(State(state), params, request, next).await
+        }
+        None => Ok(next.run(request).await),
+    }
+}
+
+/// The middleware for asking for a redacted copy. One made from a preview goes to
+/// the server that has the preview.
+pub async fn forward_to_preview_server(
+    State(state): State<AppState>,
+    params: RawPathParams,
+    request: Request,
+    next: Next,
+) -> Result<Response, AppError> {
+    if !state.cluster.relays() {
+        return Ok(next.run(request).await);
+    }
+    let (parts, body) = request.into_parts();
+    let body = axum::body::to_bytes(body, MAX_RELAYED_BODY)
+        .await
+        .map_err(|_| AppError::BadRequestError("the request body is too large".to_string()))?;
+    let preview = serde_json::from_slice::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|asked| asked["preview_job_id"].as_u64());
+    let request = Request::from_parts(parts, Body::from(body));
+    match redaction_home(&state, preview, path_event_id(&params)).await? {
+        Some((job_id, home)) => to_job_server(state, job_id, home, request, next).await,
+        None => forward_to_storage_owner(State(state), params, request, next).await,
+    }
+}
+
+/// Which server runs a redaction, when the job says so.
+async fn redaction_home(
+    state: &AppState,
+    job_id: Option<u64>,
+    event_id: Option<u64>,
+) -> AppResult<Option<(u32, EventHome)>> {
+    use crate::service::{media_job_store::server_of, media_jobs, redact};
+    let Some(id) = job_id.and_then(|id| u32::try_from(id).ok()) else {
+        return Ok(None);
+    };
+    if !state.cluster.relays() {
+        return Ok(None);
+    }
+    let job = media_jobs::jobs(state).await.get(state.db(), id).await?;
+    Ok(job
+        .filter(|job| redact::is_redaction(&job.kind))
+        .filter(|job| event_id.is_none_or(|event| event == job.event_id))
+        .and_then(|job| {
+            let server = server_of(&job.params)?;
+            let home = EventHome {
+                monitor_id: job.monitor_id,
+                owner: super::owner(state.cluster.this_server(), Some(server)),
+            };
+            Some((id, home))
+        }))
+}
+
+async fn to_job_server(
+    state: AppState,
+    job_id: u32,
+    home: EventHome,
+    request: Request,
+    next: Next,
+) -> Result<Response, AppError> {
+    let Owner::Peer(server_id) = home.owner else {
+        return Ok(next.run(request).await);
+    };
+    let sight = sight(&request, home.monitor_id);
+    if !caller_sees(&state, sight, home.monitor_id).await? {
+        return Err(crate::service::media_jobs::job_not_found(job_id));
+    }
+    let path_and_query = original_path_and_query(&request);
+    relay_to_server(
+        &state,
+        server_id,
+        &format!("the files of job {job_id} are on"),
         &path_and_query,
         request,
     )
