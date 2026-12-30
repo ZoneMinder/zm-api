@@ -8,6 +8,19 @@ recognisable path forward.
 
 ## [Unreleased]
 
+### Added
+- **Redacted copies of recordings.** `POST /api/v3/events/{id}/redactions` makes a
+  new video of an event with people, faces, plates or vehicles covered, for handing
+  to someone who asked for a copy. `POST /api/v3/events/{id}/redactions/preview`
+  numbers who is in it, so you can leave the person who asked visible. It needs a
+  zm-next with `zm-redact`. A person must watch each copy before it leaves the
+  building. See [Redacted copies](https://zoneminder.github.io/zm-api/guide/redaction.html).
+- Media jobs have `progress`, `result` and `expires_at`. Only redactions set them.
+
+### Fixed
+- A finished media job keeps its `started_at` on servers without zm-api's
+  `media_jobs` table.
+
 ## [3.0.0-alpha.4]
 
 **This version works beside ZoneMinder 1.39.41 and newer.** alpha.3 needed

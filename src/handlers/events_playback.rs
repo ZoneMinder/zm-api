@@ -595,7 +595,10 @@ pub async fn get_event_video(
 /// Serve a file as `video/mp4` with HTTP Range support — 200 for a full request,
 /// 206 for a byte range. Streams from disk so multi-GB recordings (and the
 /// growing in-progress file) don't buffer into memory.
-async fn serve_file_with_range(path: &StdPath, headers: &HeaderMap) -> Result<Response, AppError> {
+pub(crate) async fn serve_file_with_range(
+    path: &StdPath,
+    headers: &HeaderMap,
+) -> Result<Response, AppError> {
     let metadata = tokio::fs::metadata(path).await.map_err(|e| {
         AppError::InternalServerError(format!("Failed to read video metadata: {}", e))
     })?;

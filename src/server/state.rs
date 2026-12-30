@@ -61,6 +61,9 @@ pub struct AppState {
     /// Where media jobs are kept: zm-api's table if the database has it,
     /// else a file in zm-api's state directory. Decided on first use.
     pub media_job_store: crate::service::media_job_store::SharedJobStore,
+    /// The redaction jobs this server is running: their progress, and how to
+    /// stop them.
+    pub redactions: Arc<crate::service::redact::Running>,
     /// Live WebRTC session slots, shared by WebSocket signalling and WHEP
     /// (`streaming.webrtc.max_connections`).
     pub webrtc_slots: Arc<crate::util::slots::UserSlots>,
@@ -427,6 +430,7 @@ impl AppState {
             detection_hub,
             whep: Default::default(),
             media_job_store: Default::default(),
+            redactions: Default::default(),
             webrtc_slots: Default::default(),
             alarms_held_off: Default::default(),
         })
@@ -486,6 +490,7 @@ impl AppState {
             detection_hub,
             whep: Default::default(),
             media_job_store: Default::default(),
+            redactions: Default::default(),
             webrtc_slots: Default::default(),
             alarms_held_off: Default::default(),
         }

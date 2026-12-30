@@ -18,24 +18,26 @@ use tracing::{debug, info, warn};
 
 use crate::dto::request::media_jobs::{GenerateVideoRequest, JobListQuery, VideoTransform};
 use crate::dto::response::media_jobs::{EventVideoResponse, MediaJobResponse};
+use crate::dto::wrappers::DateTimeWrapper;
 use crate::entity::events::Model as EventModel;
 use crate::entity::media_jobs;
 use crate::error::{AppError, AppResult, Resource, ResourceType};
 use crate::server::state::AppState;
 use crate::service::media_job_store::{self as store, JobFilter, JobStore, NewJob};
 use crate::service::monitor_acl::MonitorScope;
+use crate::service::redact;
 use crate::service::video_encode;
 use crate::util::authz::Level;
 
 pub const KIND_VIDEO: &str = "video";
 use store::{QUEUED, RUNNING};
-const DONE: &str = "done";
+pub const DONE: &str = "done";
 const FAILED: &str = "failed";
 /// A generation that takes longer than this is stopped.
 const VIDEO_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// The current time as the UTC digits the job columns hold.
-fn now() -> sea_orm::prelude::DateTime {
+pub(crate) fn now() -> sea_orm::prelude::DateTime {
     crate::util::time::db_utc_now()
 }
 
@@ -46,7 +48,7 @@ fn event_not_found(id: u64) -> AppError {
     })
 }
 
-fn job_not_found(id: u32) -> AppError {
+pub(crate) fn job_not_found(id: u32) -> AppError {
     AppError::NotFoundError(Resource {
         details: vec![("job_id".into(), id.to_string())],
         resource_type: ResourceType::Event,
@@ -238,7 +240,7 @@ pub fn plan_video(event: &VideoSource, req: &GenerateVideoRequest, digits: usize
 
 // ---- Events and their files -------------------------------------------------
 
-async fn visible_event(
+pub(crate) async fn visible_event(
     state: &AppState,
     scope: &MonitorScope,
     id: u64,
@@ -365,9 +367,9 @@ pub async fn delete_video(
 
 // ---- Jobs -----------------------------------------------------------------------
 
-/// Videos one user may have queued or running at once. Each can take up to
+/// Jobs one user may have queued or running at once. A video can take up to
 /// half an hour and fill storage, which the retention reaper then frees by
-/// deleting other events.
+/// deleting other events. A redacted copy can take longer.
 pub const MAX_WAITING_PER_USER: usize = 4;
 
 /// `size` may be at most this many times the event's own width and height,
@@ -435,6 +437,22 @@ pub async fn enqueue_video(
         ));
     }
     req.format = Some(format);
+    enqueue(
+        state,
+        NewJob {
+            kind: KIND_VIDEO.into(),
+            event_id: event.id,
+            monitor_id: event.monitor_id,
+            params: serde_json::to_string(&req)?,
+            created_by: Some(uid),
+            created_at: now(),
+        },
+    )
+    .await
+}
+
+/// Queue a job, unless its user has too many waiting.
+pub(crate) async fn enqueue(state: &AppState, job: NewJob) -> AppResult<MediaJobResponse> {
     let store = jobs(state).await;
     let mut waiting = 0;
     for status in [QUEUED, RUNNING] {
@@ -446,27 +464,15 @@ pub async fn enqueue_video(
             .list(state.db(), &filter)
             .await?
             .iter()
-            .filter(|j| j.created_by == Some(uid))
+            .filter(|j| j.created_by == job.created_by)
             .count();
     }
     if waiting >= MAX_WAITING_PER_USER {
         return Err(AppError::ConflictError(format!(
-            "you have {waiting} videos waiting; wait for one to finish"
+            "you have {waiting} jobs waiting; wait for one to finish"
         )));
     }
-    let job = store
-        .insert(
-            state.db(),
-            NewJob {
-                kind: KIND_VIDEO.into(),
-                event_id: event.id,
-                monitor_id: event.monitor_id,
-                params: serde_json::to_string(&req)?,
-                created_by: Some(uid),
-                created_at: now(),
-            },
-        )
-        .await?;
+    let job = store.insert(state.db(), job).await?;
     state.media_job_wake.notify_one();
     Ok(MediaJobResponse::from(&job))
 }
@@ -486,11 +492,20 @@ pub async fn list_jobs(
         .list(state.db(), &filter)
         .await?
         .iter()
-        .map(MediaJobResponse::from)
+        .map(|job| response(state, job))
         .collect())
 }
 
-async fn visible_job(
+/// A job with what only this server knows: how far it is, and how long its
+/// files are kept.
+pub(crate) fn response(state: &AppState, job: &media_jobs::Model) -> MediaJobResponse {
+    let mut out = MediaJobResponse::from(job);
+    out.progress = state.redactions.progress(job.id);
+    out.expires_at = redact::expires_at(state, job).map(DateTimeWrapper);
+    out
+}
+
+pub(crate) async fn visible_job(
     state: &AppState,
     scope: &MonitorScope,
     id: u32,
@@ -509,17 +524,25 @@ pub async fn get_job(
     scope: &MonitorScope,
     id: u32,
 ) -> AppResult<MediaJobResponse> {
-    Ok(MediaJobResponse::from(
+    Ok(response(
+        state,
         &visible_job(state, scope, id, Level::View).await?,
     ))
 }
 
-/// Cancel a queued job, or remove a finished one's record. A running job
-/// is a 409. The generated file stays; delete it through the event's videos.
+/// Cancel a queued job, or remove a finished one's record. A running video
+/// is a 409. The generated video stays; delete it through the event's videos. A
+/// redaction can be stopped while it runs, and its files go with its record.
 pub async fn delete_job(state: &AppState, scope: &MonitorScope, id: u32) -> AppResult<()> {
     let job = visible_job(state, scope, id, Level::Edit).await?;
+    remove(state, &job).await
+}
+
+pub(crate) async fn remove(state: &AppState, job: &media_jobs::Model) -> AppResult<()> {
     let store = jobs(state).await;
+    let id = job.id;
     match job.status.as_str() {
+        RUNNING if state.redactions.cancel(id) => Ok(()),
         RUNNING => Err(AppError::ConflictError("the job is running".into())),
         QUEUED => {
             if !store.cancel_queued(state.db(), id, now()).await? {
@@ -527,12 +550,17 @@ pub async fn delete_job(state: &AppState, scope: &MonitorScope, id: u32) -> AppR
             }
             Ok(())
         }
-        _ => store.delete(state.db(), id).await,
+        _ => {
+            if redact::is_redaction(&job.kind) {
+                redact::delete_files(state, id).await?;
+            }
+            store.delete(state.db(), id).await
+        }
     }
 }
 
 /// The job store, decided on first use (see [`crate::service::media_job_store`]).
-async fn jobs(state: &AppState) -> &JobStore {
+pub(crate) async fn jobs(state: &AppState) -> &JobStore {
     state
         .media_job_store
         .get_or_init(|| JobStore::open(state.db(), store::state_dir()))
@@ -540,6 +568,18 @@ async fn jobs(state: &AppState) -> &JobStore {
 }
 
 // ---- Worker ---------------------------------------------------------------------
+
+/// Why a job ended without a result.
+pub(crate) enum Stopped {
+    Failed(String),
+    Cancelled,
+}
+
+impl From<String> for Stopped {
+    fn from(why: String) -> Self {
+        Self::Failed(why)
+    }
+}
 
 /// Run queued jobs until none is left; returns how many ran. The worker
 /// calls it; so can a test.
@@ -586,11 +626,17 @@ pub async fn run_pending(state: &AppState) -> usize {
         {
             continue;
         }
-        let result = match job.kind.as_str() {
-            KIND_VIDEO => run_video(state, &job).await,
-            other => Err(format!("unknown job kind {other}")),
-        };
         let mut finished = job.clone();
+        let result = match job.kind.as_str() {
+            KIND_VIDEO => run_video(state, &job).await.map_err(Stopped::Failed),
+            kind if redact::is_redaction(kind) => {
+                redact::run(state, &job).await.map(|(output, params)| {
+                    finished.params = params;
+                    output
+                })
+            }
+            other => Err(Stopped::Failed(format!("unknown job kind {other}"))),
+        };
         finished.finished_at = Some(now());
         match result {
             Ok(output) => {
@@ -598,7 +644,11 @@ pub async fn run_pending(state: &AppState) -> usize {
                 finished.status = DONE.into();
                 finished.output = Some(output);
             }
-            Err(e) => {
+            Err(Stopped::Cancelled) => {
+                info!("media job {} cancelled", job.id);
+                finished.status = store::CANCELLED.into();
+            }
+            Err(Stopped::Failed(e)) => {
                 warn!("media job {} failed: {e}", job.id);
                 finished.status = FAILED.into();
                 finished.error = Some(e);
@@ -635,13 +685,41 @@ async fn run_video(state: &AppState, job: &media_jobs::Model) -> Result<String, 
             }
         }
     }
+    // Written beside the target, then renamed, so a reader never sees half.
+    let partial = dir.join(format!(".{name}.part.{format}"));
+    if let Err(e) = render(state, &event, &dir, &req, partial.clone()).await {
+        let _ = tokio::fs::remove_file(&partial).await;
+        return Err(e);
+    }
+    tokio::fs::rename(&partial, &target)
+        .await
+        .map_err(|e| format!("could not save {name}: {e}"))?;
+    Ok(name)
+}
+
+/// Stops a render when its job does.
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Make a video of the event, whose files are in `dir`, from its recording or
+/// else its capture JPEGs.
+pub(crate) async fn render(
+    state: &AppState,
+    event: &EventModel,
+    dir: &Path,
+    req: &GenerateVideoRequest,
+    output: PathBuf,
+) -> Result<(), String> {
     let digits = config(state, "ZM_EVENT_IMAGE_DIGITS")
         .await
         .and_then(|d| d.parse().ok())
         .unwrap_or(5);
-    let plan = plan_video(&VideoSource::from(&event), &req, digits);
-    // Written beside the target, then renamed, so a reader never sees half.
-    let partial = format!(".{name}.part.{format}");
+    let plan = plan_video(&VideoSource::from(event), req, digits);
     let (options, dropped) = video_encode::options::parse(
         &config(state, "ZM_FFMPEG_INPUT_OPTIONS")
             .await
@@ -658,10 +736,10 @@ async fn run_video(state: &AppState, job: &media_jobs::Model) -> Result<String, 
         );
     }
     let source = if plan.from_video {
-        video_encode::Source::Recording(video_encode::file_in(&dir, &plan.input)?)
+        video_encode::Source::Recording(video_encode::file_in(dir, &plan.input)?)
     } else {
         video_encode::Source::Jpegs {
-            dir: dir.clone(),
+            dir: dir.to_path_buf(),
             digits,
             fps: plan.frame_rate,
         }
@@ -674,29 +752,16 @@ async fn run_video(state: &AppState, job: &media_jobs::Model) -> Result<String, 
         height: plan.height,
         greyscale: req.transform == VideoTransform::Greyscale,
         options,
-        output: dir.join(&partial),
+        output,
     };
     let cancel = Arc::new(AtomicBool::new(false));
-    let run = tokio::task::spawn_blocking({
-        let cancel = cancel.clone();
-        move || video_encode::render(&job, &cancel)
-    });
-    let result = match tokio::time::timeout(VIDEO_TIMEOUT, run).await {
-        Ok(Ok(r)) => r,
+    let _stop = StopOnDrop(cancel.clone());
+    let run = tokio::task::spawn_blocking(move || video_encode::render(&job, &cancel));
+    match tokio::time::timeout(VIDEO_TIMEOUT, run).await {
+        Ok(Ok(made)) => made.map(|_| ()),
         Ok(Err(e)) => Err(format!("video task failed: {e}")),
-        Err(_) => {
-            cancel.store(true, Ordering::Relaxed);
-            Err("making the video took too long".into())
-        }
-    };
-    if let Err(e) = result {
-        let _ = tokio::fs::remove_file(dir.join(&partial)).await;
-        return Err(e);
+        Err(_) => Err("making the video took too long".into()),
     }
-    tokio::fs::rename(dir.join(&partial), &target)
-        .await
-        .map_err(|e| format!("could not save {name}: {e}"))?;
-    Ok(name)
 }
 
 /// The queue's worker: re-queues jobs a restart interrupted, then runs jobs
@@ -707,6 +772,7 @@ pub async fn worker(state: AppState) {
     }
     loop {
         run_pending(&state).await;
+        redact::delete_expired(&state).await;
         tokio::select! {
             _ = state.media_job_wake.notified() => {}
             _ = tokio::time::sleep(Duration::from_secs(30)) => {}

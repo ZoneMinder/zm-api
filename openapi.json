@@ -5488,6 +5488,605 @@
         ]
       }
     },
+    "/api/v3/events/{id}/redactions": {
+      "post": {
+        "tags": [
+          "Events"
+        ],
+        "summary": "Make a redacted copy of an event",
+        "description": "Queues a job that makes a new video with the chosen things covered. The\nrecording is not changed. When it is `done`, `result` says what was covered,\nand `GET /api/v3/events/{id}/redactions/{job_id}/video` has the copy until\n`expires_at`. A person must watch it from start to end before it leaves the\nbuilding: the detector can miss someone. If anything goes wrong the job\nfails and there is no copy.",
+        "operationId": "createEventRedaction",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Event ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RedactionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Queued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MediaJobResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Nothing to cover, or a number the preview doesn't have",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Event or preview not found, or the preview has expired",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Still being recorded, the preview isn't done, or you have too many jobs waiting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "zm-next isn't installed on this server",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "jwt": []
+          }
+        ]
+      }
+    },
+    "/api/v3/events/{id}/redactions/preview": {
+      "post": {
+        "tags": [
+          "Events"
+        ],
+        "summary": "Preview an event for redaction",
+        "description": "Queues a job that looks at the whole recording and numbers the people and\nvehicles in it. Poll `GET /api/v3/events/{id}/redactions/{job_id}`. When it is\n`done`, `GET /api/v3/events/{id}/redactions/{job_id}/preview` lists them.\nIts files are deleted after a day.",
+        "operationId": "previewEventRedaction",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Event ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Queued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MediaJobResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Event not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Still being recorded, or you have too many jobs waiting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "zm-next isn't installed on this server",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "jwt": []
+          }
+        ]
+      }
+    },
+    "/api/v3/events/{id}/redactions/{job_id}": {
+      "get": {
+        "tags": [
+          "Events"
+        ],
+        "summary": "Get a redaction job",
+        "description": "As `GET /api/v3/jobs/{id}`, from the server that runs it, so `progress` is\nthere on a multi-server install too.",
+        "operationId": "getEventRedaction",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Event ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "job_id",
+            "in": "path",
+            "description": "Job ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Job",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MediaJobResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "jwt": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "Events"
+        ],
+        "summary": "Cancel or delete a redaction",
+        "description": "Stops a waiting or running job. Deletes a finished one, its files and its\nrecord. For the user who asked for it, and for those who may edit the event.",
+        "operationId": "deleteEventRedaction",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Event ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "job_id",
+            "in": "path",
+            "description": "Job ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Cancelled or deleted"
+          },
+          "403": {
+            "description": "Someone else asked for it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "jwt": []
+          }
+        ]
+      }
+    },
+    "/api/v3/events/{id}/redactions/{job_id}/frames/{name}": {
+      "get": {
+        "tags": [
+          "Events"
+        ],
+        "summary": "One of a preview's pictures",
+        "operationId": "getEventRedactionFrame",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Event ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "job_id",
+            "in": "path",
+            "description": "Job ID of the preview",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The picture's name, from the preview",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The picture",
+            "content": {
+              "image/jpeg": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "format": "int32",
+                    "minimum": 0
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found, or it has expired",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The job isn't done",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "jwt": []
+          }
+        ]
+      }
+    },
+    "/api/v3/events/{id}/redactions/{job_id}/preview": {
+      "get": {
+        "tags": [
+          "Events"
+        ],
+        "summary": "Who and what a preview found",
+        "description": "`tracks` are the numbered people and vehicles, `frames` the pictures that\nshow them.",
+        "operationId": "getEventRedactionPreview",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Event ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "job_id",
+            "in": "path",
+            "description": "Job ID of the preview",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Preview",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RedactionPreviewResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found, or it has expired",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The job isn't done",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "jwt": []
+          }
+        ]
+      }
+    },
+    "/api/v3/events/{id}/redactions/{job_id}/video": {
+      "get": {
+        "tags": [
+          "Events"
+        ],
+        "summary": "Download a redacted copy",
+        "description": "Takes byte ranges, so a page can play it for the person who checks it.",
+        "operationId": "downloadEventRedaction",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Event ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "job_id",
+            "in": "path",
+            "description": "Job ID of the copy",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The copy",
+            "content": {
+              "video/mp4": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "format": "int32",
+                    "minimum": 0
+                  }
+                }
+              }
+            }
+          },
+          "206": {
+            "description": "A part of it",
+            "content": {
+              "video/mp4": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "format": "int32",
+                    "minimum": 0
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found, or it has expired",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The job isn't done",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "jwt": []
+          }
+        ]
+      }
+    },
     "/api/v3/events/{id}/similar": {
       "get": {
         "tags": [
@@ -25751,6 +26350,23 @@
           }
         }
       },
+      "Cover": {
+        "type": "string",
+        "description": "What a redacted copy covers.",
+        "enum": [
+          "people",
+          "faces",
+          "plates",
+          "vehicles"
+        ]
+      },
+      "CoverStyle": {
+        "type": "string",
+        "enum": [
+          "solid",
+          "pixelate"
+        ]
+      },
       "CreateAiDatasetRequest": {
         "type": "object",
         "required": [
@@ -32571,6 +33187,25 @@
           }
         }
       },
+      "MediaJobProgress": {
+        "type": "object",
+        "description": "How far a running job is. Only redactions report it, and only on the server\nthat runs them.",
+        "required": [
+          "stage",
+          "done"
+        ],
+        "properties": {
+          "done": {
+            "type": "number",
+            "format": "double",
+            "description": "Of the whole job, from 0 to 1."
+          },
+          "stage": {
+            "type": "string",
+            "description": "`prepare`, `scan`, `preview`, `mask`, `write` or `verify`."
+          }
+        }
+      },
       "MediaJobResponse": {
         "type": "object",
         "required": [
@@ -32605,6 +33240,17 @@
             "format": "int64",
             "minimum": 0
           },
+          "expires_at": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DateTimeWrapper",
+                "description": "When the files of a finished redaction are deleted. This record stays."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "finished_at": {
             "oneOf": [
               {
@@ -32622,7 +33268,7 @@
           },
           "kind": {
             "type": "string",
-            "description": "`video` for now."
+            "description": "`video`, `redact_preview` or `redact`."
           },
           "monitor_id": {
             "type": "integer",
@@ -32634,11 +33280,32 @@
               "string",
               "null"
             ],
-            "description": "For a video, the file name in the event's directory."
+            "description": "For a video, the file name in the event's directory. For a redaction,\nthe name of its result."
           },
           "params": {
             "type": "object",
-            "description": "The parameters the job was queued with."
+            "description": "The parameters the job was queued with. For a redaction,\n`requested_by` is the name of the user who asked."
+          },
+          "progress": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MediaJobProgress"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "result": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RedactionResult",
+                "description": "For a finished redacted copy, what was covered and with which model."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "started_at": {
             "oneOf": [
@@ -36681,6 +37348,272 @@
           "Secondary",
           "Both"
         ]
+      },
+      "RedactionBox": {
+        "type": "object",
+        "description": "Someone or something in a preview picture.",
+        "required": [
+          "number",
+          "box"
+        ],
+        "properties": {
+          "box": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "format": "double"
+            },
+            "description": "Left, top, width and height, in percent of the picture."
+          },
+          "number": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "RedactionFrame": {
+        "type": "object",
+        "description": "A picture of a preview, with the numbers drawn on it.",
+        "required": [
+          "name",
+          "seconds",
+          "width",
+          "height",
+          "tracks"
+        ],
+        "properties": {
+          "height": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string",
+            "description": "The picture's name, for\n`GET /api/v3/events/{id}/redactions/{job_id}/frames/{name}`."
+          },
+          "seconds": {
+            "type": "number",
+            "format": "double",
+            "description": "Seconds from the start of the recording."
+          },
+          "tracks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RedactionBox"
+            }
+          },
+          "width": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "RedactionModel": {
+        "type": "object",
+        "description": "A detection model a copy was made with.",
+        "required": [
+          "file",
+          "sha256"
+        ],
+        "properties": {
+          "file": {
+            "type": "string",
+            "description": "The file's name."
+          },
+          "sha256": {
+            "type": "string"
+          }
+        }
+      },
+      "RedactionPreviewResponse": {
+        "type": "object",
+        "description": "`GET /api/v3/events/{id}/redactions/{job_id}/preview`",
+        "required": [
+          "seconds",
+          "frames",
+          "tracks"
+        ],
+        "properties": {
+          "frames": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RedactionFrame"
+            }
+          },
+          "seconds": {
+            "type": "number",
+            "format": "double"
+          },
+          "tracks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RedactionTrack"
+            }
+          }
+        }
+      },
+      "RedactionRequest": {
+        "type": "object",
+        "description": "`POST /api/v3/events/{id}/redactions`",
+        "required": [
+          "cover"
+        ],
+        "properties": {
+          "cover": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Cover"
+            },
+            "description": "What to cover, at least one. The monitor's privacy zones are always\ncovered."
+          },
+          "keep": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The numbers of the people and vehicles to leave visible, from the\npreview in `preview_job_id`."
+          },
+          "occupants": {
+            "type": "boolean",
+            "description": "With `people` or `faces`, also cover the windows of moving vehicles and\nthe space above a cycle, where a person is seldom detected."
+          },
+          "preview_job_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "A finished preview of this event. Needed with `keep`. Without `keep` it\nsaves looking at the recording again.",
+            "minimum": 0
+          },
+          "sound": {
+            "type": "boolean",
+            "description": "Keep the sound."
+          },
+          "style": {
+            "$ref": "#/components/schemas/CoverStyle"
+          }
+        },
+        "additionalProperties": false
+      },
+      "RedactionResult": {
+        "type": "object",
+        "description": "What was done to make a redacted copy. The job keeps it after the copy\nitself is gone.",
+        "required": [
+          "bytes",
+          "frames",
+          "seconds",
+          "frames_covered_in_part",
+          "frames_covered_whole",
+          "occupants_covered",
+          "sound",
+          "models"
+        ],
+        "properties": {
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "frames": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "frames_covered_in_part": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Frames with something covered. Privacy zones are not counted.",
+            "minimum": 0
+          },
+          "frames_covered_whole": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Frames covered whole, because no detector could look at them.",
+            "minimum": 0
+          },
+          "models": {
+            "type": "object",
+            "description": "By what they look for: `objects`, `faces`, `plates`.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/RedactionModel"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "notice": {
+            "type": "string",
+            "description": "What to tell whoever made the copy, before they hand it on."
+          },
+          "occupants_covered": {
+            "type": "boolean",
+            "description": "Whether the windows of moving vehicles and the space above cycles were\ncovered too."
+          },
+          "plates_covered_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`plate` or `vehicle` when plates were asked for."
+          },
+          "privacy_zones": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The monitor's privacy zones, all covered.",
+            "minimum": 0
+          },
+          "seconds": {
+            "type": "number",
+            "format": "double"
+          },
+          "sound": {
+            "type": "boolean",
+            "description": "Whether the copy has sound."
+          }
+        }
+      },
+      "RedactionTrack": {
+        "type": "object",
+        "description": "A person or vehicle, from one unbroken sighting. The same person can have\nmore than one number: where they were out of sight or passed someone else, a\nnew one starts.",
+        "required": [
+          "number",
+          "kind",
+          "from_seconds",
+          "to_seconds",
+          "frames"
+        ],
+        "properties": {
+          "frames": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The names of the pictures that show it."
+          },
+          "from_seconds": {
+            "type": "number",
+            "format": "double"
+          },
+          "kind": {
+            "type": "string",
+            "description": "`person`, `vehicle` or `cycle`."
+          },
+          "number": {
+            "type": "integer",
+            "format": "int32",
+            "description": "What `keep` takes.",
+            "minimum": 0
+          },
+          "to_seconds": {
+            "type": "number",
+            "format": "double"
+          }
+        }
       },
       "RefreshTokenRequest": {
         "type": "object",

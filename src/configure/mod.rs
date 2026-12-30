@@ -8,9 +8,9 @@ use crate::util::dir::get_project_root;
 
 use self::{
     daemon::DaemonConfig, db::DatabaseConfig, http::HttpClientConfig,
-    maintenance::MaintenanceConfig, retention::RetentionConfig, search::SearchConfig,
-    secret::SecretConfig, sentry::SentryConfig, server::ServerConfig, streaming::StreamingConfig,
-    synopsis::SynopsisConfig, web::WebConfig, zmnext::ZmNextConfig,
+    maintenance::MaintenanceConfig, redact::RedactConfig, retention::RetentionConfig,
+    search::SearchConfig, secret::SecretConfig, sentry::SentryConfig, server::ServerConfig,
+    streaming::StreamingConfig, synopsis::SynopsisConfig, web::WebConfig, zmnext::ZmNextConfig,
 };
 
 pub mod cluster;
@@ -19,6 +19,7 @@ pub mod db;
 pub mod env;
 pub mod http;
 pub mod maintenance;
+pub mod redact;
 pub mod retention;
 pub mod search;
 pub mod secret;
@@ -50,6 +51,9 @@ pub struct AppConfig {
     /// when the `[synopsis]` block is absent.
     #[serde(default)]
     pub synopsis: SynopsisConfig,
+    /// Redacted copies of recordings, made with zm-next.
+    #[serde(default)]
+    pub redact: RedactConfig,
     /// Natural-language / semantic event search. Off by default.
     #[serde(default)]
     pub search: SearchConfig,

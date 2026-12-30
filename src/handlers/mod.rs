@@ -26,6 +26,7 @@ pub mod montage_layouts;
 pub mod object_types;
 pub mod openapi;
 pub mod ptz;
+pub mod redactions;
 pub mod reports;
 pub mod server_stats;
 pub mod servers;

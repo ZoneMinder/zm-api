@@ -51,6 +51,7 @@ pub mod notifications;
 pub mod object_types;
 pub mod polygon;
 pub mod ptz;
+pub mod redact;
 pub mod reports;
 pub mod retention;
 pub mod role_permissions;
