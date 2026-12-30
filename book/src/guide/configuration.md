@@ -176,10 +176,34 @@ zm-api tells what a model is from the file, not the name, and gives the detector
 the picture size and confidence that suit it. A confidence set for the monitor or
 in its pipeline wins.
 
-On a server with no GPU, zm-next's `decode_detect` stage, which zm-api uses unless
-a monitor has a pipeline of its own, needs a build with OpenVINO. Without one, use
-a stored pipeline with `decode_ffmpeg` (`"output_format": "rgb24"`) and
-`detect_onnx` below it.
+#### Detection without a GPU
+
+When zm-api starts, it asks zm-next which hardware it was built for and looks
+for that hardware. Where there is none, or with `detect_hw` set to `"cpu"`, the
+detector runs on the processor. The log says so. Nothing has to be set.
+
+- The detector rests while nothing moves in the picture. While something moves,
+  it takes the newest picture each time it is ready. It uses one processor core
+  at most.
+- One 1080p camera at 25 pictures a second took about 10% of a core while nothing
+  moved and 115% while something did, on a Ryzen 7 9700X with YOLOX S. It looked
+  at about 10 pictures a second.
+- If the monitor has a second stream, the detector uses that one. It saves most
+  of the cost of decoding.
+- Detection zones and the analysis FPS limit have no effect here, because
+  zm-next's `detect_onnx` has neither. A parked car counts whenever something else
+  moves.
+- With a zm-next built for OpenVINO, `detect_hw = "openvino"` looks at more
+  pictures, but it takes every core it can get: on the same machine, up to 6 cores
+  for one camera.
+
+A stored pipeline that uses `decode_detect` finds nothing on such a server. Delete
+it, and the one zm-api makes there is a good start for a new one.
+
+Monitors with privacy zones use the same stages below the mask, on a GPU where
+there is one. So detection zones have no effect there either. Their recording is
+encoded again at the monitor's size, which takes about half a core more for 1080p. Set the
+monitor's width and height: without them it is recorded at 1920x1080.
 
 #### Sound models
 
@@ -188,7 +212,9 @@ otherwise. It names 527 sounds, so it always hears something. Beside such a
 model, a sound doesn't start a recording by itself. Add a `sound` rule to
 `analytics_rules` with the names that should. Such a rule needs a tracked object
 near in time to the sound. To record on every sound, set
-`zmnext.pipeline.trigger_types` yourself.
+`zmnext.pipeline.trigger_types` yourself. To record only what the rules name, and
+not each detection, set it to `["analytics"]`. Detections then still make events,
+but with no video.
 
 #### Vision providers
 

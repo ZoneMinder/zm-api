@@ -16,6 +16,9 @@ recognisable path forward.
 - The vision plugins take a `provider`. Their API keys are stored encrypted, and a
   stored key never goes to another provider.
 - Detectors fetched with zm-next's script can be used without registering them.
+- **Detection on zm-next works on a server without a GPU.** zm-api finds out
+  whether zm-next can use one and otherwise detects on the processor. A camera
+  takes about one core while something moves and a tenth of one while nothing does.
 
 ### Changed
 - **New installs no longer default to YOLO26.** zm-api takes D-FINE S on a GPU and
@@ -24,6 +27,9 @@ recognisable path forward.
 - A CED sound model listens to 2 seconds of sound every second, and its sounds no
   longer start a recording by themselves. Rules in `analytics_rules` do.
 - An older zm-next is not sent settings it doesn't have.
+
+### Fixed
+- Monitors with privacy zones detected nothing on zm-next, and recorded nothing.
 
 ## [3.0.0-alpha.4]
 
