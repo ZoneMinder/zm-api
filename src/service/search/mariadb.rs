@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, QueryResult, Statement, Value};
+use tracing::info;
 
 use super::store::{Embedding, EventPage, EventText, Filter, Hit, UpsertItem, VectorStore};
 use super::{SearchError, SearchResult};
@@ -300,13 +301,23 @@ impl VectorStore for MariaDbVectorStore {
                FULLTEXT INDEX ft_text (`text`),\
                INDEX idx_monitor_ts (monitor_id, ts),\
                INDEX idx_event (event_id)\
-             ) ENGINE=InnoDB",
+             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
             dim = self.dim
         );
-        self.db
-            .execute_raw(self.st(sql, vec![]))
-            .await
-            .map_err(store_err)?;
+        self.execute(sql, vec![]).await?;
+        // It used to have the character set of the database, often latin1, which
+        // can't hold every tag or description.
+        let sql = "SELECT COUNT(*) AS n FROM information_schema.COLUMNS \
+                   WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? \
+                   AND COLUMN_NAME = 'text' AND CHARACTER_SET_NAME <> 'utf8mb4'";
+        if self.number(sql.into(), vec![Value::from(TABLE)]).await? > 0 {
+            info!("event search: converting {TABLE} to utf8mb4");
+            self.execute(
+                format!("ALTER TABLE {TABLE} CONVERT TO CHARACTER SET utf8mb4"),
+                vec![],
+            )
+            .await?;
+        }
         // One that was there keeps the width it has, "vector(384)".
         let sql = "SELECT CAST(REGEXP_SUBSTR(COLUMN_TYPE, '[0-9]+') AS SIGNED) AS n \
                    FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() \

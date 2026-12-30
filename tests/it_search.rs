@@ -870,6 +870,49 @@ async fn cleaning_the_index_does_not_wait_for_events() {
     drop_rows(&db, first, last).await;
 }
 
+/// A database made with latin1 gave the table latin1 too.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn an_index_of_a_latin1_database_takes_any_text() {
+    let _guard = TABLE_LOCK.lock().await;
+    let db = get_test_db().await.expect("test db");
+    let Some(store) = vector_store(&db).await else {
+        return;
+    };
+    drop_rows(&db, 1_030_201, 1_030_202).await;
+    insert_events(&db, &[1_030_201, 1_030_202], 990_013).await;
+    let v = || vec![1.0, 0.0, 0.0, 0.0];
+    let mut before = item(1_030_201, v(), &["person"], "caf\u{e9}");
+    before.monitor_id = 990_013;
+    store.upsert(&[before]).await.unwrap();
+    db.execute_unprepared("ALTER TABLE zmnext_event_vectors CONVERT TO CHARACTER SET latin1")
+        .await
+        .unwrap();
+    store.ensure_schema().await.unwrap();
+    let mut after = item(1_030_202, v(), &["\u{95e8}"], "\u{95e8} \u{1f697}");
+    after.monitor_id = 990_013;
+    let written = store.upsert(&[after]).await;
+    if written.is_err() {
+        // Leave the table as the other tests expect it.
+        db.execute_unprepared("ALTER TABLE zmnext_event_vectors CONVERT TO CHARACTER SET utf8mb4")
+            .await
+            .unwrap();
+    }
+    written.expect("a text latin1 does not have");
+    assert_eq!(row(&db, 1_030_201).await.unwrap().0, "caf\u{e9}");
+    assert_eq!(
+        row(&db, 1_030_202).await.unwrap(),
+        ("\u{95e8} \u{1f697}".into(), "\u{95e8},".into())
+    );
+    let mine = Filter {
+        monitor_ids: vec![990_013],
+        ..Default::default()
+    };
+    let near = store.search(&Embedding(v()), &mine, 5).await.unwrap();
+    assert_eq!(near.len(), 2, "the vectors are still there");
+    drop_rows(&db, 1_030_201, 1_030_202).await;
+}
+
 /// Keeps what is indexed, on any database.
 #[derive(Default)]
 struct Indexed(Mutex<Vec<UpsertItem>>);
