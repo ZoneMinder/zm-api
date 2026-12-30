@@ -5,12 +5,13 @@
 //! to the monitor, changing needs **unrestricted** monitor access.
 
 use axum::extract::{Path, State};
+use axum::http::request::Parts;
 use axum::Json;
 use tracing::info;
 
 use crate::dto::request::vision::{MonitorVisionRequest, VisionSettingsRequest};
 use crate::dto::response::vision::{
-    MonitorVisionResponse, VisionSettingsResponse, VisionTestResponse,
+    MonitorVisionResponse, VisionReloadResponse, VisionSettingsResponse, VisionTestResponse,
 };
 use crate::error::{AppError, AppResponseError, AppResult};
 use crate::server::state::AppState;
@@ -53,8 +54,8 @@ pub async fn get_vision_settings(
     put,
     path = "/api/v3/zmnext/vision",
     description = "Replace who describes and reviews events. The key can be left out while the \
-        provider and the address stay the same. Running workers of this server get the change \
-        within seconds.",
+        provider and the address stay the same. Running workers of every server get the \
+        change within seconds, and `problems` names a server that couldn't be told.",
     request_body(content = VisionSettingsRequest, content_type = "application/json"),
     responses(
         (status = 200, description = "Saved", body = VisionSettingsResponse),
@@ -69,18 +70,23 @@ pub async fn get_vision_settings(
 pub async fn put_vision_settings(
     State(state): State<AppState>,
     scope: MonitorScope,
+    caller: Parts,
     Json(body): Json<serde_json::Value>,
 ) -> AppResult<Json<VisionSettingsResponse>> {
     let request = read(body)?;
     info!("Replacing the vision provider.");
-    Ok(Json(service::replace(&state, request, &scope).await?))
+    Ok(Json(
+        service::replace(&state, request, &scope, &caller).await?,
+    ))
 }
 
 #[utoipa::path(
     delete,
     path = "/api/v3/zmnext/vision",
     description = "Remove who describes and reviews events, and the key. The monitors keep their \
-        switches, which do nothing until somebody is set again.",
+        switches, which do nothing until somebody is set again. Running workers of every \
+        server stop using it within seconds, and `problems` names a server that couldn't be \
+        told.",
     responses(
         (status = 200, description = "Removed", body = VisionSettingsResponse),
         (status = 401, description = "Unauthorized", body = AppResponseError),
@@ -93,9 +99,31 @@ pub async fn put_vision_settings(
 pub async fn delete_vision_settings(
     State(state): State<AppState>,
     scope: MonitorScope,
+    caller: Parts,
 ) -> AppResult<Json<VisionSettingsResponse>> {
     info!("Removing the vision provider.");
-    Ok(Json(service::delete(&state, &scope).await?))
+    Ok(Json(service::delete(&state, &scope, &caller).await?))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v3/zmnext/vision/reload",
+    description = "Give the workers of this server the saved setting. The server that saved it \
+        asks the others for this by itself.",
+    responses(
+        (status = 200, description = "They get it within seconds", body = VisionReloadResponse),
+        (status = 401, description = "Unauthorized", body = AppResponseError),
+        (status = 403, description = "Forbidden", body = AppResponseError),
+        (status = 500, description = "Internal server error", body = AppResponseError)
+    ),
+    security(("jwt" = [])),
+    tag = "System"
+)]
+pub async fn reload_vision_settings(
+    State(state): State<AppState>,
+) -> AppResult<Json<VisionReloadResponse>> {
+    let workers = service::tell_workers(&state).await?;
+    Ok(Json(VisionReloadResponse { workers }))
 }
 
 #[utoipa::path(

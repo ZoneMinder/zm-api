@@ -14,8 +14,9 @@ recognisable path forward.
   network or a company you have a key for. Then switch either on for a monitor with
   `PUT /api/v3/monitors/{id}/vision`. Both are off by default. The answer says
   whether the pictures leave your network, and `POST /api/v3/zmnext/vision/test`
-  tries a setting with a picture zm-api draws. Monitors with a stored pipeline stay
-  as they are. See
+  tries a setting with a picture zm-api draws. A change reaches the cameras of every
+  server that shares the database, and the answer names a server that couldn't be
+  told. Monitors with a stored pipeline stay as they are. See
   [Configuration](https://zoneminder.github.io/zm-api/guide/configuration.html#event-descriptions-and-review).
 - **`confirm_looks` in a monitor's detection settings** says in how many pictures
   something must be found before it raises an alarm or starts a recording. The

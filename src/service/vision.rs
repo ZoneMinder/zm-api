@@ -1,6 +1,11 @@
 //! Service for who describes and reviews events ([`crate::service::zmnext::vision`])
 //! and for the switches of a monitor.
 
+use std::net::SocketAddr;
+
+use axum::extract::ConnectInfo;
+use axum::http::request::Parts;
+use axum::http::Method;
 use serde_json::json;
 
 use super::monitor_acl::MonitorScope;
@@ -8,7 +13,10 @@ use super::monitor_detection::{in_use, visible, worker};
 use super::monitor_pipeline::{
     apply_to_worker, available, invalid_pipeline, refresh_soon, reload_worker, WorkerApply,
 };
+use crate::cluster::system::fan_out;
+use crate::cluster::{owner, Owner};
 use crate::dto::request::vision::{MonitorVisionRequest, VisionSettingsRequest};
+use crate::dto::response::daemon::ServerResult;
 use crate::dto::response::vision::*;
 use crate::entity::sea_orm_active_enums::Analysing;
 use crate::entity::{monitors, zmnext_vision_monitor, zmnext_vision_provider};
@@ -19,6 +27,12 @@ use crate::service::zmnext::control::PathError;
 use crate::service::zmnext::vision::{self, Choice, Setting, Wanted};
 use crate::service::zmnext::{installed, secrets, vision_test};
 use crate::util::authz::Level;
+
+/// The saved provider, `None` when there is none.
+pub type Row = Option<zmnext_vision_provider::Model>;
+
+/// Where a server takes a setting that another one saved.
+const RELOAD: &str = "/api/v3/zmnext/vision/reload";
 
 fn key_file(state: &AppState) -> &std::path::Path {
     &state.config.zmnext.secrets.key_file
@@ -98,6 +112,7 @@ pub async fn get(state: &AppState, scope: &MonitorScope) -> AppResult<VisionSett
             cameras_on_hidden,
             problems: Vec::new(),
             providers: providers(),
+            servers: Vec::new(),
         });
     };
     let both = Wanted {
@@ -119,6 +134,7 @@ pub async fn get(state: &AppState, scope: &MonitorScope) -> AppResult<VisionSett
         cameras_on_hidden,
         problems,
         providers: providers(),
+        servers: Vec::new(),
     })
 }
 
@@ -176,6 +192,7 @@ pub async fn replace(
     state: &AppState,
     request: VisionSettingsRequest,
     scope: &MonitorScope,
+    caller: &Parts,
 ) -> AppResult<VisionSettingsResponse> {
     let stored = repo::provider(state.db()).await?;
     let old = stored
@@ -198,24 +215,127 @@ pub async fn replace(
         updated_at: crate::util::time::db_datetime(crate::util::time::utc_now()),
     };
     repo::save_provider(state.db(), row).await?;
-    tell_workers(state).await?;
-    get(state, scope).await
+    changed(state, scope, caller).await
 }
 
 /// Remove who looks at the pictures, and the key.
-pub async fn delete(state: &AppState, scope: &MonitorScope) -> AppResult<VisionSettingsResponse> {
+pub async fn delete(
+    state: &AppState,
+    scope: &MonitorScope,
+    caller: &Parts,
+) -> AppResult<VisionSettingsResponse> {
     repo::delete_provider(state.db()).await?;
-    tell_workers(state).await?;
-    get(state, scope).await
+    changed(state, scope, caller).await
 }
 
-/// Give the workers of this server the new setting, in the background. Another
-/// server's take it when they start.
-async fn tell_workers(state: &AppState) -> AppResult<()> {
-    for monitor_id in repo::monitors_using_it(state.db()).await? {
-        if in_use(state, monitor_id).await? {
+/// Give every worker the new setting: this server's, and through the other servers
+/// theirs. The answer says which of those couldn't be told.
+async fn changed(
+    state: &AppState,
+    scope: &MonitorScope,
+    caller: &Parts,
+) -> AppResult<VisionSettingsResponse> {
+    let (here, others) = tokio::join!(tell_workers(state), tell_servers(state, caller));
+    here?;
+    let (servers, missed) = others?;
+    let mut answer = get(state, scope).await?;
+    answer.servers = servers;
+    answer.problems.extend(missed);
+    Ok(answer)
+}
+
+/// Give the workers of this server the setting, in the background, and say how many
+/// that are.
+pub async fn tell_workers(state: &AppState) -> AppResult<u32> {
+    *state.vision_seen.lock().await = Some(repo::provider(state.db()).await?);
+    let mut workers = 0;
+    for (monitor_id, server) in cameras(state).await? {
+        if server.is_none() {
             refresh_soon(state, monitor_id, "event descriptions");
+            workers += 1;
         }
+    }
+    Ok(workers)
+}
+
+/// The monitors whose pipelines have the setting in them, with the server that runs
+/// each if that is another one.
+async fn cameras(state: &AppState) -> AppResult<Vec<(u32, Option<u32>)>> {
+    let switched = repo::monitors_using_it(state.db()).await?;
+    let mut cameras = Vec::new();
+    for (monitor_id, server) in crate::repo::monitors::servers_of(state.db(), &switched).await? {
+        if in_use(state, monitor_id).await? {
+            let elsewhere = match owner(state.cluster.this_server(), server) {
+                Owner::Here => None,
+                Owner::Peer(id) => Some(id),
+            };
+            cameras.push((monitor_id, elsewhere));
+        }
+    }
+    Ok(cameras)
+}
+
+/// Tell the other servers to do the same. What each said, and a problem for each that
+/// has cameras with the old setting now.
+async fn tell_servers(
+    state: &AppState,
+    caller: &Parts,
+) -> AppResult<(Vec<ServerResult>, Vec<String>)> {
+    let connect = caller.extensions.get::<ConnectInfo<SocketAddr>>();
+    let told = fan_out(
+        state,
+        &Method::POST,
+        RELOAD,
+        &caller.headers,
+        connect.copied(),
+        &Default::default(),
+    )
+    .await?;
+    let with_cameras: std::collections::BTreeSet<u32> = cameras(state)
+        .await?
+        .into_iter()
+        .filter_map(|(_, server)| server)
+        .collect();
+    let members = state.cluster.other_servers(state.db()).await?;
+    let missed = with_cameras.into_iter().filter_map(|id| {
+        let answer = told.iter().find(|r| r.server_id == Some(id));
+        if answer.is_some_and(|r| r.ok) {
+            return None;
+        }
+        let why = answer.and_then(|r| r.error.as_deref());
+        let why = why.unwrap_or("the servers don't pass requests on ([cluster].enabled)");
+        let name = members.iter().find(|m| m.id == id).map(|m| m.name.as_str());
+        Some(format!(
+            "The cameras of server {id} ({}) go on with the old setting for now: {why}. That \
+             server looks for a new one every minute while its zm-api runs.",
+            name.unwrap_or("not in Servers")
+        ))
+    });
+    let missed = missed.collect();
+    Ok((told, missed))
+}
+
+/// Look at the setting every minute: another server may have changed it and not have
+/// reached this one.
+pub async fn watch(state: AppState) {
+    let mut every = tokio::time::interval(std::time::Duration::from_secs(60));
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        every.tick().await;
+        if let Err(e) = look_again(&state).await {
+            tracing::warn!("couldn't look at who describes events: {e}");
+        }
+    }
+}
+
+/// Give this server's workers the setting if it isn't the one they were given last.
+pub async fn look_again(state: &AppState) -> AppResult<()> {
+    let now = repo::provider(state.db()).await?;
+    let mut seen = state.vision_seen.lock().await;
+    let old = seen.replace(now.clone());
+    drop(seen);
+    if old.is_some_and(|old| old != now) {
+        tell_workers(state).await?;
     }
     Ok(())
 }

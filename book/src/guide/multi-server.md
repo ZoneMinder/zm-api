@@ -110,6 +110,8 @@ On an install with one server, `all` answers with a single entry whose `server_i
 
 `POST /api/v3/system/state` changes monitor rows for every server in the shared database, so it reaches every server's daemons without a `server_id`. This server writes the rows once, then tells each other server to restart the daemons of its own monitors that the state names. It sends `{"state_name": ..., "daemons_only": true}`, which restarts daemons and writes nothing, so sending it twice is harmless. The response keeps its usual fields for this server and adds `servers`, one entry per other server in the same shape as above. A server that cannot be reached does not undo the change: its entry says `ok: false`, and its daemons pick up the new state at their next restart.
 
+`PUT` and `DELETE /api/v3/zmnext/vision` do the same for who describes and reviews events. The server that takes the change tells the others with `POST /api/v3/zmnext/vision/reload`, and `problems` in the answer names a server that has cameras using the setting and couldn't be told.
+
 Run states are not aimed at one server. `server_id=all` is the same as leaving it out, and a server's number answers 400.
 
 ## Live sessions and sources

@@ -100,6 +100,10 @@ pub fn add_vision_routes(router: Router<AppState>) -> Router<AppState> {
             "/api/v3/zmnext/vision/test",
             axum::routing::post(vision::test_vision_settings),
         )
+        .route(
+            "/api/v3/zmnext/vision/reload",
+            axum::routing::post(vision::reload_vision_settings),
+        )
         .layer(middleware::from_fn(auth_middleware));
     router.merge(protected)
 }
