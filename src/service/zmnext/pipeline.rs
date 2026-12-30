@@ -327,8 +327,10 @@ pub fn generate_pipeline(
     // Privacy zones can't be masked on a passthrough recording (store records the
     // compressed capture). When any are present, switch to a transcode topology so
     // the mask reaches detection, live, AND the stored clip.
-    let privacy = privacy_regions(zones);
-    if !privacy.regions.is_empty() {
+    let Ok(privacy) = privacy_regions(zones) else {
+        return capture_only(monitor_id, source_url, username, password, cfg);
+    };
+    if !privacy.is_empty() {
         return build_privacy_transcode_pipeline(
             monitor_id,
             source_url,
@@ -337,6 +339,7 @@ pub fn generate_pipeline(
             cfg,
             mode,
             events_root,
+            zones,
             privacy,
             analysis,
         );
@@ -362,7 +365,7 @@ pub fn generate_pipeline(
     // would record whatever that stage is fed (the low-res substream).
     let mut capture_children = Vec::new();
     if analysis != Analysis::Off && cfg.software_detect {
-        capture_children.push(software_detector(cfg, None));
+        capture_children.push(software_detector(cfg, zones, None));
     } else if analysis != Analysis::Off {
         capture_children.push(json!({
             "id": "detect",
@@ -450,16 +453,17 @@ fn synopsis_nodes(monitor_id: u32) -> [Value; 2] {
 /// `review_export` takes only what a `tracker` has given a number. One model does
 /// both, as in zm-next's `pipelines/synopsis_smoke.template.json`, since a second
 /// detector would double the work. It always runs on the processor, so it gets the
-/// gate of [`software_detector`] above it, which keeps it idle on a still picture.
-/// A pipeline of any other shape is left alone, and then this gives `false`.
+/// gate of [`software_detector`] above it, which keeps it idle on a still picture,
+/// and the detector's zones. A pipeline of any other shape is left alone, and then this gives `false`.
 ///
 /// `model` is the model as `doc` takes it, a path or a `{"$model": name}`.
 pub fn outline_objects(
     doc: &mut Value,
     outliner: &super::detection::Outliner,
     model: Value,
+    cfg: &PipelineConfig,
 ) -> bool {
-    fn stages(nodes: &mut Vec<Value>, outliner: &super::detection::Outliner, model: Value) -> bool {
+    let stages = |nodes: &mut Vec<Value>| {
         let detects = |n: &Value| n["kind"] == "decode_detect" || is_detectors_decoder(n);
         let Some(at) = nodes.iter().position(detects) else {
             return false;
@@ -476,7 +480,7 @@ pub fn outline_objects(
             None => cfg_value(detector, "roi_motion"),
         };
         let gated = gated.cloned().unwrap_or(json!(true));
-        let mut cfg = json!({
+        let mut seg = json!({
             "model_path": model,
             // The mask rides in the detection event the tracker passes on.
             "event_type": "detection",
@@ -487,24 +491,24 @@ pub fn outline_objects(
             "conf_threshold": outliner.conf_threshold,
         });
         if let Some(side) = outliner.info.input_size {
-            cfg["input_size"] = json!(side);
+            seg["input_size"] = json!(side);
         }
         if let Some(names) = &outliner.info.class_names {
-            cfg["class_names"] = json!(names);
+            seg["class_names"] = json!(names);
         }
         if let Some(classes) = cfg_value(detector, "class_filter").filter(|_| outliner.same_classes)
         {
-            cfg["class_filter"] = classes.clone();
+            seg["class_filter"] = classes.clone();
         }
-        let stage = json!({
-            "id": DETECTOR_GATE,
-            "kind": "motion_gate",
-            "cfg": { "gate": gated },
-            "queue_depth": 2,
-            "children": [{
+        if let Some(zones) = cfg_value(detector, "zones") {
+            seg["zones"] = zones.clone();
+        }
+        let mut stage = detector_gate(
+            cfg,
+            json!({
                 "id": detector["id"],
                 "kind": "detect_seg",
-                "cfg": cfg,
+                "cfg": seg,
                 "queue_depth": 1,
                 "children": [{
                     "id": "track",
@@ -512,15 +516,16 @@ pub fn outline_objects(
                     "cfg": { "iou_threshold": 0.3, "max_age": 30, "min_hits": 3 },
                     "queue_depth": 2,
                 }],
-            }],
-        });
+            }),
+        );
+        set_cfg(&mut stage, "gate", gated);
         let Some(children) = nodes[review]["children"].as_array_mut() else {
             return false;
         };
         children.insert(0, stage);
         nodes.remove(at);
         true
-    }
+    };
 
     let capture = doc["plugins"][0]["kind"] == "capture_rtsp_multi";
     let nodes = if capture {
@@ -528,9 +533,7 @@ pub fn outline_objects(
     } else {
         doc.get_mut("plugins")
     };
-    nodes
-        .and_then(Value::as_array_mut)
-        .is_some_and(|nodes| stages(nodes, outliner, model))
+    nodes.and_then(Value::as_array_mut).is_some_and(stages)
 }
 
 /// Whether a monitor's zones keep any part of the picture from raising an
@@ -771,10 +774,12 @@ pub fn default_processing_graph(cfg: &PipelineConfig, analysis: Analysis) -> Val
         })
         .unwrap_or_default();
     // Leaving the model out means the configured one, and a graph names models
-    // by their registered names, never by path.
+    // by their registered names, never by path. What suits the model goes too.
     fn without_model(node: &mut Value) {
         if let Some(cfg) = node.get_mut("cfg").and_then(Value::as_object_mut) {
-            cfg.remove("model_path");
+            for key in ["model_path", "input_size", "conf_threshold"] {
+                cfg.remove(key);
+            }
         }
         let children = node.get_mut("children").and_then(Value::as_array_mut);
         children.into_iter().flatten().for_each(without_model);
@@ -812,7 +817,12 @@ pub fn monitor_processing_graph(
     set_detection(&mut graph, &settings);
     if let Some(outliner) = &detection.outliner {
         // Off when the monitor analyses nothing: then there is no detector either.
-        let _ = outline_objects(&mut graph, outliner, json!({ "$model": outliner.name }));
+        let _ = outline_objects(
+            &mut graph,
+            outliner,
+            json!({ "$model": outliner.name }),
+            cfg,
+        );
     }
     graph
 }
@@ -842,16 +852,20 @@ pub fn compose_pipeline(
     events_root: &Path,
 ) -> Option<Value> {
     let mut nodes: Vec<Value> = graph_doc.get("plugins")?.as_array()?.clone();
+    let Ok(privacy) = privacy_regions(zones) else {
+        let doc = capture_only(monitor_id, source_url, username, password, cfg);
+        return Some(doc);
+    };
 
     let given = MonitorZones {
         detect: detect_zones(zones),
         rows: zones_plugin_rows(zones),
-        privacy: privacy_regions(zones),
+        privacy,
     };
     for node in &mut nodes {
         inject_zone_config(node, &given);
     }
-    if !given.privacy.regions.is_empty() && !nodes.iter().any(|n| has_kind(n, "privacy_mask")) {
+    if !given.privacy.is_empty() && !nodes.iter().any(|n| has_kind(n, "privacy_mask")) {
         tracing::error!(
             "monitor {monitor_id} has privacy zones, but its stored pipeline has no \
              privacy_mask: they are recorded and shown unmasked"
@@ -879,18 +893,40 @@ fn names_every_sound(node: &Value) -> bool {
             .is_some_and(|nodes| nodes.iter().any(names_every_sound))
 }
 
-/// What the recorder records on beside a stage that names every sound. Such a
-/// stage always hears something, a passing car or a breeze, so the sounds don't
-/// count by themselves. An `analytics_rules` rule says which ones do. Unless
-/// the configuration says otherwise.
-fn sound_triggers(cfg: &PipelineConfig) -> Vec<String> {
-    let mut types = cfg.trigger_types.clone();
-    if types == PipelineConfig::default().trigger_types {
-        for kind in types.iter_mut().filter(|kind| *kind == "audio_event") {
-            *kind = "analytics".into();
-        }
+/// Whether `node`, or a stage below it, has an `analytics_rules` rule for sounds.
+fn has_sound_rule(node: &Value) -> bool {
+    any_node(node, &|node| {
+        let rules = cfg_value(node, "rules").and_then(Value::as_array);
+        node["kind"] == "analytics_rules"
+            && rules.is_some_and(|rules| rules.iter().any(|rule| rule["type"] == "sound"))
+    })
+}
+
+/// Record on the sounds a rule names, not on every sound. A model that names
+/// AudioSet's sounds always hears something, a passing car or a breeze, so beside
+/// a `sound` rule the sounds don't count by themselves, unless the configuration
+/// says otherwise. Without such a rule they are what a recording starts on, so
+/// this comes once the rules a worker doesn't know are left out.
+pub fn let_rules_pick_sounds(doc: &mut Value, cfg: &PipelineConfig) {
+    let node = &mut doc["plugins"][0];
+    if cfg.trigger_types != PipelineConfig::default().trigger_types
+        || !names_every_sound(node)
+        || !has_sound_rule(node)
+    {
+        return;
     }
-    types
+    fn swap(node: &mut Value) {
+        if node["kind"] == "store" {
+            let types = node.pointer_mut("/cfg/trigger_types");
+            let types = types.and_then(Value::as_array_mut).into_iter().flatten();
+            for kind in types.filter(|kind| *kind == "audio_event") {
+                *kind = json!("analytics");
+            }
+        }
+        let children = node.get_mut("children").and_then(Value::as_array_mut);
+        children.into_iter().flatten().for_each(swap);
+    }
+    swap(node);
 }
 
 /// The id of the `motion_gate` zm-api puts above its own detector, and how it
@@ -921,6 +957,16 @@ fn first_node<'a>(node: &'a Value, test: &dyn Fn(&Value) -> bool) -> Option<&'a 
 /// Whether `node`, or a stage below it, passes `test`.
 fn any_node(node: &Value, test: &dyn Fn(&Value) -> bool) -> bool {
     first_node(node, test).is_some()
+}
+
+/// Whether a recording starts on what a detector finds. Movement the detector
+/// finds nothing in then counts for nothing. Somebody who records on motion and
+/// not on detections still gets that from the detector's gate.
+fn detector_decides(cfg: &PipelineConfig) -> bool {
+    let detections = ["detection", "tracked_detection"];
+    cfg.trigger_types
+        .iter()
+        .any(|kind| detections.contains(&kind.as_str()))
 }
 
 /// Whether nothing reports motion but zm-api's own stages, for reasons of their
@@ -958,12 +1004,8 @@ fn build_store_node(
         store_cfg["pre_roll_sec"] = json!(cfg.pre_roll_sec);
         store_cfg["post_roll_sec"] = json!(cfg.post_roll_sec);
         store_cfg["max_buffer_sec"] = json!(cfg.max_buffer_sec);
-        let mut types = if nodes.iter().any(names_every_sound) {
-            sound_triggers(cfg)
-        } else {
-            cfg.trigger_types.clone()
-        };
-        if only_own_stages_move(nodes) {
+        let mut types = cfg.trigger_types.clone();
+        if detector_decides(cfg) && only_own_stages_move(nodes) {
             types.retain(|kind| kind != "motion");
         }
         store_cfg["trigger_types"] = json!(types);
@@ -993,6 +1035,20 @@ fn build_capture_node(
         "cfg": { "streams": [stream] },
         "children": children,
     })
+}
+
+/// The pipeline of a monitor with a privacy zone that can't be placed
+/// ([`privacy_regions`]): nothing looks at its pictures or keeps them.
+fn capture_only(
+    monitor_id: u32,
+    source_url: &str,
+    username: &str,
+    password: &str,
+    cfg: &PipelineConfig,
+) -> Value {
+    let transport = &cfg.rtsp_transport;
+    let capture = build_capture_node(source_url, username, password, transport, vec![]);
+    pipeline_doc(monitor_id, capture)
 }
 
 /// The monitor's `Path`: recorded, and what the worker's socket carries.
@@ -1105,12 +1161,13 @@ struct MonitorZones {
     detect: Vec<Value>,
     /// The `zones` plugin's rows.
     rows: Vec<Value>,
-    privacy: PrivacyMask,
+    /// `privacy_mask`'s `regions`, in percent.
+    privacy: Vec<Value>,
 }
 
 /// Recursively inject ZM zone config into the graph: detection zones into any
-/// `zones` node and any `decode_detect` node without zones of its own, and
-/// `Privacy` regions into any `privacy_mask` node, with the `units` they are in.
+/// `zones` node, any `decode_detect` node without zones of its own and zm-api's own
+/// detectors ([`detector_gate`]), and `Privacy` regions into any `privacy_mask` node, with the `units` they are in.
 fn inject_zone_config(node: &mut Value, given: &MonitorZones) {
     match node.get("kind").and_then(Value::as_str) {
         Some("zones") if !given.rows.is_empty() => {
@@ -1120,11 +1177,20 @@ fn inject_zone_config(node: &mut Value, given: &MonitorZones) {
         Some("decode_detect") if !given.detect.is_empty() && cfg_value(node, "zones").is_none() => {
             set_cfg(node, "zones", json!(given.detect));
         }
-        Some("privacy_mask") if !given.privacy.regions.is_empty() => {
-            set_cfg(node, "regions", json!(given.privacy.regions));
+        Some("motion_gate") if is_detector_gate(node) && !given.detect.is_empty() => {
+            let children = node.get_mut("children").and_then(Value::as_array_mut);
+            for child in children.into_iter().flatten() {
+                let detects = child["kind"] == "detect_onnx" || child["kind"] == "detect_seg";
+                if detects && cfg_value(child, "zones").is_none() {
+                    set_cfg(child, "zones", json!(given.detect));
+                }
+            }
+        }
+        Some("privacy_mask") if !given.privacy.is_empty() => {
+            set_cfg(node, "regions", json!(given.privacy));
             // The regions are ours, so their units are too: a stored `units`
             // that disagrees would put the mask in the wrong place.
-            set_cfg(node, "units", json!(given.privacy.units()));
+            set_cfg(node, "units", json!("percent"));
         }
         _ => {}
     }
@@ -1322,78 +1388,39 @@ fn detect_zones(zones: &[ZoneSpec]) -> Vec<Value> {
     translate_zones(&as_percent)
 }
 
-/// The regions a `privacy_mask` node blacks out, and the units they are in.
-/// The plugin takes one `units` for all its regions.
-#[derive(Debug, Clone, PartialEq)]
-struct PrivacyMask {
-    regions: Vec<Value>,
-    percent: bool,
-}
-
-impl PrivacyMask {
-    fn units(&self) -> &'static str {
-        if self.percent {
-            "percent"
-        } else {
-            "pixels"
-        }
-    }
-}
-
-/// Turn `Privacy` [`ZoneSpec`]s into `privacy_mask` regions (each a polygon of
-/// `[x,y]` points), dropping any whose polygon fails to parse.
+/// Turn `Privacy` [`ZoneSpec`]s into `privacy_mask` regions, each a polygon of
+/// `[x, y]` points in percent. The plugin scales those to the frame it is fed, so
+/// the mask stays in place when that frame is not the monitor's size (#321).
 ///
-/// The regions go out in percent when every privacy zone has a percent form.
-/// The plugin scales percent to the frame it is fed, so the mask stays in
-/// place when that frame is not the monitor's size, and a frame of another
-/// size is no longer blacked out whole (#321). Pixels are the fallback, for a
-/// pixel zone on a monitor with no size.
-fn privacy_regions(zones: &[ZoneSpec]) -> PrivacyMask {
-    let privacy: Vec<&ZoneSpec> = zones.iter().filter(|z| z.zm_type == "Privacy").collect();
-    let percent = !privacy.is_empty() && privacy.iter().all(|z| z.percent_coords.is_some());
-    let regions = privacy
-        .into_iter()
-        .filter_map(|z| {
-            let coords = match &z.percent_coords {
-                Some(coords) if percent => coords,
-                _ if z.percent => {
-                    // A percent polygon read as pixels would mask the wrong
-                    // corner of the frame.
-                    tracing::error!(
-                        "privacy zone {:?} is in percent, another is in pixels, and the monitor \
-                         has no frame size; it is not masked. Set the monitor's width and height",
-                        z.name
-                    );
-                    return None;
-                }
-                _ => &z.coords,
-            };
-            let points = parse_coords(coords);
-            if points.is_empty() {
-                return None;
-            }
-            Some(Value::Array(points.into_iter().map(point_json).collect()))
+/// `Err` names a zone whose place in the picture isn't known: one in pixels on a
+/// monitor with no size, or one with points that can't be read. Leaving that one
+/// out would show what it hides.
+pub fn privacy_regions(zones: &[ZoneSpec]) -> Result<Vec<Value>, String> {
+    zones
+        .iter()
+        .filter(|z| z.zm_type == "Privacy")
+        .map(|z| {
+            let coords = z.percent_coords.as_deref();
+            let points = coords.and_then(crate::service::polygon::parse_coords);
+            let points = points.ok_or_else(|| z.name.clone())?;
+            Ok(points.iter().map(|p| point_json([p.x, p.y])).collect())
         })
-        .collect();
-    PrivacyMask { regions, percent }
+        .collect()
 }
 
 /// The privacy zones in percent of the picture, for a copy of a recording.
 /// `None` when one of them can't be placed: the copy would show what it hides.
 pub fn privacy_percent(zones: &[zones::Model], width: u32, height: u32) -> Option<Vec<Value>> {
-    let specs = zone_specs_from_models(zones, width, height);
-    let wanted = specs.iter().filter(|z| z.zm_type == "Privacy").count();
-    let mask = privacy_regions(&specs);
-    (wanted == 0 || (mask.percent && mask.regions.len() == wanted)).then_some(mask.regions)
+    privacy_regions(&zone_specs_from_models(zones, width, height)).ok()
 }
 
 /// Build a `privacy_mask` node (PROCESS plugin on decoded frames) that blacks out
 /// the given regions, with `children` hung beneath it.
-fn build_privacy_mask_node(privacy: PrivacyMask, children: Vec<Value>) -> Value {
+fn build_privacy_mask_node(privacy: Vec<Value>, children: Vec<Value>) -> Value {
     json!({
         "id": "privacy",
         "kind": "privacy_mask",
-        "cfg": { "mode": "black", "units": privacy.units(), "regions": privacy.regions },
+        "cfg": { "mode": "black", "units": "percent", "regions": privacy },
         "queue_depth": 4,
         "children": children,
     })
@@ -1419,7 +1446,7 @@ pub fn detector_hardware(cfg: &PipelineConfig) -> Value {
         hw if cfg.software_detect && hw != "openvino" => "cpu",
         hw => hw,
     };
-    let gpu_works = || crate::configure::zmnext::nvidia_gpu_works(0);
+    let gpu_works = crate::configure::zmnext::nvidia_gpu_works;
     let mut out = json!({ "ep": execution_provider(hw, gpu_works) });
     if cfg.software_detect && hw == "openvino" {
         out["openvino_device"] = json!("CPU");
@@ -1427,29 +1454,55 @@ pub fn detector_hardware(cfg: &PipelineConfig) -> Value {
     out
 }
 
-/// The detector as stages of its own, where `decode_detect` can't be used:
-/// `decode_ffmpeg → (privacy_mask →) motion_gate → detect_onnx`. The gate keeps
-/// the detector idle on a still picture. While something moves, the detector
-/// takes the newest picture each time it is ready and the rest are dropped. On a
-/// processor it has one thread, so a camera never takes much more than one core.
-/// OpenVINO looks at more pictures there, but on every core, and zm-next can't
-/// limit it, so that is only for who asks for it with `detect_hw`.
-/// [`fill_monitor_frame`] sets the size of the pictures.
-fn software_detector(cfg: &PipelineConfig, privacy: Option<PrivacyMask>) -> Value {
-    let mut detect_cfg = detector_hardware(cfg);
-    detect_cfg["model_path"] = json!(cfg.model_path.to_string_lossy());
-    let gate = json!({
+/// The gate above a detector on the processor, which keeps `detector` idle on a
+/// still picture. It compares with the picture of some seconds ago as well, and
+/// lets one through now and then, so that somebody who is far away or slow is
+/// seen. A zm-next without those settings runs without them ([`super::fit`]).
+fn detector_gate(cfg: &PipelineConfig, detector: Value) -> Value {
+    json!({
         "id": DETECTOR_GATE,
         "kind": "motion_gate",
-        "cfg": { "gate": true },
+        "cfg": {
+            "gate": true,
+            "background_seconds": 2,
+            "probe_interval": 5,
+            "motion_events": !detector_decides(cfg),
+        },
         "queue_depth": 2,
-        "children": [{
+        "children": [detector],
+    })
+}
+
+/// The detector as stages of its own, where `decode_detect` can't be used:
+/// `decode_ffmpeg → (privacy_mask →) motion_gate → detect_onnx`
+/// ([`detector_gate`]). While something moves, the detector takes the newest
+/// picture each time it is ready and the rest are dropped. On a
+/// processor it has one thread, so a camera never takes much more than one core.
+/// OpenVINO looks at more pictures there, but on every core, and zm-next can't
+/// limit it, so that is only for who asks for it with `detect_hw`. Recording goes
+/// before detecting when the processor can't do both.
+/// [`fill_monitor_frame`] sets the size of the pictures.
+fn software_detector(
+    cfg: &PipelineConfig,
+    zones: &[ZoneSpec],
+    privacy: Option<Vec<Value>>,
+) -> Value {
+    let mut detect_cfg = detector_hardware(cfg);
+    detect_cfg["model_path"] = json!(cfg.model_path.to_string_lossy());
+    detect_cfg["low_priority"] = json!(true);
+    let zones = detect_zones(zones);
+    if !zones.is_empty() {
+        detect_cfg["zones"] = json!(zones);
+    }
+    let gate = detector_gate(
+        cfg,
+        json!({
             "id": "detect",
             "kind": "detect_onnx",
             "cfg": detect_cfg,
             "queue_depth": 1,
-        }],
-    });
+        }),
+    );
     json!({
         "id": "decode_detector",
         "kind": "decode_ffmpeg",
@@ -1476,21 +1529,13 @@ fn build_privacy_transcode_pipeline(
     cfg: &PipelineConfig,
     mode: StoreMode,
     events_root: &Path,
-    privacy: PrivacyMask,
+    zones: &[ZoneSpec],
+    privacy: Vec<Value>,
     analysis: Analysis,
 ) -> Value {
     let mut children = Vec::new();
     if analysis != Analysis::Off {
-        // The detector's pictures are not of the camera's size, so pixels of the
-        // camera's picture would mask the wrong part of them.
-        if privacy.percent {
-            children.push(software_detector(cfg, Some(privacy.clone())));
-        } else {
-            tracing::error!(
-                "monitor {monitor_id} detects nothing: its privacy zones are in pixels and the \
-                 size of its picture isn't known. Set the monitor's width and height"
-            );
-        }
+        children.push(software_detector(cfg, zones, Some(privacy.clone())));
     }
     if mode.records() {
         let mut store = build_store_node(monitor_id, cfg, mode, events_root, &children);
@@ -1559,7 +1604,7 @@ fn mqtt_host_port(url: Option<&str>) -> Option<(String, u16)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::entity::sea_orm_active_enums::CheckMethod;
     use crate::service::zmnext::detection::Outliner;
@@ -1756,6 +1801,63 @@ mod tests {
         assert_eq!(types(&stored(&graph)), json!(test_cfg().trigger_types));
     }
 
+    /// The store takes an empty list for its own, which has everything in it.
+    #[test]
+    fn who_records_on_motion_alone_still_does() {
+        for asked in [vec!["motion"], vec!["motion", "audio_event"]] {
+            let cfg = PipelineConfig {
+                trigger_types: asked.iter().map(|t| t.to_string()).collect(),
+                ..on_processor()
+            };
+            let doc = made(&cfg, &[], Analysis::Detect);
+            let store = find(&doc, "store").unwrap();
+            assert_eq!(store["cfg"]["trigger_types"], json!(asked));
+            let gate = find(&doc, "motion_gate").unwrap();
+            assert_eq!(gate["cfg"]["motion_events"], true, "what it records on");
+        }
+        let doc = made(&on_processor(), &[], Analysis::Detect);
+        assert_eq!(
+            find(&doc, "motion_gate").unwrap()["cfg"],
+            json!({"gate": true, "background_seconds": 2, "probe_interval": 5,
+                   "motion_events": false})
+        );
+    }
+
+    /// The detector on the processor looks where the monitor's zones say.
+    #[test]
+    fn the_software_detector_gets_the_zones() {
+        let zones = zone_specs_from_models(
+            &[
+                zone_model(Units::Percent, ZoneType::Active, "0,0 50,0 50,50"),
+                zone_model(Units::Percent, ZoneType::Privacy, "0,0 9,0 9,9"),
+            ],
+            1920,
+            1080,
+        );
+        let mine = json!([{"name": "Z", "type": "Active", "units": "percent",
+                           "points": [[0, 0], [50, 0], [50, 50]]}]);
+        for cfg in [test_cfg(), on_processor()] {
+            let doc = made(&cfg, &zones, Analysis::Detect);
+            let detect = &find(&doc, "detect_onnx").unwrap()["cfg"];
+            assert_eq!(detect["zones"], mine);
+            assert_eq!(detect["low_priority"], true);
+        }
+        let graph = default_processing_graph(&on_processor(), Analysis::Detect);
+        let stored = compose_pipeline(
+            7,
+            "",
+            "",
+            "",
+            &graph,
+            &zones[..1],
+            &on_processor(),
+            StoreMode::Event,
+            Path::new("/e"),
+        );
+        let stored = stored.unwrap();
+        assert_eq!(find(&stored, "detect_onnx").unwrap()["cfg"]["zones"], mine);
+    }
+
     #[test]
     fn the_software_detector_can_be_stored() {
         let cfg = on_processor();
@@ -1832,18 +1934,32 @@ mod tests {
         assert!(find(recording, "detect_onnx").is_none());
 
         // Pixels of a picture whose size nobody knows can't be placed on another.
-        let lost = zone_specs_from_models(
-            &[zone_model(
-                Units::Pixels,
-                ZoneType::Privacy,
-                "0,0 960,0 960,540",
-            )],
-            0,
-            0,
-        );
-        let doc = made(&test_cfg(), &lost, Analysis::Detect);
-        assert!(find(&doc, "detect_onnx").is_none(), "{doc}");
-        assert!(find(&doc, "store").is_some(), "{doc}");
+        // So nothing is recorded, a zone in percent beside it or not.
+        let pixels = zone_model(Units::Pixels, ZoneType::Privacy, "0,0 960,0 960,540");
+        let percent = zone_model(Units::Percent, ZoneType::Privacy, "0,0 50,0 50,50");
+        let broken = zone_model(Units::Percent, ZoneType::Privacy, "0,0 50,0 50;50 0,50");
+        for models in [
+            vec![pixels.clone()],
+            vec![percent.clone(), pixels],
+            vec![percent, broken],
+        ] {
+            let lost = zone_specs_from_models(&models, 0, 0);
+            assert_eq!(privacy_regions(&lost), Err("Z".into()));
+            let stored = compose_pipeline(
+                7,
+                "rtsp://cam/main",
+                "",
+                "",
+                &json!({"plugins": [{"kind": "decode_detect"}]}),
+                &lost,
+                &test_cfg(),
+                StoreMode::Event,
+                Path::new("/tmp/events"),
+            );
+            for doc in [made(&test_cfg(), &lost, Analysis::Detect), stored.unwrap()] {
+                assert_eq!(doc["plugins"][0]["children"], json!([]), "{doc}");
+            }
+        }
     }
 
     /// The encoder makes nothing until it is told the size of its pictures, and
@@ -1903,23 +2019,31 @@ mod tests {
         for (name, bytes) in [("ced", fake::ced()), ("own", fake::yolox(640))] {
             std::fs::write(dir.path().join(name), bytes).unwrap();
         }
-        let triggers = |cfg: &PipelineConfig, model: &str, mode| {
+        let triggers = |cfg: &PipelineConfig, model: &str, rule: &str, mode| {
             let sound = json!({"kind": "audio_detect",
                 "cfg": {"model_path": dir.path().join(model)}});
-            let graph = json!({"plugins": [{"kind": "tracker", "children": [sound]}]});
+            let rules = json!({"kind": "analytics_rules", "cfg": {"rules": [{"type": rule}]}});
+            let graph = json!({"plugins": [{"kind": "tracker", "children": [sound, rules]}]});
             let doc = compose_pipeline(1, "", "", "", &graph, &[], cfg, mode, Path::new("/e"));
-            doc.unwrap()["plugins"][0]["children"][1]["cfg"]["trigger_types"].clone()
+            let mut doc = doc.unwrap();
+            let_rules_pick_sounds(&mut doc, cfg);
+            find(&doc, "store").unwrap()["cfg"]["trigger_types"].clone()
         };
         let mut cfg = test_cfg();
-        let rules = json!(["detection", "motion", "analytics", "tracked_detection"]);
-        assert_eq!(triggers(&cfg, "ced", StoreMode::Event), rules);
-        assert_eq!(triggers(&cfg, "ced", StoreMode::Continuous), Value::Null);
-        // One that was made for a few sounds.
         let usual = json!(cfg.trigger_types);
-        assert_eq!(triggers(&cfg, "own", StoreMode::Event), usual);
+        let rules = json!(["detection", "motion", "analytics", "tracked_detection"]);
+        assert_eq!(triggers(&cfg, "ced", "sound", StoreMode::Event), rules);
+        assert_eq!(
+            triggers(&cfg, "ced", "sound", StoreMode::Continuous),
+            Value::Null
+        );
+        // No rule says which sounds count, so all of them do, as before.
+        assert_eq!(triggers(&cfg, "ced", "loitering", StoreMode::Event), usual);
+        // A model that was made for a few sounds.
+        assert_eq!(triggers(&cfg, "own", "sound", StoreMode::Event), usual);
         cfg.trigger_types = vec!["audio_event".into()];
         assert_eq!(
-            triggers(&cfg, "ced", StoreMode::Event),
+            triggers(&cfg, "ced", "sound", StoreMode::Event),
             json!(["audio_event"])
         );
     }
@@ -1943,7 +2067,7 @@ mod tests {
         );
     }
 
-    fn zone_model(units: Units, r#type: ZoneType, coords: &str) -> zones::Model {
+    pub(crate) fn zone_model(units: Units, r#type: ZoneType, coords: &str) -> zones::Model {
         zones::Model {
             id: 1,
             monitor_id: 1,
@@ -2077,39 +2201,26 @@ mod tests {
         assert!(zones[0].get("units").is_none());
         assert_eq!(zones[1]["points"], json!([[0, 0], [640, 0], [640, 480]]));
         // privacy_mask gets the stored percent, not the converted pixels.
-        let privacy = privacy_regions(&specs);
-        assert_eq!(privacy.units(), "percent");
         assert_eq!(
-            privacy.regions,
+            privacy_regions(&specs).unwrap(),
             vec![json!([[0, 0], [50, 0], [50, 50], [0, 50]])]
         );
     }
 
     /// #321: a pixel privacy zone goes out in percent of the monitor's size,
-    /// so it lands in the same place on a frame of another size. With no
-    /// monitor size it stays pixels, and a percent zone beside it is dropped
-    /// because the plugin takes one unit for all regions.
+    /// so it lands in the same place on a frame of another size.
     #[test]
     fn privacy_regions_go_out_in_percent() {
         let models = [
             zone_model(Units::Pixels, ZoneType::Privacy, "0,0 960,0 960,540 0,540"),
             zone_model(Units::Percent, ZoneType::Privacy, "50,50 100,50 100,100"),
         ];
-        let privacy = privacy_regions(&zone_specs_from_models(&models, 1920, 1080));
-        assert_eq!(privacy.units(), "percent");
         assert_eq!(
-            privacy.regions,
+            privacy_regions(&zone_specs_from_models(&models, 1920, 1080)).unwrap(),
             vec![
                 json!([[0, 0], [50, 0], [50, 50], [0, 50]]),
                 json!([[50, 50], [100, 50], [100, 100]]),
             ]
-        );
-
-        let unsized_mask = privacy_regions(&zone_specs_from_models(&models, 0, 0));
-        assert_eq!(unsized_mask.units(), "pixels");
-        assert_eq!(
-            unsized_mask.regions,
-            vec![json!([[0, 0], [960, 0], [960, 540], [0, 540]])]
         );
     }
 
@@ -2172,10 +2283,8 @@ mod tests {
         let zones = translate_zones(&specs);
         assert_eq!(zones[0]["units"], "percent");
         assert_eq!(zones[0]["points"], json!([[12.5, 25], [50, 25], [50, 75]]));
-        let privacy = privacy_regions(&specs);
-        assert_eq!(privacy.units(), "percent");
         assert_eq!(
-            privacy.regions,
+            privacy_regions(&specs).unwrap(),
             vec![json!([[0, 0], [50, 0], [50, 50], [0, 50]])]
         );
     }
@@ -2336,7 +2445,7 @@ mod tests {
         assert!(plain.contains("\"store\""));
         assert!(!plain.contains("detect"), "{plain}");
         let masked = kinds(&[ZoneSpec {
-            coords: "0,0 9,0 9,9".into(),
+            percent_coords: Some("0,0 9,0 9,9".into()),
             zm_type: "Privacy".into(),
             ..Default::default()
         }]);
@@ -2537,14 +2646,21 @@ mod tests {
     #[test]
     fn the_outlines_stage_takes_the_detectors_place() {
         for cfg in [test_cfg(), on_processor()] {
-            let mut doc = made(&cfg, &[], Analysis::Synopsis);
+            let half = zone_model(Units::Percent, ZoneType::Active, "0,0 50,0 50,100 0,100");
+            let zones = zone_specs_from_models(&[half], 1920, 1080);
+            let mut doc = made(&cfg, &zones, Analysis::Synopsis);
             // 0.5 is what suits D-FINE.
             let settings =
                 json!({"class_filter": [0, 2], "conf_threshold": 0.5, "roi_motion": false});
             set_detection(&mut doc, settings.as_object().unwrap());
             let before = doc.clone();
             let seg = json!("/models/seg.onnx");
-            assert!(outline_objects(&mut doc, &outliner(None, true), seg));
+            assert!(outline_objects(
+                &mut doc,
+                &outliner(None, true),
+                seg,
+                &test_cfg()
+            ));
             fill_monitor_frame(&mut doc, &frame(1920, 1080, false));
 
             let capture = &doc["plugins"][0];
@@ -2564,7 +2680,12 @@ mod tests {
                 .unwrap();
             let gate = &decode["children"][0];
             assert!(is_detector_gate(gate), "{doc}");
-            assert_eq!(gate["cfg"]["gate"], false, "as was set for the detector");
+            assert_eq!(
+                gate["cfg"],
+                json!({"gate": false, "background_seconds": 2, "probe_interval": 5,
+                       "motion_events": false, "frame_width": 1920, "frame_height": 1080}),
+                "`gate` as was set for the detector"
+            );
             assert_eq!(decode["children"][1]["kind"], "review_export");
             let seg = &gate["children"][0];
             assert_eq!(seg["kind"], "detect_seg");
@@ -2575,6 +2696,7 @@ mod tests {
                     "model_path": "/models/seg.onnx", "input_size": 320, "ep": "cpu",
                     "event_type": "detection", "emit_soft_mask": true, "soft_mask_max_edge": 64,
                     "conf_threshold": 0.35, "class_filter": [0, 2],
+                    "zones": detect_zones(&zones),
                     "frame_width": 1920, "frame_height": 1080,
                 })
             );
@@ -2583,7 +2705,12 @@ mod tests {
             let mut other = before;
             let names = Some(vec!["deer".to_string()]);
             let seg = json!("/models/seg.onnx");
-            assert!(outline_objects(&mut other, &outliner(names, false), seg));
+            assert!(outline_objects(
+                &mut other,
+                &outliner(names, false),
+                seg,
+                &test_cfg()
+            ));
             let cfg = &find(&other["plugins"][0], "detect_seg").unwrap()["cfg"];
             assert_eq!(cfg["class_names"], json!(["deer"]));
             assert_eq!(cfg.get("class_filter"), None);
@@ -2593,7 +2720,12 @@ mod tests {
             let mut plain = made(&test_cfg(), &[], Analysis::Detect);
             let as_it_was = plain.clone();
             let seg = json!("/models/seg.onnx");
-            assert!(!outline_objects(&mut plain, &outliner(None, true), seg));
+            assert!(!outline_objects(
+                &mut plain,
+                &outliner(None, true),
+                seg,
+                &test_cfg()
+            ));
             assert_eq!(plain, as_it_was);
         }
     }
@@ -2638,7 +2770,12 @@ mod tests {
         for cfg in [test_cfg(), on_processor()] {
             let mut doc = made(&cfg, &[], Analysis::Synopsis);
             let seg = json!("/models/seg.onnx");
-            assert!(outline_objects(&mut doc, &outliner(None, true), seg));
+            assert!(outline_objects(
+                &mut doc,
+                &outliner(None, true),
+                seg,
+                &test_cfg()
+            ));
             fill_monitor_frame(&mut doc, &frame(0, 0, false));
             for kind in ["detect_seg", "review_export", "motion_pixel_diff"] {
                 let cfg = &find(&doc["plugins"][0], kind).unwrap()["cfg"];
@@ -2660,12 +2797,32 @@ mod tests {
             &mut g,
             &outliner(None, true),
             json!({ "$model": "yolo-seg" }),
+            &test_cfg(),
         );
         let seg = g.pointer("/plugins/0/children/0/children/0").unwrap();
         assert_eq!(seg["kind"], "detect_seg", "{g}");
         assert_eq!(seg["cfg"]["model_path"], json!({ "$model": "yolo-seg" }));
         let checked = crate::service::zmnext::graph::validate_graph(&g);
         assert!(checked.is_ok(), "{checked:?}");
+
+        // Stored, it gets the monitor's zones when it runs.
+        let half = zone_model(Units::Percent, ZoneType::Active, "0,0 50,0 50,100 0,100");
+        let zones = zone_specs_from_models(&[half], 1920, 1080);
+        let (cfg, mode) = (test_cfg(), StoreMode::Event);
+        let doc = compose_pipeline(
+            3,
+            "rtsp://c",
+            "",
+            "",
+            &g,
+            &zones,
+            &cfg,
+            mode,
+            Path::new("/e"),
+        );
+        let doc = doc.unwrap();
+        let seg = find(&doc["plugins"][0], "detect_seg").unwrap();
+        assert_eq!(seg["cfg"]["zones"], json!(detect_zones(&zones)));
     }
 
     #[test]
@@ -3179,7 +3336,7 @@ mod tests {
             min_pixel_threshold: None,
             max_pixel_threshold: None,
             percent: false,
-            percent_coords: None,
+            percent_coords: Some("1,1 2,1 2,2 1,2".to_string()),
             ..Default::default()
         }];
         let p = compose_pipeline(
@@ -3200,6 +3357,90 @@ mod tests {
         assert_eq!(regions.len(), 1);
         // mode is preserved; regions injected with their units.
         assert_eq!(pm["cfg"]["mode"], "black");
-        assert_eq!(pm["cfg"]["units"], "pixels");
+        assert_eq!(pm["cfg"]["units"], "percent");
+    }
+
+    /// Every kind of pipeline zm-api makes, given to a real zm-core: each setting is
+    /// one it has, and every stage starts. Runs where a zm-next is installed, or
+    /// with `ZMNEXT_WORKER` naming a `zm-core`.
+    #[test]
+    fn a_real_worker_takes_every_kind_of_pipeline() {
+        use crate::service::zmnext::{control, fit, installed};
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+        let worker = match std::env::var("ZMNEXT_WORKER") {
+            Ok(file) => PathBuf::from(file),
+            Err(_) => crate::daemon::config::DaemonConfig::default()
+                .resolve_worker_binary(&crate::configure::zmnext::WorkerConfig::default().binary),
+        };
+        if !worker.is_file() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let schemas = installed::schemas(&worker);
+        let detection = zone_model(Units::Percent, ZoneType::Active, "0,0 50,0 50,50");
+        let privacy = zone_model(Units::Percent, ZoneType::Privacy, "0,0 9,0 9,9");
+        let lost = zone_model(Units::Pixels, ZoneType::Privacy, "0,0 9,0 9,9");
+        let mut runs = Vec::new();
+        for (cfg, on) in [(test_cfg(), "GPU"), (on_processor(), "processor")] {
+            for (zones, size, which) in [
+                (vec![detection.clone()], 1080, "plain"),
+                (vec![detection.clone(), privacy.clone()], 1080, "masked"),
+                (vec![lost.clone()], 0, "unplaced"),
+            ] {
+                for analysis in [Analysis::Off, Analysis::Detect, Analysis::Synopsis] {
+                    for mode in [StoreMode::None, StoreMode::Event, StoreMode::Both] {
+                        let what = format!("{on}, {which}, {analysis:?}, {mode:?}");
+                        let zones = zone_specs_from_models(&zones, size * 16 / 9, size);
+                        let source = "rtsp://127.0.0.1:9/none";
+                        let mut doc = generate_pipeline(
+                            1,
+                            source,
+                            "",
+                            "",
+                            &zones,
+                            &cfg,
+                            mode,
+                            dir.path(),
+                            analysis,
+                        );
+                        let mut frame = frame(size * 16 / 9, size, false);
+                        frame.plate_dir = dir.path().join("plates");
+                        fill_monitor_frame(&mut doc, &frame);
+                        fit::leave_out_unknown(&mut doc, &schemas);
+                        let rule = control::SecretRule::LiteralOrReference;
+                        let errors = control::validate_graph_with_schemas(&doc, &schemas, rule);
+                        assert!(errors.is_empty(), "{what}: {errors:?}");
+                        if matches!(mode, StoreMode::Both) {
+                            runs.push((what, doc));
+                        }
+                    }
+                }
+            }
+        }
+        for (what, doc) in runs {
+            let mut child = Command::new(&worker)
+                .args(["--pipeline", "-"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(std::fs::File::create(dir.path().join("log")).unwrap())
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(doc.to_string().as_bytes()).unwrap();
+            drop(stdin);
+            let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+            let runs = lines
+                .map_while(Result::ok)
+                .any(|line| line.contains("Pipeline running"));
+            let _ = child.kill();
+            let _ = child.wait();
+            let log = std::fs::read(dir.path().join("log")).unwrap();
+            let log = String::from_utf8_lossy(&log);
+            assert!(
+                runs && !log.contains("did not start"),
+                "{what}: {log}\n{doc}"
+            );
+        }
     }
 }

@@ -40,10 +40,19 @@ pub const SETTINGS: &[&str] = &[
     "stream_filter",
 ];
 
-/// Whether a `kind` detector takes the setting `key`. A monitor with privacy
-/// zones, and every monitor on a server with no GPU, runs `detect_onnx`. That one
-/// gets its pictures from the stages above it and has no say in how they are
-/// decoded, only whether it sees those in which nothing moved.
+/// The plugin that detects. A monitor with privacy zones, and every monitor on a
+/// server with no GPU, runs `detect_onnx`.
+fn detector(cfg: &PipelineConfig, masked: bool) -> &'static str {
+    if masked || cfg.software_detect {
+        "detect_onnx"
+    } else {
+        "decode_detect"
+    }
+}
+
+/// Whether a `kind` detector takes the setting `key`. `detect_onnx` gets its
+/// pictures from the stages above it and has no say in how they are decoded, only
+/// how many it looks at and whether it sees those in which nothing moved.
 pub fn applies(kind: &str, key: &str) -> bool {
     match kind {
         "decode_detect" => SETTINGS.contains(&key),
@@ -55,6 +64,8 @@ pub fn applies(kind: &str, key: &str) -> bool {
                 | "conf_threshold"
                 | "class_filter"
                 | "roi_motion"
+                | "max_fps"
+                | "still_after"
         ),
         _ => false,
     }
@@ -103,6 +114,10 @@ pub fn problems(settings: &Settings, schema: &Value) -> Vec<PathError> {
     errors
 }
 
+/// How long `detect_onnx` goes on reporting something that stays where it is, such
+/// as a parked car, in seconds. The same as `decode_detect` when nobody says.
+const STILL_AFTER: u32 = 30;
+
 /// Whether the installed detector has the setting `key`. After going back to an
 /// older zm-next it may not, and a worker refuses a setting it doesn't know.
 fn installed_has(schema: Option<&Value>, key: &str) -> bool {
@@ -137,6 +152,8 @@ pub struct Detection {
     /// What finds the outlines motion synopsis is made from, in place of the
     /// detector.
     pub outliner: Option<Outliner>,
+    /// The settings in `effective` that came with the server's own model.
+    brought: Vec<String>,
 }
 
 /// A model that finds objects and their outlines.
@@ -148,6 +165,19 @@ pub struct Outliner {
     /// Whether a class id is known to mean the same as in the detector's model.
     pub same_classes: bool,
     pub conf_threshold: Value,
+}
+
+/// Whether `detect_seg` would raise the alarms the monitor's zones are there to
+/// stop, and the detector it replaces doesn't. `takes_zones`: whether the worker's
+/// plugin of that kind has zones, as `decode_detect` always did.
+fn outlines_lose_zones(
+    cfg: &PipelineConfig,
+    zones: &[zones::Model],
+    takes_zones: impl Fn(&str) -> bool,
+) -> bool {
+    pipeline::zones_restrict(zones)
+        && (!cfg.software_detect || takes_zones("detect_onnx"))
+        && !takes_zones("detect_seg")
 }
 
 /// The first of the usable models that finds outlines. `settings`: what was set
@@ -202,7 +232,7 @@ impl Detection {
             .await?;
         let masked = zones.iter().any(|z| z.r#type == ZoneType::Privacy);
         let models = Models::load(db, cfg).await?;
-        let schema = worker.and_then(|w| installed::schema(w, "decode_detect"));
+        let schema = worker.and_then(|w| installed::schema(w, detector(cfg, masked)));
         let mut detection = Self::layer(
             cfg,
             &models,
@@ -225,10 +255,13 @@ impl Detection {
                 Err("it has privacy zones")
             } else if !has_outlines {
                 Err("the installed zm-next has no detect_seg")
-            } else if !cfg.software_detect && pipeline::zones_restrict(&zones) {
-                // `detect_seg` knows no zones, and would raise the alarms they are
-                // there to stop. Nor does the detector a server without a GPU has.
-                Err("its zones leave out part of the picture")
+            } else if outlines_lose_zones(cfg, &zones, |kind| {
+                worker.is_none_or(|w| installed::has_setting(w, kind, "zones"))
+            }) {
+                Err(
+                    "its zones leave out part of the picture, and the installed zm-next's \
+                     detect_seg has no zones",
+                )
             } else {
                 found.ok_or("no model that finds outlines, such as YOLO-seg, is registered")
             };
@@ -283,17 +316,22 @@ impl Detection {
         if model == models.default_file() && cfg.detect_conf_threshold.is_some() {
             suited.remove("conf_threshold");
         }
+        let brought = suited.keys().filter(|key| !own.contains_key(*key));
+        let brought: Vec<String> = if model == models.default_file() {
+            brought.cloned().collect()
+        } else {
+            Vec::new()
+        };
         let mut defaults = defaults(cfg, around.fps_limit, suited);
         defaults.insert("model_path".into(), json!(models.default_name()));
         if wants_second_stream(&own) && !around.second_stream {
             own.remove("stream_filter");
         }
 
-        let kind = if around.masked || cfg.software_detect {
-            "detect_onnx"
-        } else {
-            "decode_detect"
-        };
+        let kind = detector(cfg, around.masked);
+        if kind == "detect_onnx" {
+            defaults.insert("still_after".into(), json!(STILL_AFTER));
+        }
         let applies: Vec<&'static str> = SETTINGS
             .iter()
             .copied()
@@ -311,6 +349,7 @@ impl Detection {
             applies,
             model,
             outliner: None,
+            brought,
         }
     }
 
@@ -322,9 +361,11 @@ impl Detection {
     }
 
     /// `effective` as a stored graph takes it: a model of the monitor's own by
-    /// name, and the server's by leaving it out.
+    /// name, and the server's by leaving it out, with what it brought. That may be
+    /// another model by the time the graph runs, or on another server.
     pub fn for_graph(&self) -> Settings {
         let mut out = self.effective.clone();
+        out.retain(|key, _| !self.brought.contains(key));
         if let Some(name) = out.remove("model_path") {
             if Some(&name) != self.defaults.get("model_path") {
                 out.insert("model_path".into(), json!({ "$model": name }));
@@ -478,6 +519,17 @@ mod tests {
         };
         let d = Detection::layer(&software, &models, Some(&schema()), PLAIN, own.clone());
         assert_eq!(d.applies, takes, "a server with no GPU");
+        // From the zm-next whose `detect_onnx` has them.
+        let mut newer = schema();
+        newer["properties"]["max_fps"] = json!({"type": "number"});
+        newer["properties"]["still_after"] = json!({"type": "number"});
+        let limited = Around {
+            fps_limit: Some(3.0),
+            ..PLAIN
+        };
+        let d = Detection::layer(&software, &models, Some(&newer), limited, Settings::new());
+        assert_eq!(d.effective["max_fps"], 3.0);
+        assert_eq!(d.effective["still_after"], 30);
     }
 
     #[test]
@@ -538,6 +590,43 @@ mod tests {
         cfg.detect_conf_threshold = Some(0.3);
         assert_eq!(runs(&cfg, new, json!({})), json!([640, 0.3, "d_fine"]));
         assert_eq!(runs(&cfg, new, tiny), json!([416, 0.5, "yolox"]));
+    }
+
+    /// A stored graph that names no model runs the server's, whichever that is
+    /// then, so it can't hold what suits today's.
+    #[test]
+    fn a_graph_holds_nothing_the_servers_model_brought() {
+        use super::onnx_info::fake;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("default.onnx"), fake::d_fine()).unwrap();
+        std::fs::write(dir.path().join("tiny.onnx"), fake::yolox(416)).unwrap();
+        let mut cfg = PipelineConfig {
+            model_path: dir.path().join("default.onnx"),
+            ..Default::default()
+        };
+        let schema = json!({"properties": {"model_format": {}}});
+        let graph = |cfg: &PipelineConfig, settings: Value| {
+            let models = Models::new(cfg, vec![("tiny".into(), "tiny.onnx".into())]);
+            let d = Detection::layer(cfg, &models, Some(&schema), PLAIN, map(settings));
+            let mut out = d.for_graph();
+            out.remove("roi_motion");
+            out.remove("hw");
+            Value::Object(out)
+        };
+        assert_eq!(graph(&cfg, json!({})), json!({}));
+        assert_eq!(
+            graph(&cfg, json!({"conf_threshold": 0.5})),
+            json!({"conf_threshold": 0.5}),
+            "somebody's own"
+        );
+        assert_eq!(
+            graph(&cfg, json!({"model_path": "tiny"})),
+            json!({"model_path": {"$model": "tiny"}, "model_format": "yolox",
+                   "input_size": 416, "conf_threshold": 0.5})
+        );
+        cfg.detect_conf_threshold = Some(0.3);
+        let configured = graph(&cfg, json!({}));
+        assert_eq!(configured, json!({"conf_threshold": 0.3}));
     }
 
     #[test]
@@ -651,6 +740,27 @@ mod tests {
     }
 
     /// D-FINE's 0.5 is not YOLO-seg's 0.5, but a person's is what they asked for.
+    #[test]
+    fn outlines_are_left_out_only_when_they_would_ignore_zones() {
+        use crate::entity::sea_orm_active_enums::Units;
+        let zone = |coords| pipeline::tests::zone_model(Units::Percent, ZoneType::Active, coords);
+        let half = [zone("0,0 50,0 50,100 0,100")];
+        let whole = [zone("0,0 100,0 100,100 0,100")];
+        let lost = |software_detect, zones: &[zones::Model], have: &[&str]| {
+            let cfg = PipelineConfig {
+                software_detect,
+                ..Default::default()
+            };
+            outlines_lose_zones(&cfg, zones, |kind| have.contains(&kind))
+        };
+        assert!(lost(false, &half, &[]));
+        assert!(!lost(false, &whole, &[]));
+        assert!(!lost(false, &half, &["detect_onnx", "detect_seg"]));
+        // Without a GPU an older detector has no zones to lose.
+        assert!(!lost(true, &half, &[]));
+        assert!(lost(true, &half, &["detect_onnx"]));
+    }
+
     #[test]
     fn only_a_confidence_someone_chose_goes_to_the_outlines_model() {
         use super::onnx_info::fake::{d_fine, with_outputs};

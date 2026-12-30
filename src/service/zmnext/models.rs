@@ -79,6 +79,42 @@ const FETCHED: &[&str] = &[
 /// Where the choice is kept, in `[zmnext.pipeline].dir`.
 const CHOICE_FILE: &str = "default-detector";
 
+/// Where it is kept that an NVIDIA GPU has worked, in the same folder.
+const GPU_FILE: &str = "nvidia-gpu";
+
+/// A note this server keeps for its next start. Servers may share the folder, and
+/// each has its own hardware.
+fn note(cfg: &PipelineConfig, name: &str, server: Option<u32>) -> PathBuf {
+    cfg.dir.join(match server {
+        Some(id) => format!("{name}-{id}"),
+        None => name.to_string(),
+    })
+}
+
+fn write_note(file: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(file, text)
+}
+
+/// Whether there is an NVIDIA GPU to detect with. One that has worked before
+/// counts while its driver is there and its device isn't yet: where it can't be
+/// used after all, the cameras go to the processor ([`super::gpu_fallback`]).
+pub fn nvidia_works(cfg: &PipelineConfig, server: Option<u32>) -> bool {
+    use crate::configure::zmnext::{nvidia_gpu_may_appear, nvidia_gpu_works};
+    let before = note(cfg, GPU_FILE, server);
+    if nvidia_gpu_works() {
+        if !before.is_file() {
+            if let Err(e) = write_note(&before, "works\n") {
+                tracing::debug!("couldn't write {}: {e}", before.display());
+            }
+        }
+        return true;
+    }
+    before.is_file() && nvidia_gpu_may_appear()
+}
+
 /// Whether the zm-next at `worker` can read detectors other than YOLO26.
 fn reads_other_detectors(worker: &Path) -> bool {
     installed::has_setting(worker, "decode_detect", "model_format")
@@ -88,14 +124,20 @@ fn reads_other_detectors(worker: &Path) -> bool {
 /// installed for the hardware. Once a monitor has used zm-next (`in_use`) it
 /// stays what it was, whatever is installed later. A zm-api from before this
 /// choice used YOLO26. With none installed it is the one to fetch.
-pub fn choose_default(cfg: &PipelineConfig, worker: &Path, gpu: bool, in_use: bool) -> PathBuf {
+pub fn choose_default(
+    cfg: &PipelineConfig,
+    worker: &Path,
+    server: Option<u32>,
+    gpu: bool,
+    in_use: bool,
+) -> PathBuf {
     let dir = cfg.models_dir();
     let file = |(stem, _): &(&str, &str)| dir.join(format!("{stem}.onnx"));
     if !reads_other_detectors(worker) {
         return file(&YOLO26N);
     }
     let known = if gpu { ON_GPU } else { ON_CPU };
-    let choice = cfg.dir.join(CHOICE_FILE);
+    let choice = note(cfg, CHOICE_FILE, server);
     let before = std::fs::read_to_string(&choice).ok();
     let before = before.as_deref().map(str::trim);
     let kept = known
@@ -107,9 +149,7 @@ pub fn choose_default(cfg: &PipelineConfig, worker: &Path, gpu: bool, in_use: bo
         .find(|known| onnx_info::read(&file(known)).format == Some(known.1));
     let chosen = kept.or(best).unwrap_or(&known[0]);
     if before.is_none() || !in_use {
-        let saved =
-            std::fs::create_dir_all(&cfg.dir).and_then(|()| std::fs::write(&choice, chosen.0));
-        if let Err(e) = saved {
+        if let Err(e) = write_note(&choice, chosen.0) {
             tracing::warn!(
                 "couldn't note the default detector in {}: {e}. A model installed later may \
                  become the default; set [zmnext.pipeline].model_path to keep one",
@@ -645,9 +685,12 @@ mod tests {
             let cfg = unset(top.path());
             put(&cfg, files);
             let new = worker(top.path(), true);
-            assert_eq!(stem(choose_default(&cfg, &new, gpu, false)), want);
+            assert_eq!(stem(choose_default(&cfg, &new, None, gpu, false)), want);
             let old = worker(top.path(), false);
-            assert_eq!(stem(choose_default(&cfg, &old, gpu, false)), "yolo26n");
+            assert_eq!(
+                stem(choose_default(&cfg, &old, None, gpu, false)),
+                "yolo26n"
+            );
         }
     }
 
@@ -658,7 +701,10 @@ mod tests {
         put(&cfg, &["yolox_s"]);
         std::fs::write(cfg.models_dir().join("d_fine_s.onnx"), "<html>").unwrap();
         let worker = worker(top.path(), true);
-        assert_eq!(stem(choose_default(&cfg, &worker, true, false)), "yolox_s");
+        assert_eq!(
+            stem(choose_default(&cfg, &worker, None, true, false)),
+            "yolox_s"
+        );
     }
 
     #[test]
@@ -666,7 +712,8 @@ mod tests {
         let top = tempfile::tempdir().unwrap();
         let cfg = unset(top.path());
         let worker = worker(top.path(), true);
-        let choose = |in_use| stem(choose_default(&cfg, &worker, true, in_use));
+        let here = |server, in_use| stem(choose_default(&cfg, &worker, server, true, in_use));
+        let choose = |in_use| here(None, in_use);
         // It was in use before zm-api chose.
         put(&cfg, &["yolo26n", "d_fine_s"]);
         assert_eq!(choose(true), "yolo26n");
@@ -681,6 +728,10 @@ mod tests {
         gone("d_fine_s.onnx");
         assert_eq!(choose(true), "yolo26n", "it can't be kept");
         put(&cfg, &["d_fine_s"]);
+        assert_eq!(choose(true), "d_fine_s");
+
+        // Another server with the same folder has made no choice yet.
+        assert_eq!(here(Some(2), true), "yolo26n");
         assert_eq!(choose(true), "d_fine_s");
     }
 

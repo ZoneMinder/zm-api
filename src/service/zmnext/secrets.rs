@@ -98,6 +98,21 @@ fn for_each_cfg(graph: &mut Value, f: &mut CfgVisitor<'_>) {
     }
 }
 
+/// Give each event review stage that names a provider and no address the one an
+/// older zm-next used for it, whatever the provider was. Whether any was given one.
+pub fn keep_review_address(graph: &mut Value) -> bool {
+    let mut changed = false;
+    for_each_cfg(graph, &mut |kind, _, cfg| {
+        let text = |key: &str| cfg.get(key).and_then(Value::as_str).unwrap_or_default();
+        let named = !matches!(text("provider"), "" | LOCAL_PROVIDER);
+        if kind == "llm_event_review" && named && text("server_url").is_empty() {
+            cfg.insert("server_url".into(), json!(LOCAL_ADDRESS));
+            changed = true;
+        }
+    });
+    changed
+}
+
 /// Replace every literal secret in `graph` with a reference, returning the
 /// extracted `(name, value)` pairs. References already present are left alone.
 pub fn extract_literals(graph: &mut Value) -> Vec<(String, String)> {
@@ -128,11 +143,14 @@ const DESTINATION_KEYS: &[(&str, &[&str])] = &[
 /// The provider a vision plugin has when none is set: a server of one's own.
 const LOCAL_PROVIDER: &str = "local";
 
+/// Where such a server is when nobody says.
+const LOCAL_ADDRESS: &str = "http://localhost:8080/v1/chat/completions";
+
 /// Where zm-next sends the pictures and the key when a vision plugin has no
 /// `server_url`, by provider (`presets()` in its `vision_format.hpp`). `custom`
 /// has no address of its own.
 const PROVIDER_ADDRESSES: &[(&str, &str)] = &[
-    (LOCAL_PROVIDER, "http://localhost:8080/v1/chat/completions"),
+    (LOCAL_PROVIDER, LOCAL_ADDRESS),
     ("openai", "https://api.openai.com/v1/chat/completions"),
     ("anthropic", "https://api.anthropic.com/v1/messages"),
     (
@@ -571,6 +589,35 @@ mod tests {
               ] },
             { "id": "review", "kind": "llm_event_review", "config": { "api_key": "sk-123" } }
         ]})
+    }
+
+    /// Before zm-next had providers they all meant a server of one's own.
+    #[test]
+    fn an_old_review_stage_keeps_its_address() {
+        let review = |cfg: Value| {
+            let kind = "llm_event_review";
+            json!({"plugins": [{"kind": "tracker", "children": [{"kind": kind, "cfg": cfg}]}]})
+        };
+        let old = json!({"provider": "openai", "api_key": {"$secret": "review.api_key"}});
+        let mut graph = review(old.clone());
+        assert!(keep_review_address(&mut graph));
+        let mut wanted = old;
+        wanted["server_url"] = json!("http://localhost:8080/v1/chat/completions");
+        assert_eq!(graph, review(wanted));
+        assert!(!keep_review_address(&mut graph), "once");
+        for other in [
+            json!({"provider": "openai", "server_url": "http://nas/v1"}),
+            json!({"provider": "local"}),
+            json!({}),
+        ] {
+            let mut graph = review(other.clone());
+            assert!(!keep_review_address(&mut graph));
+            assert_eq!(graph, review(other));
+        }
+        // `describe_vlm` had no provider before.
+        let mut graph = json!({"plugins": [
+            {"kind": "describe_vlm", "cfg": {"provider": "openai"}}]});
+        assert!(!keep_review_address(&mut graph));
     }
 
     #[test]

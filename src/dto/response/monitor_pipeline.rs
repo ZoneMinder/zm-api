@@ -94,6 +94,9 @@ pub struct ZmNextWorkerStatusResponse {
     /// events): state, pipeline hash, per-stream health, degraded components.
     /// Absent until zm-api has read from the monitor's socket.
     pub live: Option<crate::streaming::source::worker_status::WorkerStatus>,
+    /// What the monitor does without and what to do about it, in words for the
+    /// operator. Empty when nothing is wrong.
+    pub problems: Vec<String>,
 }
 
 /// Result of checking a pipeline graph without saving it.

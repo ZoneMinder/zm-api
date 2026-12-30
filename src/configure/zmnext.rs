@@ -120,29 +120,47 @@ impl ShareInferenceConfig {
     }
 }
 
-/// Whether the NVIDIA driver lets this account open GPU `gpu_id`. Opening the
-/// device makes the driver bring the GPU up, so a broken one fails here.
-pub fn nvidia_gpu_works(gpu_id: u32) -> bool {
-    std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(format!("/dev/nvidia{gpu_id}"))
-        .is_ok()
+/// Whether this account can open a device in `dir` with a name that `wanted` takes.
+fn opens(dir: &str, wanted: impl Fn(&str) -> bool) -> bool {
+    let devices = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    devices
+        .filter(|device| wanted(&device.file_name().to_string_lossy()))
+        .any(|device| {
+            let mut open = std::fs::OpenOptions::new();
+            open.read(true).write(true).open(device.path()).is_ok()
+        })
+}
+
+/// `/dev/nvidia0`, or another number in a container that is given one GPU of
+/// several. Under Windows (WSL) it is `/dev/dxg`.
+fn is_nvidia_gpu(device: &str) -> bool {
+    let number = device.strip_prefix("nvidia");
+    device == "dxg"
+        || number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether the NVIDIA driver lets this account open a GPU. Opening the device
+/// makes the driver bring the GPU up, so a broken one fails here.
+pub fn nvidia_gpu_works() -> bool {
+    opens("/dev", is_nvidia_gpu)
+}
+
+/// Whether an NVIDIA GPU may be there all the same. On a server without a screen
+/// its device appears once something uses CUDA, so after a restart there is only
+/// the driver to see.
+pub fn nvidia_gpu_may_appear() -> bool {
+    let devices = std::fs::read_dir("/dev").into_iter().flatten().flatten();
+    let any = |mut names: std::fs::ReadDir| names.next().is_some();
+    !devices
+        .into_iter()
+        .any(|device| is_nvidia_gpu(&device.file_name().to_string_lossy()))
+        && std::fs::read_dir("/proc/driver/nvidia/gpus").is_ok_and(any)
 }
 
 /// Whether this account can open a GPU's render node, which video decoding and
 /// computing on an Intel or AMD GPU need.
 pub fn render_node_works() -> bool {
-    let nodes = std::fs::read_dir("/dev/dri")
-        .into_iter()
-        .flatten()
-        .flatten();
-    nodes
-        .filter(|node| node.file_name().to_string_lossy().starts_with("renderD"))
-        .any(|node| {
-            let mut open = std::fs::OpenOptions::new();
-            open.read(true).write(true).open(node.path()).is_ok()
-        })
+    opens("/dev/dri", |device| device.starts_with("renderD"))
 }
 
 /// On-demand worker commands (`snapshot_now`, `describe_now`) sent over the
@@ -226,6 +244,9 @@ pub struct PipelineConfig {
     /// ([`Self::settle_detector`]).
     #[serde(skip)]
     pub software_detect: bool,
+    /// What [`Self::settle_detector`] went by, to look again later.
+    #[serde(skip)]
+    pub settled: Option<Settled>,
     /// Square detector input size in pixels, for a model that takes any. Unset: 640.
     pub detect_input_size: Option<u32>,
     /// Detector confidence threshold (0.0–1.0) for the model above. Unset: what
@@ -244,6 +265,14 @@ pub struct PipelineConfig {
     pub max_buffer_sec: u64,
     /// Trigger types the event recorder records on (`store` `trigger_types`).
     pub trigger_types: Vec<String>,
+}
+
+/// What the choice of detector depends on besides the GPUs there are.
+#[derive(Debug, Clone)]
+pub struct Settled {
+    pub detect_hw: String,
+    pub built_for: Option<Vec<String>>,
+    pub shared_inference: bool,
 }
 
 /// How decoded EVENTs are mapped onto Events/Frames rows.
@@ -312,7 +341,8 @@ impl PipelineConfig {
     /// Settle `software_detect` from what the installed worker was built for and
     /// what the server has. `built_for`: `None` for a worker too old to say. Its
     /// `auto` takes the first kind of GPU it was built for without looking whether
-    /// there is one, so when only a later one is there, `detect_hw` names that.
+    /// there is one, so when only a later one is there, `detect_hw` names that. A
+    /// name the operator gave counts when the worker can't say otherwise.
     /// `shared_inference`: `zm-infer` has the model, and `cpu` needs no other.
     pub fn settle_detector(
         &mut self,
@@ -321,6 +351,11 @@ impl PipelineConfig {
         nvidia_works: impl FnOnce() -> bool,
         render_node_works: impl FnOnce() -> bool,
     ) {
+        self.settled = Some(Settled {
+            detect_hw: self.detect_hw.clone(),
+            built_for: built_for.map(<[String]>::to_vec),
+            shared_inference,
+        });
         if self.detect_hw == "cpu" {
             self.software_detect = !shared_inference;
             return;
@@ -336,7 +371,8 @@ impl PipelineConfig {
             None => hw == "cuda" || cfg!(target_os = "macos"),
         };
         if self.detect_hw != "auto" {
-            self.software_detect = !(has(&self.detect_hw) && works(&self.detect_hw));
+            let built = built_for.is_none() || has(&self.detect_hw);
+            self.software_detect = !(built && works(&self.detect_hw));
             return;
         }
         // In zm-next's order.
@@ -349,6 +385,32 @@ impl PipelineConfig {
             Some((_, hw)) => self.detect_hw = hw.into(),
             None => self.software_detect = true,
         }
+    }
+
+    /// The configuration as it is now: with the GPU, if none worked when zm-api
+    /// started and one does since.
+    pub fn current(&self) -> Self {
+        self.looked_at_again(nvidia_gpu_works, render_node_works)
+    }
+
+    fn looked_at_again(
+        &self,
+        nvidia_works: impl FnOnce() -> bool,
+        render_node_works: impl FnOnce() -> bool,
+    ) -> Self {
+        let mut now = self.clone();
+        let Some(asked) = self.settled.as_ref().filter(|_| self.software_detect) else {
+            return now;
+        };
+        now.detect_hw = asked.detect_hw.clone();
+        now.software_detect = false;
+        now.settle_detector(
+            asked.built_for.as_deref(),
+            asked.shared_inference,
+            nvidia_works,
+            render_node_works,
+        );
+        now
     }
 
     /// Whether a GPU does the detecting. `gpu_works` is only asked when the
@@ -371,6 +433,7 @@ impl Default for PipelineConfig {
             models_dir: None,
             detect_hw: "auto".to_string(),
             software_detect: false,
+            settled: None,
             detect_input_size: None,
             detect_conf_threshold: None,
             rtsp_transport: "tcp".to_string(),
@@ -478,9 +541,42 @@ mod tests {
         );
         assert_eq!(settle("cuda", cuda, false, false, false), software("cuda"));
         assert_eq!(settle("vaapi", cuda, false, true, true), software("vaapi"));
+        // Somebody who built an older zm-next for their GPU says which it is.
+        assert_eq!(settle("vaapi", None, false, false, true), gpu("vaapi"));
+        assert_eq!(settle("vaapi", None, false, true, false), software("vaapi"));
         // `decode_detect` can use the processor when zm-infer has the model.
         assert_eq!(settle("cpu", cuda, true, true, false), gpu("cpu"));
         assert_eq!(settle("cpu", cuda, false, true, false), software("cpu"));
+    }
+
+    #[test]
+    fn a_gpu_that_turns_up_later_is_used() {
+        let mut cfg = PipelineConfig::default();
+        let built_for = ["cuda".to_string(), "vaapi".to_string()];
+        cfg.settle_detector(Some(&built_for), false, || false, || false);
+        assert!(cfg.software_detect);
+        let now = cfg.looked_at_again(|| false, || false);
+        assert!(now.software_detect);
+        let now = cfg.looked_at_again(|| false, || true);
+        assert_eq!(
+            (now.detect_hw.as_str(), now.software_detect),
+            ("vaapi", false)
+        );
+        // One that was there is not looked for again.
+        let mut cfg = PipelineConfig::default();
+        cfg.settle_detector(Some(&built_for), false, || true, || false);
+        let now = cfg.looked_at_again(|| panic!("asked"), || panic!("asked"));
+        assert!(!now.software_detect);
+    }
+
+    #[test]
+    fn nvidia_gpus_go_by_these_names() {
+        assert!(["nvidia0", "nvidia1", "nvidia12", "dxg"]
+            .iter()
+            .all(|d| is_nvidia_gpu(d)));
+        for other in ["nvidiactl", "nvidia-uvm", "nvidia-modeset", "nvidia", "dri"] {
+            assert!(!is_nvidia_gpu(other), "{other}");
+        }
     }
 
     #[test]

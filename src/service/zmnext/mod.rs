@@ -21,6 +21,7 @@ pub mod control;
 pub mod detail;
 pub mod detection;
 pub mod fit;
+pub mod gpu_fallback;
 pub mod graph;
 pub mod ingest;
 pub mod installed;

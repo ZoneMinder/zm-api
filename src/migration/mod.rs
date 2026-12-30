@@ -21,6 +21,7 @@ mod m20261205_000001_create_zmnext_monitor;
 mod m20261227_000001_create_zmnext_detection;
 mod m20261230_000001_create_audit_log;
 mod m20261230_000001_create_zmnext_results;
+mod m20261230_000002_keep_review_address;
 mod mysql_compat;
 pub mod schema_check;
 pub mod stamp;
@@ -48,6 +49,7 @@ impl MigratorTrait for Migrator {
         ));
         all.push(Box::new(m20261230_000001_create_zmnext_results::Migration));
         all.push(Box::new(m20261230_000001_create_audit_log::Migration));
+        all.push(Box::new(m20261230_000002_keep_review_address::Migration));
         all
     }
 }

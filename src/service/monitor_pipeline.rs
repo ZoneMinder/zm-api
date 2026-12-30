@@ -57,7 +57,7 @@ async fn generated(state: &AppState, monitor_id: u32) -> AppResult<MonitorPipeli
         })?;
     let synopsis = state.config.synopsis.enabled
         && state.config.synopsis.enabled_monitors.contains(&monitor_id);
-    let cfg = &state.config.zmnext.pipeline;
+    let cfg = &super::monitor_detection::pipeline_config(state, monitor_id).await;
     let worker = super::monitor_detection::worker(state);
     let detection = Detection::load(state.db(), cfg, worker.as_deref(), &monitor, synopsis).await?;
     let mut response = MonitorPipelineResponse::generated(
@@ -350,6 +350,10 @@ pub async fn worker_status(
         Some(mgr) => mgr.zmnext_worker_status(monitor_id).await.map(Into::into),
         None => None,
     };
+    let problems = match &state.daemon_manager {
+        Some(mgr) if use_zmnext => mgr.zmnext_problems(monitor_id).await,
+        _ => Vec::new(),
+    };
     Ok(
         crate::dto::response::monitor_pipeline::ZmNextWorkerStatusResponse {
             monitor_id,
@@ -361,6 +365,7 @@ pub async fn worker_status(
                 .source_router
                 .as_ref()
                 .and_then(|r| r.worker_status(monitor_id)),
+            problems,
         },
     )
 }
@@ -565,6 +570,10 @@ pub(super) async fn apply_to_worker(state: &AppState, monitor_id: u32) -> Worker
             tracing::warn!("monitor {monitor_id}: its zm-next doesn't have {what}; left out");
         }
     }
+    crate::service::zmnext::pipeline::let_rules_pick_sounds(
+        &mut pipeline,
+        &state.config.zmnext.pipeline,
+    );
     let salt = match crate::service::zmnext::secrets::secrets_salt(
         &state.config.zmnext.secrets.key_file,
         monitor_id,
