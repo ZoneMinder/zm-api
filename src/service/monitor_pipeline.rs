@@ -133,6 +133,14 @@ pub async fn replace(
     scope: &MonitorScope,
 ) -> AppResult<MonitorPipelineResponse> {
     crate::service::monitor::get_by_id(state, monitor_id, scope).await?;
+    let previous = repo::monitor_pipeline::find_by_monitor(state.db(), monitor_id).await?;
+    let saved = previous
+        .as_ref()
+        .and_then(|row| serde_json::from_str::<Value>(&row.graph_json).ok());
+    let mut graph_doc = graph_doc;
+    if let Some(saved) = &saved {
+        crate::service::zmnext::secrets::forget_old_address(saved, &mut graph_doc);
+    }
     graph::validate_graph(&graph_doc).map_err(AppError::BadRequestError)?;
     let with_models = with_models(state, &graph_doc)
         .await?
@@ -150,17 +158,12 @@ pub async fn replace(
 
     // Secret values go to the encrypted store; the saved graph holds only
     // `{"$secret": ...}` references.
-    let previous = repo::monitor_pipeline::find_by_monitor(state.db(), monitor_id).await?;
-    let saved = previous
-        .as_ref()
-        .and_then(|row| serde_json::from_str::<Value>(&row.graph_json).ok());
     if let Some(name) = crate::service::zmnext::secrets::redirected(saved.as_ref(), &graph_doc) {
         return Err(AppError::BadRequestError(format!(
             "`{{\"$secret\": \"{name}\"}}` keeps a stored secret only while it is used in the \
              same place and sent to the same destination; give the value again"
         )));
     }
-    let mut graph_doc = graph_doc;
     let key_file = &state.config.zmnext.secrets.key_file;
     crate::service::zmnext::secrets::stash_secrets(
         state.db(),

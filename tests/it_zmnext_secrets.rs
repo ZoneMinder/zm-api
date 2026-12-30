@@ -219,3 +219,55 @@ async fn a_legacy_graph_is_migrated_on_read_and_resolves_for_the_worker() {
     cleanup(&db, monitor.id).await;
     let _ = std::fs::remove_dir_all(&key_dir);
 }
+
+/// A vision model's key goes to the company its `provider` names. Whoever changes
+/// that has to know the key.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn a_stored_key_is_not_sent_to_another_provider() {
+    let (app, key_dir) = app_with_key("provider").await;
+    let db = get_test_db().await.unwrap();
+    let monitor = insert_monitor(&db, "zmnext_provider").await.unwrap();
+    let _mon = RowGuard::monitor(monitor.id);
+    let path = format!("/api/v3/monitors/{}/pipeline", monitor.id);
+    let put = |kind: &str, cfg: Value| {
+        let graph = json!({ "plugins": [ { "id": "ai", "kind": kind, "cfg": cfg } ] });
+        app.request(Method::PUT, &path)
+            .bearer(&superuser_token())
+            .json(&graph)
+            .send()
+    };
+    let kept = json!({ "$secret": "ai.api_key" });
+    let local = "http://localhost:8080/v1/chat/completions";
+    for kind in ["describe_vlm", "llm_event_review"] {
+        let first = json!({ "provider": "local", "server_url": local, "api_key": SECRETS[2] });
+        let saved = put(kind, first).await;
+        assert_eq!(saved.status(), StatusCode::OK, "{}", saved.text());
+        assert_no_secret(&saved.text(), "PUT response");
+
+        for provider in ["openai", "custom"] {
+            let stolen = json!({ "provider": provider, "server_url": local, "api_key": kept });
+            let refused = put(kind, stolen).await;
+            assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{provider}");
+            assert!(refused.text().contains("ai.api_key"), "{}", refused.text());
+        }
+        for key in ["api_key_file", "api_key_env"] {
+            let looked_up = json!({ "provider": "openai", key: "HOME" });
+            let refused = put(kind, looked_up).await;
+            assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{key}");
+        }
+
+        // With the key, it moves, and leaves the old address behind.
+        let moved = json!({ "provider": "openai", "server_url": local, "model": "m",
+                            "api_key": SECRETS[0] });
+        let saved = put(kind, moved).await;
+        assert_eq!(saved.status(), StatusCode::OK, "{}", saved.text());
+        let body: Value = saved.json();
+        assert_eq!(
+            body["graph"]["plugins"][0]["cfg"],
+            json!({ "provider": "openai", "model": "m", "api_key": kept })
+        );
+    }
+    cleanup(&db, monitor.id).await;
+    let _ = std::fs::remove_dir_all(&key_dir);
+}
