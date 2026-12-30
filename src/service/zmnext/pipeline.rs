@@ -762,6 +762,10 @@ pub fn fill_monitor_frame(doc: &mut Value, monitor: &MonitorFrame) {
         }
         match kind.as_str() {
             "store_snapshot" => set_cfg(node, "root", json!(monitor.snapshot_dir)),
+            // Only when it is off, since an older store doesn't know the setting.
+            "store" if !monitor.record_audio => {
+                set_cfg(node, "record_audio", json!(false));
+            }
             // The masked recording takes its sound from the encoder too.
             "encode_ffmpeg" if monitor.record_audio && !monitor.stored => {
                 set_cfg(node, "output_audio", json!(true));
@@ -2119,6 +2123,23 @@ pub(crate) mod tests {
             fill_monitor_frame(&mut doc, &monitor);
             let encode = &find(&doc, "encode_ffmpeg").unwrap()["cfg"];
             assert_eq!(encode["output_audio"], sound);
+        }
+    }
+
+    /// The recorder takes the camera's sound by itself, with zones or without.
+    #[test]
+    fn a_recording_has_no_sound_when_the_monitor_records_none() {
+        for zones in [vec![], vec![privacy_zone()]] {
+            for (record_audio, sent) in [(true, Value::Null), (false, json!(false))] {
+                let mut doc = made(&test_cfg(), &zones, Analysis::Detect);
+                let monitor = MonitorFrame {
+                    record_audio,
+                    ..frame(1920, 1080, false)
+                };
+                fill_monitor_frame(&mut doc, &monitor);
+                let store = &find(&doc, "store").unwrap()["cfg"];
+                assert_eq!(store["record_audio"], sent, "{doc}");
+            }
         }
     }
 
