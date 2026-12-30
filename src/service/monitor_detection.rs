@@ -20,7 +20,7 @@ use crate::service::zmnext::detection::{problems, Detection, Settings};
 use crate::service::zmnext::models::no_model;
 use crate::service::zmnext::{control::PathError, graph, installed, onnx_info, pipeline};
 
-async fn visible(
+pub(super) async fn visible(
     state: &AppState,
     monitor_id: u32,
     scope: &MonitorScope,
@@ -53,7 +53,7 @@ pub(super) async fn pipeline_config(
 }
 
 /// Whether the monitor's detector takes its settings from here.
-async fn in_use(state: &AppState, monitor_id: u32) -> AppResult<bool> {
+pub(super) async fn in_use(state: &AppState, monitor_id: u32) -> AppResult<bool> {
     Ok(runs_here(state, monitor_id).await
         && repo::monitor_pipeline::find_by_monitor(state.db(), monitor_id)
             .await?

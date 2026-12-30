@@ -1,4 +1,4 @@
-use crate::handlers::{monitor, monitor_detection, monitor_pipeline};
+use crate::handlers::{monitor, monitor_detection, monitor_pipeline, vision};
 use crate::server::state::AppState;
 use crate::util::middleware::auth_middleware;
 use axum::{
@@ -46,6 +46,10 @@ pub fn add_monitor_routes(router: Router<AppState>) -> Router<AppState> {
                 .delete(monitor_detection::delete_monitor_detection),
         )
         .route(
+            &format!("{}/monitors/{{id}}/vision", api_prefix),
+            get(vision::get_monitor_vision).put(vision::put_monitor_vision),
+        )
+        .route(
             &format!("{}/monitors/{{id}}/zmnext", api_prefix),
             get(monitor_pipeline::get_monitor_zmnext_status)
                 .post(monitor_pipeline::enable_monitor_zmnext)
@@ -78,6 +82,23 @@ pub fn add_zmnext_routes(router: Router<AppState>) -> Router<AppState> {
         .route(
             "/api/v3/zmnext/models",
             get(monitor_detection::list_zmnext_models),
+        )
+        .layer(middleware::from_fn(auth_middleware));
+    router.merge(protected)
+}
+
+/// Who describes and reviews events, for the whole installation.
+pub fn add_vision_routes(router: Router<AppState>) -> Router<AppState> {
+    let protected = Router::new()
+        .route(
+            "/api/v3/zmnext/vision",
+            get(vision::get_vision_settings)
+                .put(vision::put_vision_settings)
+                .delete(vision::delete_vision_settings),
+        )
+        .route(
+            "/api/v3/zmnext/vision/test",
+            axum::routing::post(vision::test_vision_settings),
         )
         .layer(middleware::from_fn(auth_middleware));
     router.merge(protected)

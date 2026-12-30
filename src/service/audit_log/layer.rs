@@ -287,6 +287,9 @@ fn key(rule: &Rule, params: &RawPathParams, actor: &Actor) -> Key {
     if rule.op == Op::Create {
         return Vec::new();
     }
+    if rule.key == rules::ONLY_ROW {
+        return vec![("id", "1".to_string())];
+    }
     rule.key
         .iter()
         .filter_map(|(field, param)| {

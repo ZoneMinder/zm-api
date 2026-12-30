@@ -2822,7 +2822,12 @@ pub(crate) mod tests {
         children.map(|n| n["kind"].as_str().unwrap()).collect()
     }
 
-    const ADDED: [&str; 4] = ["describe_vlm", "tracker", "alert_policy", "llm_event_review"];
+    const ADDED: [&str; 4] = [
+        "describe_vlm",
+        "tracker",
+        "alert_policy",
+        "llm_event_review",
+    ];
 
     #[test]
     fn descriptions_are_made_from_the_stream_the_detector_uses() {

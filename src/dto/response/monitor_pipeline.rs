@@ -97,6 +97,9 @@ pub struct ZmNextWorkerStatusResponse {
     /// What the monitor does without and what to do about it, in words for the
     /// operator. Empty when nothing is wrong.
     pub problems: Vec<String>,
+    /// `problems` again, in the same order, each with whether it stops the
+    /// recording.
+    pub problem_details: Vec<crate::daemon::manager::Problem>,
 }
 
 /// Result of checking a pipeline graph without saving it.

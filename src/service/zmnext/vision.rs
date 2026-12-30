@@ -181,7 +181,10 @@ pub fn check(choice: &Choice) -> Vec<PathError> {
     let mut errors = Vec::new();
     let mut wrong = |field: &str, why: String| errors.push(PathError::new(field, why));
     if choice.model.is_empty() {
-        wrong("model", "give the name of a model that takes pictures".into());
+        wrong(
+            "model",
+            "give the name of a model that takes pictures".into(),
+        );
     } else if choice.model.chars().count() > LONGEST_MODEL
         || choice.model.chars().any(char::is_control)
     {

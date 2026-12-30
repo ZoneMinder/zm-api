@@ -292,6 +292,12 @@ const ZONE_EDIT_SETTLE: std::time::Duration = std::time::Duration::from_secs(1);
 /// The monitor's zones changed: give its running zm-next worker the new ones,
 /// shortly and in the background. Does nothing for a monitor without one.
 pub fn zones_changed(state: &AppState, monitor_id: u32) {
+    refresh_soon(state, monitor_id, "zones");
+}
+
+/// Give the monitor's zm-next worker, if it has one, a pipeline made anew because
+/// `what` changed. Shortly and in the background.
+pub(super) fn refresh_soon(state: &AppState, monitor_id: u32, what: &'static str) {
     /// Monitors with an apply already on its way.
     static PENDING: std::sync::LazyLock<dashmap::DashSet<u32>> =
         std::sync::LazyLock::new(Default::default);
@@ -314,7 +320,7 @@ pub fn zones_changed(state: &AppState, monitor_id: u32) {
             return;
         }
         if mgr.zmnext_worker_running(monitor_id).await {
-            tracing::info!("monitor {monitor_id}: zones changed; updating its zm-next worker");
+            tracing::info!("monitor {monitor_id}: {what} changed; updating its zm-next worker");
             apply_or_log(&state, monitor_id).await;
         } else if let Err(e) = mgr.refresh_zmnext_payload(monitor_id).await {
             // Down, perhaps waiting to be restarted after a crash.
@@ -350,7 +356,7 @@ pub async fn worker_status(
         Some(mgr) => mgr.zmnext_worker_status(monitor_id).await.map(Into::into),
         None => None,
     };
-    let problems = match &state.daemon_manager {
+    let problem_details = match &state.daemon_manager {
         Some(mgr) if use_zmnext => mgr.zmnext_problems(monitor_id).await,
         _ => Vec::new(),
     };
@@ -365,7 +371,8 @@ pub async fn worker_status(
                 .source_router
                 .as_ref()
                 .and_then(|r| r.worker_status(monitor_id)),
-            problems,
+            problems: problem_details.iter().map(|p| p.text.clone()).collect(),
+            problem_details,
         },
     )
 }
