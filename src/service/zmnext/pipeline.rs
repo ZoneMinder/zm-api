@@ -531,7 +531,7 @@ pub fn fill_monitor_frame(doc: &mut Value, monitor: &MonitorFrame) {
         match kind {
             "review_export" | "motion_pixel_diff" => true,
             "lpr" | "privacy_mask" => false,
-            "motion_gate" | "detect_onnx" => true,
+            "motion_gate" | "detect_onnx" | "encode_ffmpeg" => true,
             _ => stored && super::graph::may_set(kind, "frame_width"),
         }
     }
@@ -585,6 +585,26 @@ pub fn fill_monitor_frame(doc: &mut Value, monitor: &MonitorFrame) {
         if own_size && is_detectors_decoder(node) && cfg_value(node, "scale").is_none() {
             let (width, height) = detector_picture(main, model_side(node));
             set_cfg(node, "scale", json!(format!("{width}x{height}")));
+        }
+        // An encoder has to know the size beforehand, so its pictures are made that
+        // size, whatever the camera sends.
+        if !monitor.stored
+            && kind == "decode_ffmpeg"
+            && any_node(node, &|n| n["kind"] == "encode_ffmpeg")
+        {
+            let (width, height) = main.unwrap_or_else(|| {
+                tracing::warn!(
+                    "monitor {} has privacy zones and no known size, so it is recorded at \
+                     1920x1080. Set its width and height to the camera's",
+                    monitor.monitor_id
+                );
+                (1920, 1080)
+            });
+            set_cfg(
+                node,
+                "scale",
+                json!(format!("{}x{}", width & !1, height & !1)),
+            );
         }
         let size = match kind.as_str() {
             "decode_ffmpeg" => decoded(node, main, streams),
@@ -848,6 +868,9 @@ fn build_capture_node(
 pub(super) const MAIN_STREAM: u64 = 0;
 /// The monitor's `SecondPath`.
 const SUB_STREAM: u64 = 1;
+/// The masked picture of a monitor with privacy zones, encoded again. It has a
+/// number of its own because the camera's stream comes with other codec data.
+const MASKED_STREAM: u64 = 100;
 
 fn stream_json(id: u64, url: &str, username: &str, password: &str, transport: &str) -> Value {
     let mut stream = json!({
@@ -1326,11 +1349,12 @@ fn build_privacy_transcode_pipeline(
         }
     }
     if mode.records() {
-        let store = build_store_node(monitor_id, cfg, mode, events_root, &children);
+        let mut store = build_store_node(monitor_id, cfg, mode, events_root, &children);
+        store["cfg"]["stream_filter"] = json!([MASKED_STREAM]);
         let encode = json!({
             "id": "encode",
             "kind": "encode_ffmpeg",
-            "cfg": { "codec": "h264", "hwaccel": "none" },
+            "cfg": { "codec": "h264", "hwaccel": "none", "output_stream_id": MASKED_STREAM },
             "queue_depth": 8,
             "children": [store],
         });
@@ -1658,10 +1682,7 @@ mod tests {
         assert_eq!(mask["cfg"]["units"], "percent");
         let detect = find(mask, "detect_onnx").unwrap();
         assert_eq!(detect["cfg"]["frame_width"], 640);
-        // The recording is made as before, from pictures of full size.
-        assert_eq!(recording["cfg"], json!({"output_format": "yuv420p"}));
         assert_eq!(recording["children"][0]["cfg"], mask["cfg"]);
-        assert!(find(recording, "store").is_some());
         assert!(find(recording, "detect_onnx").is_none());
 
         // Pixels of a picture whose size nobody knows can't be placed on another.
@@ -1677,6 +1698,33 @@ mod tests {
         let doc = made(&test_cfg(), &lost, Analysis::Detect);
         assert!(find(&doc, "detect_onnx").is_none(), "{doc}");
         assert!(find(&doc, "store").is_some(), "{doc}");
+    }
+
+    /// The encoder makes nothing until it is told the size of its pictures, and
+    /// announces its video beside the camera's.
+    #[test]
+    fn the_masked_recording_has_a_size_and_a_stream_of_its_own() {
+        let recorded = |width, height| {
+            let mut doc = made(&test_cfg(), &[privacy_zone()], Analysis::Detect);
+            fill_monitor_frame(&mut doc, &frame(width, height, false));
+            let decode = doc["plugins"][0]["children"][1].clone();
+            let encode = find(&decode, "encode_ffmpeg").unwrap()["cfg"].clone();
+            let store = find(&decode, "store").unwrap()["cfg"].clone();
+            assert_eq!(store["stream_filter"], json!([encode["output_stream_id"]]));
+            assert!(![0, 1].contains(&encode["output_stream_id"].as_u64().unwrap()));
+            assert_eq!(decode["cfg"]["output_format"], "yuv420p");
+            let size = format!("{}x{}", encode["frame_width"], encode["frame_height"]);
+            assert_eq!(decode["cfg"]["scale"], size);
+            size
+        };
+        assert_eq!(recorded(2688, 1520), "2688x1520");
+        assert_eq!(recorded(1279, 719), "1278x718", "yuv420p needs even sides");
+        assert_eq!(recorded(0, 0), "1920x1080", "not known");
+        let plain = made(&test_cfg(), &[], Analysis::Detect);
+        assert_eq!(
+            find(&plain, "store").unwrap()["cfg"]["stream_filter"],
+            json!([0])
+        );
     }
 
     #[test]
