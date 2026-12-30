@@ -212,9 +212,10 @@ The detector on the processor:
 - Movement alone starts no recording and no alarm. To record on movement without a
   detection, leave `"detection"` and `"tracked_detection"` out of
   `zmnext.pipeline.trigger_types`.
-- With a zm-next built for OpenVINO, `detect_hw = "openvino"` looks at more
-  pictures, but it takes every core it can get: on the same machine, up to 6 cores
-  for one camera.
+- With a zm-next built for OpenVINO, `detect_hw = "openvino"` looks at about a
+  fifth more pictures on the same core. Before version 1.2.0 of `detect_onnx` it
+  can't be limited to one: on the same machine, it took up to 6 cores for one
+  camera.
 
 A stored pipeline that uses `decode_detect` finds nothing on such a server. Delete
 it, and the one zm-api makes there is a good start for a new one.
@@ -229,7 +230,8 @@ there is one, so what is said above about zones and limits goes for them too.
   recorded at 1920x1080. When the processor can't keep up, these recordings lose
   pictures: eight such cameras with something moving on each lost a third of them
   on four cores. A zm-next with version 1.2.0 of `detect_onnx` lets the recording go
-  first.
+  first, and then they lose next to none. That doesn't work under a processor quota
+  such as `docker run --cpus 4`. Use `--cpuset-cpus` to limit a container.
 - A zone in pixels, from ZoneMinder before 1.37, can't be placed without the width
   and height. Nothing is recorded or detected until they are set. The log and
   `problems` in `GET /api/v3/monitors/{id}/zmnext` say so.

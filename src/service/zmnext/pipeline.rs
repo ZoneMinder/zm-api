@@ -1302,9 +1302,9 @@ fn execution_provider(hw: &str, gpu_works: impl FnOnce() -> bool) -> &'static st
 /// the detector idle on a still picture. While something moves, the detector
 /// takes the newest picture each time it is ready and the rest are dropped. On a
 /// processor it has one thread, so a camera never takes much more than one core.
-/// OpenVINO looks at more pictures there, but on every core, and zm-next can't
-/// limit it, so that is only for who asks for it with `detect_hw`. Recording goes
-/// before detecting when the processor can't do both.
+/// OpenVINO is somewhat faster there, but an older zm-next can't keep it from
+/// taking every core, so that is only for who asks for it with `detect_hw`.
+/// Recording goes before detecting when the processor can't do both.
 ///
 /// The gate compares with the picture of some seconds ago as well, and lets one
 /// through now and then, so that somebody who is far away or slow is seen. A
@@ -1332,6 +1332,8 @@ fn software_detector(
     }
     if cfg.software_detect && hw == "openvino" {
         detect_cfg["openvino_device"] = json!("CPU");
+        // Its own default, but OpenVINO only keeps to it when told.
+        detect_cfg["threads"] = json!(1);
     }
     let gate = json!({
         "id": DETECTOR_GATE,
@@ -1600,13 +1602,13 @@ pub(crate) mod tests {
             };
             let detect = made(&cfg, &[privacy_zone()], Analysis::Detect);
             let cfg = find(&detect, "detect_onnx").unwrap()["cfg"].clone();
-            (cfg["ep"].clone(), cfg["openvino_device"].clone())
+            json!([cfg["ep"], cfg["openvino_device"], cfg["threads"]])
         };
-        assert_eq!(ep("openvino", true), (json!("openvino"), json!("CPU")));
+        assert_eq!(ep("openvino", true), json!(["openvino", "CPU", 1]));
         // zm-next's own default, an Intel GPU.
-        assert_eq!(ep("openvino", false), (json!("openvino"), Value::Null));
+        assert_eq!(ep("openvino", false), json!(["openvino", null, null]));
         for hw in ["auto", "cpu", "cuda", "vaapi"] {
-            assert_eq!(ep(hw, true), (json!("cpu"), Value::Null), "{hw}");
+            assert_eq!(ep(hw, true), json!(["cpu", null, null]), "{hw}");
         }
     }
 
