@@ -34,6 +34,7 @@ use crate::dto::response::media_jobs::{MediaJobProgress, MediaJobResponse};
 use crate::dto::response::redactions::{RedactionPreviewResponse, RedactionResult};
 use crate::entity::events::Model as EventModel;
 use crate::entity::media_jobs;
+use crate::entity::sea_orm_active_enums::{Orientation, Units, ZoneType};
 use crate::error::{AppError, AppResult, Resource, ResourceType};
 use crate::server::state::AppState;
 use crate::service::media_job_store::{self as store, JobStore, NewJob};
@@ -162,6 +163,7 @@ async fn enqueue(
             "a redacted copy needs zm-next with zm-redact installed on this server".into(),
         ));
     }
+    privacy_zones(state, &event).await?;
     params.insert("requested_by".into(), json!(claims.user));
     let owner = state
         .cluster
@@ -235,6 +237,49 @@ pub async fn enqueue_copy(
         return Err(AppError::InternalServerError("not an object".into()));
     };
     enqueue(state, scope, claims, event_id, KIND_COPY, params).await
+}
+
+/// The monitor's privacy zones, in percent of this recording's picture.
+///
+/// They are drawn on the picture as the monitor shows it. When it turns or flips
+/// that, ZoneMinder stores the recording turned, or as it was with a mark for
+/// players, and zm-next stores it as it was. The row doesn't say which, so there is
+/// no telling where in the file a zone is.
+async fn privacy_zones(state: &AppState, event: &EventModel) -> AppResult<Vec<Value>> {
+    let refuse = |why: &str| Err(AppError::ConflictError(why.into()));
+    let mut zones = crate::repo::zones::find_by_monitor(state.db(), event.monitor_id).await?;
+    zones.retain(|z| z.r#type == ZoneType::Privacy);
+    if zones.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(monitor) = crate::repo::monitors::find_by_id(state.db(), event.monitor_id).await?
+    else {
+        return refuse("the event's monitor is gone");
+    };
+    if [&event.orientation, &monitor.orientation]
+        .iter()
+        .any(|o| **o != Orientation::Rotate0)
+    {
+        return refuse(
+            "the monitor turns or flips its picture and has a privacy zone, and zm-api can't \
+             tell where that zone is in the recording",
+        );
+    }
+    let now = crate::repo::monitors::capture_size(&monitor);
+    let mut size = (event.width, event.height);
+    if size.0 == 0 || size.1 == 0 {
+        size = now;
+    }
+    if size != now && now.0 > 0 && zones.iter().any(|z| z.units == Units::Pixels) {
+        return refuse(
+            "the monitor's picture has another size now, and it has a privacy zone in pixels, so \
+             zm-api can't tell where that zone is in the recording",
+        );
+    }
+    match pipeline::privacy_percent(&zones, size.0.into(), size.1.into()) {
+        Some(regions) => Ok(regions),
+        None => refuse("a privacy zone of the monitor can't be placed on the picture"),
+    }
 }
 
 // ---- Results ------------------------------------------------------------------
@@ -572,16 +617,9 @@ async fn make(
 ) -> Result<(String, String), String> {
     let dir = &folder(state, job.id);
     let copies = job.kind == KIND_COPY;
-    let monitor = crate::repo::monitors::find_by_id(state.db(), event.monitor_id)
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or("the event's monitor is gone")?;
-    let zones = crate::repo::zones::find_by_monitor(state.db(), monitor.id)
+    let regions = privacy_zones(state, event)
         .await
         .map_err(|e| e.to_string())?;
-    let (width, height) = crate::repo::monitors::capture_size(&monitor);
-    let regions = pipeline::privacy_percent(&zones, width.into(), height.into())
-        .ok_or("a privacy zone of the monitor can't be placed on the picture")?;
 
     // What an interrupted run left behind.
     delete_files(state, job.id)

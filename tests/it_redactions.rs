@@ -21,8 +21,8 @@ use common::isolated::IsolatedDb;
 use rust_decimal::Decimal;
 use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait, Set};
 use serde_json::{json, Value};
-use zm_api::entity::sea_orm_active_enums::{Scheme, Units, ZoneType};
-use zm_api::entity::{events, media_jobs, zones};
+use zm_api::entity::sea_orm_active_enums::{Orientation, Scheme, Units, ZoneType};
+use zm_api::entity::{events, media_jobs, monitors, zones};
 use zm_api::server::state::AppState;
 use zm_api::service::media_job_store::{FileJobs, JobStore};
 use zm_api::service::media_jobs::run_pending;
@@ -176,6 +176,15 @@ impl Setup {
         };
         change(&mut event);
         event.update(&self.db).await.unwrap();
+    }
+
+    async fn change_monitor(&self, change: impl FnOnce(&mut monitors::ActiveModel)) {
+        let mut monitor = monitors::ActiveModel {
+            id: Set(self.monitor),
+            ..Default::default()
+        };
+        change(&mut monitor);
+        monitor.update(&self.db).await.unwrap();
     }
 
     async fn privacy_zone(&self, units: Units, coords: &str) {
@@ -432,8 +441,12 @@ async fn a_failed_job_leaves_no_copy() {
     }
 
     // A privacy zone that can't be placed would show what it hides.
+    let (_, waiting) = s.post("", &token, &ask).await;
     s.privacy_zone(Units::Percent, "").await;
-    let job = s.done("", &token, &ask).await;
+    let (status, body) = s.post("", &token, &ask).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(run_pending(&s.state).await, 1);
+    let (_, job) = s.get(&format!("/{}", waiting["id"]), &token).await;
     assert_eq!(job["status"], "failed", "{job}");
     assert!(
         job["error"].as_str().unwrap().contains("privacy zone"),
@@ -608,6 +621,74 @@ async fn only_for_events_the_caller_may_see() {
         StatusCode::SERVICE_UNAVAILABLE
     );
     assert!(Path::new(&s.recording()).exists());
+}
+
+/// ZoneMinder draws the zones on the turned picture, and a recording may be
+/// stored turned or not. The copy must not cover the wrong place.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn privacy_zones_are_placed_on_this_recording_or_there_is_no_copy() {
+    let s = Setup::new(true).await;
+    let token = viewer(4001);
+    let ask = json!({"cover": ["people"]});
+    s.change_monitor(|m| {
+        m.width = Set(640);
+        m.height = Set(360);
+        m.orientation = Set(Orientation::Rotate90);
+    })
+    .await;
+    // Nothing has to be placed on this one.
+    let job = s.done("", &token, &ask).await;
+    assert_eq!(job["status"], "done", "{job}");
+
+    s.privacy_zone(Units::Pixels, "0,0 319,0 319,359 0,359")
+        .await;
+    let refused = |why: &'static str| {
+        let (s, token, ask) = (&s, &token, &ask);
+        async move {
+            for rest in ["", "/preview"] {
+                let (status, body) = s.post(rest, token, ask).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{rest}: {body}");
+                assert!(body.to_string().contains(why), "{rest}: {body}");
+            }
+        }
+    };
+    refused("turns or flips").await;
+    s.change_monitor(|m| m.orientation = Set(Orientation::FlipVert))
+        .await;
+    refused("turns or flips").await;
+    // The monitor was put right after it recorded this.
+    s.change_monitor(|m| m.orientation = Set(Orientation::Rotate0))
+        .await;
+    s.change_event(|e| e.orientation = Set(Orientation::Rotate270))
+        .await;
+    refused("turns or flips").await;
+    s.change_event(|e| e.orientation = Set(Orientation::Rotate0))
+        .await;
+
+    let job = s.done("", &token, &ask).await;
+    assert_eq!(job["status"], "done", "{job}");
+    let right = s.asked()["regions"][0][1][0].as_f64().unwrap();
+    assert!((right - 50.0).abs() < 0.3, "{right}");
+
+    // It changes while the job waits.
+    let (_, job) = s.post("", &token, &ask).await;
+    s.change_monitor(|m| m.orientation = Set(Orientation::FlipHori))
+        .await;
+    assert_eq!(run_pending(&s.state).await, 1);
+    let (_, job) = s.get(&format!("/{}", job["id"]), &token).await;
+    assert_eq!(job["status"], "failed", "{job}");
+    assert!(job["error"].as_str().unwrap().contains("turns or flips"));
+    s.change_monitor(|m| m.orientation = Set(Orientation::Rotate0))
+        .await;
+
+    // Pixels of a picture that has another size now.
+    s.change_event(|e| {
+        e.width = Set(1280);
+        e.height = Set(720);
+    })
+    .await;
+    refused("another size").await;
 }
 
 /// `[redact].dir` can point at a folder with other things in it.
