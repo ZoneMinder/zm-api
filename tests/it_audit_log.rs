@@ -783,7 +783,7 @@ async fn a_retention_pass_is_one_entry() {
     ))
     .await
     .unwrap();
-    f.db.execute_unprepared("INSERT INTO Monitors (Id, Name) VALUES (1, 'Door')")
+    f.db.execute_unprepared("INSERT INTO Monitors (Id, Name, Device) VALUES (1, 'Door', '')")
         .await
         .unwrap();
     for id in 1..=4 {
@@ -835,9 +835,11 @@ async fn a_relayed_request_is_recorded_by_the_server_that_did_it() {
         db.execute_unprepared("INSERT INTO Servers (Id, Name) VALUES (1, 'one'), (2, 'two'); ")
             .await
             .unwrap();
-        db.execute_unprepared("INSERT INTO Monitors (Id, Name, ServerId) VALUES (1, 'Far', 2)")
-            .await
-            .unwrap();
+        db.execute_unprepared(
+            "INSERT INTO Monitors (Id, Name, Device, ServerId) VALUES (1, 'Far', '', 2)",
+        )
+        .await
+        .unwrap();
         let mut state = AppState::for_test_with_db(own.connect().await);
         let mut config = ClusterConfig {
             connect_timeout_secs: 1,
