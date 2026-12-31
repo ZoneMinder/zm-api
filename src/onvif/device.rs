@@ -81,6 +81,8 @@ impl Capabilities {
         ServiceUrls {
             device: self.device.unwrap_or_else(|| device_fallback.to_string()),
             media: self.media,
+            // `GetCapabilities` has no entry for Media2.
+            media2: None,
             ptz: self.ptz,
             events: self.events,
         }
@@ -230,14 +232,15 @@ fn services_to_urls(services: &[Service], device_fallback: &str) -> ServiceUrls 
         };
         // Namespaces look like `http://www.onvif.org/ver10/media/wsdl` (Media)
         // or `http://www.onvif.org/ver20/media/wsdl` (Media2, Profile T). Both
-        // contain `/media/wsdl`, so match the version explicitly: the current
-        // `MediaClient` speaks the ver10 protocol, so ver10 is always preferred
-        // for `urls.media` and ver20/unversioned is only a fallback.
+        // contain `/media/wsdl`, so match the version explicitly: each has its
+        // own client. An unversioned one is taken for ver10.
         if ns.contains("/device/wsdl") {
             urls.device = addr;
         } else if ns.contains("/ver10/media/wsdl") {
             urls.media = Some(addr);
-        } else if ns.contains("/ver20/media/wsdl") || ns.contains("/media/wsdl") {
+        } else if ns.contains("/ver20/media/wsdl") {
+            urls.media2 = Some(addr);
+        } else if ns.contains("/media/wsdl") {
             if urls.media.is_none() {
                 urls.media = Some(addr);
             }
@@ -729,11 +732,9 @@ mod tests {
     }
 
     #[test]
-    fn services_prefer_ver10_media_over_media2() {
-        // A Profile-T device advertises both ver10 Media and ver20 Media2 (both
-        // namespaces contain `/media/wsdl`). `urls.media` drives the ver10
-        // MediaClient, so it must resolve to the ver10 XAddr regardless of the
-        // order the services appear in.
+    fn services_tell_media_and_media2_apart() {
+        // A camera can list both ver10 Media and ver20 Media2, in any order,
+        // and both namespaces contain `/media/wsdl`.
         let svc = |ns: &str, addr: &str| Service {
             namespace: Some(ns.to_string()),
             xaddr: Some(addr.to_string()),
@@ -753,16 +754,13 @@ mod tests {
         ] {
             let urls = services_to_urls(&order, "http://fallback");
             assert_eq!(urls.media.as_deref(), Some(media10));
+            assert_eq!(urls.media2.as_deref(), Some(media20));
         }
 
-        // Media2-only device: fall back to the ver20 XAddr.
         let only20 = vec![svc("http://www.onvif.org/ver20/media/wsdl", media20)];
-        assert_eq!(
-            services_to_urls(&only20, "http://fallback")
-                .media
-                .as_deref(),
-            Some(media20)
-        );
+        let urls = services_to_urls(&only20, "http://fallback");
+        assert_eq!(urls.media, None);
+        assert_eq!(urls.media2.as_deref(), Some(media20));
     }
 
     #[test]

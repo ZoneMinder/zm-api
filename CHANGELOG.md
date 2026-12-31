@@ -48,6 +48,17 @@ recognisable path forward.
 - An event that zm-next detected something in, but did not describe, could not be
   found.
 - A generated answer no longer cites events that were not in the results.
+- **Cameras with the newer ONVIF media service (Media2, Profile T)** are read
+  through it when you inspect or onboard them, so H.265 streams come with their
+  encoding and size. Where a camera's Media2 fails, zm-api asks the older service
+  instead, call by call. Tested against a fake camera, not yet against real ones.
+- **zm-api logs in with HTTP Digest** (MD5 or SHA-256) to ONVIF cameras that ask
+  for it. Before, it only offered WS-Security. It remembers which cameras asked,
+  so a wrong password fails once per call and not twice. Inspecting, PTZ and
+  events share this login; only inspecting has been tried, with the fake camera.
+- `POST /discovery/inspect` says in `analytics_metadata` whether the camera has a
+  metadata stream set up with its own analytics. It is `null` when the camera
+  doesn't say.
 
 ## [3.0.0-alpha.4]
 

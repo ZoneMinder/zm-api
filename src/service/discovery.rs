@@ -48,9 +48,9 @@ use crate::dto::request::monitor::{is_safe_onvif_url, CreateMonitorRequest};
 use crate::dto::response::MonitorResponse;
 use crate::entity::sea_orm_active_enums::MonitorType;
 use crate::error::{AppError, AppResult};
+use crate::onvif::camera_media::CameraMedia;
 use crate::onvif::device::DeviceClient;
 use crate::onvif::discovery::DiscoveryClient;
-use crate::onvif::media::{MediaClient, StreamTransport};
 use crate::onvif::types::{Credentials, ServiceUrls};
 use crate::onvif::{OnvifError, OnvifTransport};
 use crate::server::state::AppState;
@@ -131,7 +131,8 @@ pub struct InspectResult {
     pub serial_number: Option<String>,
     /// Hardware identifier, if reported.
     pub hardware_id: Option<String>,
-    /// Resolved Media service XAddr, if the device advertises one.
+    /// Resolved Media service XAddr, if the device advertises one. The older
+    /// service's if there are both, else Media2's.
     pub media_service: Option<String>,
     /// PTZ service XAddr, if advertised.
     pub ptz_service: Option<String>,
@@ -139,6 +140,10 @@ pub struct InspectResult {
     pub events_service: Option<String>,
     /// The device's media profiles, each with its resolved stream URI.
     pub profiles: Vec<InspectProfile>,
+    /// Whether the device has a metadata stream configured with what its own
+    /// analytics detected (ONVIF Profile M). `null` when the device doesn't
+    /// say, which takes the Media2 service.
+    pub analytics_metadata: Option<bool>,
     /// Id of an existing monitor matching this device, if already onboarded.
     pub monitor_id: Option<u32>,
 }
@@ -205,11 +210,11 @@ async fn existing_monitor_for_url(state: &AppState, url: &str) -> Option<u32> {
 ///
 /// Enforces the SSRF gates (see the module docs) against `xaddr`, then queries
 /// `GetDeviceInformation` + `GetCapabilities` on the Device service and
-/// `GetProfiles` + `GetStreamUri` on the Media service (if advertised), folding
-/// the results into an [`InspectResult`].
+/// `GetProfiles` + `GetStreamUri` on the Media2 or Media service (if
+/// advertised), folding the results into an [`InspectResult`].
 ///
-/// `creds` are the optional WS-Security credentials for the device; pass `None`
-/// for cameras with authentication disabled.
+/// `creds` are the optional credentials for the device; pass `None` for cameras
+/// with authentication disabled.
 #[instrument(level = "debug", skip(state, creds), fields(xaddr = %xaddr))]
 pub async fn inspect(
     state: &AppState,
@@ -217,7 +222,6 @@ pub async fn inspect(
     creds: Option<Credentials>,
 ) -> AppResult<InspectResult> {
     info!("Inspecting ONVIF device.");
-    ensure_inspect_target_allowed(xaddr)?;
 
     // Its own client, which doesn't follow redirects: the device's address
     // was checked, and a redirect would take the request somewhere that
@@ -227,7 +231,18 @@ pub async fn inspect(
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| AppError::InternalServerError(format!("http client: {e}")))?;
-    let transport = OnvifTransport::new(client);
+    let mut result = inspect_device(OnvifTransport::new(client), xaddr, creds).await?;
+    result.monitor_id = existing_monitor_for_url(state, xaddr).await;
+    Ok(result)
+}
+
+/// The part of [`inspect`] that talks to the device, SSRF gates included.
+pub async fn inspect_device(
+    transport: OnvifTransport,
+    xaddr: &str,
+    creds: Option<Credentials>,
+) -> AppResult<InspectResult> {
+    ensure_inspect_target_allowed(xaddr)?;
 
     // --- Device service: identity + capabilities --------------------------
     let device = DeviceClient::new(transport.clone(), xaddr, creds.clone());
@@ -248,50 +263,54 @@ pub async fn inspect(
         firmware_version: info.firmware_version,
         serial_number: info.serial_number,
         hardware_id: info.hardware_id,
-        media_service: urls.media.clone(),
+        media_service: urls.media.clone().or_else(|| urls.media2.clone()),
         ptz_service: urls.ptz.clone(),
         events_service: urls.events.clone(),
         profiles: Vec::new(),
-        monitor_id: existing_monitor_for_url(state, xaddr).await,
+        analytics_metadata: None,
+        monitor_id: None,
     };
 
-    // --- Media service: profiles + stream URIs ----------------------------
-    if let Some(media_url) = urls.media.as_deref() {
-        // The media XAddr was surfaced by the device itself; still gate it, in
-        // case a hostile device points us at an off-network address.
-        if let Err(e) = ensure_inspect_target_allowed(media_url) {
-            warn!(error = %e, media_url, "Skipping media inspection: address not allowed.");
-        } else {
-            let media = MediaClient::new(transport, media_url, creds);
-            match media.get_profiles().await {
-                Ok(profiles) => {
-                    for p in profiles {
-                        let stream_uri = match media
-                            .get_stream_uri(&p.token, StreamTransport::RtspUnicast)
-                            .await
-                        {
-                            Ok(uri) => Some(uri.uri),
-                            Err(e) => {
-                                warn!(error = %e, token = %p.token,
-                                    "GetStreamUri failed for profile.");
-                                None
-                            }
-                        };
-                        result.profiles.push(InspectProfile {
-                            token: p.token,
-                            name: p.name,
-                            encoding: p.encoding,
-                            width: p.width,
-                            height: p.height,
-                            stream_uri,
-                        });
-                    }
-                }
-                Err(e) => {
-                    warn!(error = %e, "GetProfiles failed; returning identity only.");
-                }
+    // --- Media services: profiles + stream URIs ---------------------------
+    // The device itself gave these addresses; still gate them, in case a
+    // hostile one points us off the network.
+    let allowed = |url: &Option<String>| {
+        let url = url.clone()?;
+        match ensure_inspect_target_allowed(&url) {
+            Ok(()) => Some(url),
+            Err(e) => {
+                warn!(error = %e, url, "Skipping media service: address not allowed.");
+                None
             }
         }
+    };
+    let (media2_url, media_url) = (allowed(&urls.media2), allowed(&urls.media));
+    if media2_url.is_some() || media_url.is_some() {
+        let media = CameraMedia::new(
+            transport,
+            media2_url.as_deref(),
+            media_url.as_deref(),
+            creds,
+        );
+        match media.profiles_with_streams().await {
+            Ok(profiles) => {
+                result.profiles = profiles
+                    .into_iter()
+                    .map(|(p, stream_uri)| InspectProfile {
+                        token: p.token,
+                        name: p.name,
+                        encoding: p.encoding,
+                        width: p.width,
+                        height: p.height,
+                        stream_uri,
+                    })
+                    .collect();
+            }
+            Err(e) => {
+                warn!(error = %e, "GetProfiles failed; returning identity only.");
+            }
+        }
+        result.analytics_metadata = media.has_analytics_metadata().await;
     }
 
     info!(
@@ -373,7 +392,14 @@ pub async fn onboard(state: &AppState, req: OnboardRequest) -> AppResult<Monitor
 /// implement one of `GetServices` / `GetCapabilities`.
 async fn resolve_service_urls(device: &DeviceClient, xaddr: &str) -> ServiceUrls {
     match device.resolve_service_urls().await {
-        Ok(urls) if urls.media.is_some() || urls.ptz.is_some() || urls.events.is_some() => urls,
+        Ok(urls)
+            if urls.media.is_some()
+                || urls.media2.is_some()
+                || urls.ptz.is_some()
+                || urls.events.is_some() =>
+        {
+            urls
+        }
         _ => match device.get_capabilities().await {
             Ok(caps) => caps.into_service_urls(xaddr),
             Err(e) => {
