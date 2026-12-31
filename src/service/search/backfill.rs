@@ -327,13 +327,12 @@ mod tests {
             unreachable!("the backfill replaces no row")
         }
         async fn check_writes(&self) -> SearchResult<()> {
-            let full = self
-                .full
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
-            match full {
-                Ok(_) => Err(SearchError::Store("the disk is full".into())),
-                Err(_) => Ok(()),
+            let left = self.full.load(Ordering::SeqCst);
+            if left > 0 {
+                self.full.store(left - 1, Ordering::SeqCst);
+                return Err(SearchError::Store("the disk is full".into()));
             }
+            Ok(())
         }
         async fn insert_new(&self, items: &[UpsertItem]) -> SearchResult<()> {
             self.check_writes().await?;
