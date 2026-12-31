@@ -711,10 +711,12 @@ mod tests {
 
     #[test]
     fn a_manifest_that_was_cut_off_names_its_file() {
-        let file = |json| TubeManifest::file_of_cut(json);
+        let file = |json: &str| TubeManifest::file_of_cut(json);
+        let root = if cfg!(windows) { "C:/" } else { "/" };
+        let cut = r#"{"cause":"x","clip_path":"ROOTevents/1/7/7-video.mp4","tubes":[{"cl"#;
         assert_eq!(
-            file(r#"{"cause":"x","clip_path":"/events/1/7/7-video.mp4","tubes":[{"cl"#),
-            Some("/events/1/7/synopsis/manifest.json".into())
+            file(&cut.replace("ROOT", root)),
+            Some(format!("{root}events/1/7/synopsis/manifest.json").into())
         );
         assert_eq!(file(r#"{"clip_path":"7-video.mp4","tubes":[{"cl"#), None);
         assert_eq!(file(r#"{"clip_path":"/events/1/7/7-vi"#), None);
