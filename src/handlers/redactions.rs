@@ -21,7 +21,7 @@ use crate::util::claim::UserClaims;
 /// Queues a job that looks at the whole recording and numbers the people and
 /// vehicles in it. Poll `GET /api/v3/events/{id}/redactions/{job_id}`. When it is
 /// `done`, `GET /api/v3/events/{id}/redactions/{job_id}/preview` lists them.
-/// Its files are deleted after a day.
+/// Its files are deleted after a day, and with the event.
 #[utoipa::path(
     post,
     path = "/api/v3/events/{id}/redactions/preview",
@@ -30,7 +30,7 @@ use crate::util::claim::UserClaims;
     responses(
         (status = 202, description = "Queued", body = MediaJobResponse),
         (status = 404, description = "Event not found", body = AppResponseError),
-        (status = 409, description = "Still being recorded, or you have too many jobs waiting", body = AppResponseError),
+        (status = 409, description = "Still being recorded, a privacy zone can't be placed on this recording, or you have too many jobs waiting", body = AppResponseError),
         (status = 503, description = "zm-next isn't installed on this server", body = AppResponseError)
     ),
     tag = "Events",
@@ -51,7 +51,7 @@ pub async fn create_preview(
 /// Queues a job that makes a new video with the chosen things covered. The
 /// recording is not changed. When it is `done`, `result` says what was covered,
 /// and `GET /api/v3/events/{id}/redactions/{job_id}/video` has the copy until
-/// `expires_at`. A person must watch it from start to end before it leaves the
+/// `expires_at`, or until the event is deleted. A person must watch it from start to end before it leaves the
 /// building: the detector can miss someone. If anything goes wrong the job
 /// fails and there is no copy.
 #[utoipa::path(
@@ -64,7 +64,7 @@ pub async fn create_preview(
         (status = 202, description = "Queued", body = MediaJobResponse),
         (status = 400, description = "Nothing to cover, or a number the preview doesn't have", body = AppResponseError),
         (status = 404, description = "Event or preview not found, or the preview has expired", body = AppResponseError),
-        (status = 409, description = "Still being recorded, the preview isn't done, or you have too many jobs waiting", body = AppResponseError),
+        (status = 409, description = "Still being recorded, a privacy zone can't be placed on this recording, the preview isn't done, or you have too many jobs waiting", body = AppResponseError),
         (status = 503, description = "zm-next isn't installed on this server", body = AppResponseError)
     ),
     tag = "Events",
