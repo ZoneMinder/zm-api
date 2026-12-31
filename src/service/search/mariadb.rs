@@ -46,9 +46,13 @@ const EVENT_PAGE: u64 = 500;
 const PRUNE_BATCH: usize = 1000;
 
 /// The text event `e` is indexed by: what zm-next's descriptions and reviews say,
-/// newest first, or else the event's notes.
-const TEXT: &str = "COALESCE((SELECT LEFT(GROUP_CONCAT(r.summary ORDER BY r.id DESC \
-     SEPARATOR '\n'), 2000) FROM zmnext_review r WHERE r.event_id = e.Id), e.Notes)";
+/// newest first, or else the event's notes. ZoneMinder's tables can have another
+/// character set or collation than zm-api's, and MariaDB 12.3 refuses to search a
+/// mix of two, so both are brought to one.
+const TEXT: &str = "COALESCE((SELECT CONVERT(LEFT(GROUP_CONCAT(r.summary ORDER BY r.id DESC \
+     SEPARATOR '\n'), 2000) USING utf8mb4) COLLATE utf8mb4_bin \
+     FROM zmnext_review r WHERE r.event_id = e.Id), \
+     CONVERT(e.Notes USING utf8mb4) COLLATE utf8mb4_bin)";
 
 /// The condition that event `e` is over.
 const ENDED: &str = "e.EndDateTime IS NOT NULL AND e.StartDateTime IS NOT NULL";
