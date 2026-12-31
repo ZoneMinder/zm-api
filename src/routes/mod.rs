@@ -849,7 +849,7 @@ pub fn create_router_app(state: AppState) -> Router {
             state.clone(),
         ))
         .merge(protect(
-            media_jobs::add_job_routes(Router::new()),
+            media_jobs::add_job_routes(Router::new(), state.clone()),
             Feature::Events,
         ))
         .merge(settings_tables::add_navbar_route(

@@ -8,8 +8,13 @@
 //! rules for what gets covered.
 //!
 //! The results live in `[redact].dir`, one folder for each job, and never beside
-//! the recording. They are deleted after `[redact].keep_days`. The job stays and
-//! says who asked, when, what was covered and with which model.
+//! the recording. They are deleted after `[redact].keep_days`, and with their
+//! event. The job stays and says who asked, when, what was covered and with which
+//! model.
+//!
+//! One server runs a job and keeps its files, and the job says which
+//! ([`crate::service::media_job_store::SERVER`]). The others send every request
+//! for it there.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -18,17 +23,21 @@ use std::time::Duration;
 use dashmap::DashMap;
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Child;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+use crate::cluster::Owner;
 use crate::dto::request::media_jobs::GenerateVideoRequest;
 use crate::dto::request::redactions::RedactionRequest;
 use crate::dto::response::media_jobs::{MediaJobProgress, MediaJobResponse};
 use crate::dto::response::redactions::{RedactionPreviewResponse, RedactionResult};
+use crate::entity::events::Model as EventModel;
 use crate::entity::media_jobs;
+use crate::entity::sea_orm_active_enums::{Orientation, Units, ZoneType};
 use crate::error::{AppError, AppResult, Resource, ResourceType};
 use crate::server::state::AppState;
-use crate::service::media_job_store::NewJob;
+use crate::service::media_job_store::{self as store, JobStore, NewJob};
 use crate::service::media_jobs::{self as queue, Stopped};
 use crate::service::monitor_acl::MonitorScope;
 use crate::service::video_encode;
@@ -48,10 +57,21 @@ pub const NOTICE: &str = "Watch this copy from start to end before it leaves the
 /// `zm-redact` reports at least every second while it works. One that is silent
 /// for this long hangs.
 const SILENCE: Duration = Duration::from_secs(10 * 60);
+/// How long a job may run, unless `[redact].max_minutes` says otherwise: this, and
+/// so many times the recording's length. 4K on four processor threads took ten times
+/// its length.
+const TIME_LIMIT: Duration = Duration::from_secs(15 * 60);
+const TIMES_LENGTH: f64 = 20.0;
+const LONGEST: Duration = Duration::from_secs(12 * 3600);
+/// What a job leaves free on the disk.
+const SPARE_BYTES: u64 = 1 << 30;
 /// A preview's pictures show everyone, so they don't stay long.
 const PREVIEW_DAYS: u32 = 1;
 const PREVIEW_FILE: &str = "preview.json";
 const SCAN_FILE: &str = "scan.json";
+/// In every folder that zm-api makes for a job. It says whose jobs those are, as
+/// more than one zm-api can have the same `[redact].dir`.
+const MARK_FILE: &str = ".zm-api-job";
 
 pub fn is_redaction(kind: &str) -> bool {
     matches!(kind, KIND_PREVIEW | KIND_COPY)
@@ -59,16 +79,20 @@ pub fn is_redaction(kind: &str) -> bool {
 
 /// The redaction jobs this server is running.
 #[derive(Default)]
-pub struct Running(DashMap<u32, (MediaJobProgress, CancellationToken)>);
+pub struct Running {
+    jobs: DashMap<u32, (MediaJobProgress, CancellationToken)>,
+    /// Says that one is waiting.
+    pub(crate) wake: tokio::sync::Notify,
+}
 
 impl Running {
     pub fn progress(&self, id: u32) -> Option<MediaJobProgress> {
-        self.0.get(&id).map(|run| run.0.clone())
+        self.jobs.get(&id).map(|run| run.0.clone())
     }
 
     /// Stop a job. `false` when it isn't running here.
     pub fn cancel(&self, id: u32) -> bool {
-        self.0.get(&id).map(|run| run.1.cancel()).is_some()
+        self.jobs.get(&id).map(|run| run.1.cancel()).is_some()
     }
 
     fn start(&self, id: u32) -> (Run<'_>, CancellationToken) {
@@ -77,7 +101,7 @@ impl Running {
             stage: "prepare".into(),
             done: 0.0,
         };
-        self.0.insert(id, (progress, cancel.clone()));
+        self.jobs.insert(id, (progress, cancel.clone()));
         (Run { all: self, id }, cancel)
     }
 }
@@ -90,7 +114,7 @@ struct Run<'a> {
 
 impl Run<'_> {
     fn progress(&self, stage: &str, done: f64) {
-        if let Some(mut run) = self.all.0.get_mut(&self.id) {
+        if let Some(mut run) = self.all.jobs.get_mut(&self.id) {
             run.0 = MediaJobProgress {
                 stage: stage.into(),
                 done,
@@ -101,7 +125,7 @@ impl Run<'_> {
 
 impl Drop for Run<'_> {
     fn drop(&mut self) {
-        self.all.0.remove(&self.id);
+        self.all.jobs.remove(&self.id);
     }
 }
 
@@ -139,14 +163,23 @@ async fn enqueue(
             "a redacted copy needs zm-next with zm-redact installed on this server".into(),
         ));
     }
+    privacy_zones(state, &event).await?;
     params.insert("requested_by".into(), json!(claims.user));
+    let owner = state
+        .cluster
+        .event_storage_owner(state.db(), event.id)
+        .await?;
+    let server = match owner {
+        Owner::Peer(server) => Some(server),
+        Owner::Here => state.cluster.this_server(),
+    };
     let job = queue::enqueue(
         state,
         NewJob {
             kind: kind.into(),
             event_id: event.id,
             monitor_id: event.monitor_id,
-            params: serde_json::to_string(&params)?,
+            params: store::on_server(&serde_json::to_string(&params)?, server),
             created_by: Some(claims.uid),
             created_at: queue::now(),
         },
@@ -206,10 +239,53 @@ pub async fn enqueue_copy(
     enqueue(state, scope, claims, event_id, KIND_COPY, params).await
 }
 
+/// The monitor's privacy zones, in percent of this recording's picture.
+///
+/// They are drawn on the picture as the monitor shows it. When it turns or flips
+/// that, ZoneMinder stores the recording turned, or as it was with a mark for
+/// players, and zm-next stores it as it was. The row doesn't say which, so there is
+/// no telling where in the file a zone is.
+async fn privacy_zones(state: &AppState, event: &EventModel) -> AppResult<Vec<Value>> {
+    let refuse = |why: &str| Err(AppError::ConflictError(why.into()));
+    let mut zones = crate::repo::zones::find_by_monitor(state.db(), event.monitor_id).await?;
+    zones.retain(|z| z.r#type == ZoneType::Privacy);
+    if zones.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(monitor) = crate::repo::monitors::find_by_id(state.db(), event.monitor_id).await?
+    else {
+        return refuse("the event's monitor is gone");
+    };
+    if [&event.orientation, &monitor.orientation]
+        .iter()
+        .any(|o| **o != Orientation::Rotate0)
+    {
+        return refuse(
+            "the monitor turns or flips its picture and has a privacy zone, and zm-api can't \
+             tell where that zone is in the recording",
+        );
+    }
+    let now = crate::repo::monitors::capture_size(&monitor);
+    let mut size = (event.width, event.height);
+    if size.0 == 0 || size.1 == 0 {
+        size = now;
+    }
+    if size != now && now.0 > 0 && zones.iter().any(|z| z.units == Units::Pixels) {
+        return refuse(
+            "the monitor's picture has another size now, and it has a privacy zone in pixels, so \
+             zm-api can't tell where that zone is in the recording",
+        );
+    }
+    match pipeline::privacy_percent(&zones, size.0.into(), size.1.into()) {
+        Some(regions) => Ok(regions),
+        None => refuse("a privacy zone of the monitor can't be placed on the picture"),
+    }
+}
+
 // ---- Results ------------------------------------------------------------------
 
 fn folder(state: &AppState, id: u32) -> PathBuf {
-    state.config.redact.dir.join(id.to_string())
+    state.config.redact.dir.join(format!("redact-{id}"))
 }
 
 /// When a finished redaction's files are deleted.
@@ -241,6 +317,8 @@ async fn of_event(
     event_id: u64,
     id: u32,
 ) -> AppResult<media_jobs::Model> {
+    // Nothing outlives the event.
+    queue::visible_event(state, scope, event_id, Level::View).await?;
     let job = queue::visible_job(state, scope, id, Level::View).await?;
     if job.event_id == event_id && is_redaction(&job.kind) {
         Ok(job)
@@ -359,42 +437,103 @@ pub async fn delete(
     queue::remove(state, &job).await
 }
 
-pub(crate) async fn delete_files(state: &AppState, id: u32) -> std::io::Result<()> {
-    match tokio::fs::remove_dir_all(folder(state, id)).await {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
+/// Whose jobs this zm-api runs, for [`MARK_FILE`].
+async fn mark(state: &AppState) -> String {
+    match queue::jobs(state).await {
+        JobStore::Table => {
+            let db = &state.config.db;
+            format!("the jobs of database {} on {}", db.database_name, db.host)
+        }
+        JobStore::File(file) => format!("the jobs in {}", file.path().display()),
     }
 }
 
-/// Delete the files of jobs that have expired or that nobody has a record of.
+/// Whether zm-api made this folder, for a job of its own.
+///
+/// One of another zm-api counts too once that must be done with it. It may be this
+/// one, from before its database or state directory moved, and then nobody else will
+/// delete it.
+async fn is_ours(state: &AppState, dir: &Path) -> bool {
+    let file = dir.join(MARK_FILE);
+    let Ok(said) = tokio::fs::read_to_string(&file).await else {
+        return false;
+    };
+    let done_with =
+        Duration::from_secs(24 * 3600 * u64::from(state.config.redact.keep_days.max(1) + 1));
+    said == mark(state).await
+        || tokio::fs::metadata(&file)
+            .await
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > done_with))
+}
+
+/// Delete a job's files.
+pub(crate) async fn delete_files(state: &AppState, id: u32) -> std::io::Result<()> {
+    let dir = folder(state, id);
+    if !is_ours(state, &dir).await {
+        return Ok(());
+    }
+    // The mark goes last. Without it nobody would delete the rest.
+    let mut files = tokio::fs::read_dir(&dir).await?;
+    while let Some(file) = files.next_entry().await? {
+        if file.file_name() == MARK_FILE {
+            continue;
+        }
+        if file.file_type().await?.is_dir() {
+            tokio::fs::remove_dir_all(file.path()).await?;
+        } else {
+            tokio::fs::remove_file(file.path()).await?;
+        }
+    }
+    tokio::fs::remove_dir_all(dir).await
+}
+
+/// Delete the files that nobody may see any more: of jobs that have expired or
+/// ended without a result, of events that are gone, and of jobs without a record.
 pub async fn delete_expired(state: &AppState) {
     let Ok(mut folders) = tokio::fs::read_dir(&state.config.redact.dir).await else {
         return;
     };
-    let store = queue::jobs(state).await;
     while let Ok(Some(entry)) = folders.next_entry().await {
-        let Some(id) = entry
-            .file_name()
+        let name = entry.file_name();
+        let Some(id) = name
             .to_str()
+            .and_then(|n| n.strip_prefix("redact-"))
             .and_then(|n| n.parse::<u32>().ok())
         else {
             continue;
         };
-        let expired = match store.get(state.db(), id).await {
-            Ok(None) => true,
-            Ok(Some(job)) => expires_at(state, &job).is_some_and(|t| t <= jiff::Timestamp::now()),
+        if !is_ours(state, &entry.path()).await {
+            continue;
+        }
+        match wanted(state, id).await {
+            Ok(true) => {}
+            Ok(false) => match delete_files(state, id).await {
+                Ok(()) => info!("media job {id}: its files are deleted"),
+                Err(e) => warn!("media job {id}: deleting its files: {e}"),
+            },
             Err(e) => {
                 warn!("redacted copies: {e}");
                 return;
             }
-        };
-        if expired {
-            match delete_files(state, id).await {
-                Ok(()) => info!("media job {id}: its files have expired and are deleted"),
-                Err(e) => warn!("media job {id}: deleting its files: {e}"),
-            }
         }
     }
+}
+
+/// Whether a job still needs its files.
+async fn wanted(state: &AppState, id: u32) -> AppResult<bool> {
+    let Some(job) = queue::jobs(state).await.get(state.db(), id).await? else {
+        return Ok(false);
+    };
+    if matches!(job.status.as_str(), store::QUEUED | store::RUNNING) {
+        return Ok(true);
+    }
+    Ok(
+        expires_at(state, &job).is_some_and(|t| t > jiff::Timestamp::now())
+            && crate::repo::events::find_by_id(state, job.event_id)
+                .await?
+                .is_some(),
+    )
 }
 
 // ---- Running --------------------------------------------------------------------
@@ -406,10 +545,11 @@ pub(crate) async fn run(
     job: &media_jobs::Model,
 ) -> Result<(String, String), Stopped> {
     let (run, cancel) = state.redactions.start(job.id);
-    let dir = folder(state, job.id);
-    let result = tokio::select! {
-        result = make(state, job, &dir, &run) => result.map_err(Stopped::Failed),
-        () = cancel.cancelled() => Err(Stopped::Cancelled),
+    let result = in_time(state, job, &run, &cancel).await;
+    let result = if cancel.is_cancelled() {
+        Err(Stopped::Cancelled)
+    } else {
+        result.map_err(Stopped::Failed)
     };
     if result.is_err() {
         if let Err(e) = delete_files(state, job.id).await {
@@ -419,40 +559,105 @@ pub(crate) async fn run(
     result
 }
 
-async fn make(
+fn seconds(event: &EventModel) -> f64 {
+    queue::VideoSource::from(event).length_secs
+}
+
+fn time_limit(max_minutes: Option<u32>, seconds: f64) -> Duration {
+    match max_minutes {
+        Some(minutes) => Duration::from_secs(60 * u64::from(minutes)),
+        None => Duration::try_from_secs_f64(seconds * TIMES_LENGTH)
+            .map_or(LONGEST, |d| (TIME_LIMIT + d).min(LONGEST)),
+    }
+}
+
+/// [`make`] it, unless it is cancelled or takes too long. When this returns nothing
+/// writes in the job's folder any more.
+async fn in_time(
     state: &AppState,
     job: &media_jobs::Model,
-    dir: &Path,
     run: &Run<'_>,
+    cancel: &CancellationToken,
 ) -> Result<(String, String), String> {
     let event = crate::repo::events::find_by_id(state, job.event_id)
         .await
         .map_err(|e| e.to_string())?
         .ok_or("the event is gone")?;
-    let monitor = crate::repo::monitors::find_by_id(state.db(), event.monitor_id)
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or("the event's monitor is gone")?;
-    let zones = crate::repo::zones::find_by_monitor(state.db(), monitor.id)
+    let limit = time_limit(state.config.redact.max_minutes, seconds(&event));
+    let stop = CancellationToken::new();
+    let mut made = std::pin::pin!(make(state, job, &event, run, &stop));
+    let why = tokio::select! {
+        made = &mut made => return made,
+        () = cancel.cancelled() => "cancelled".to_string(),
+        () = tokio::time::sleep(limit) => format!(
+            "it took longer than {} minutes, the most that this recording may take",
+            limit.as_secs() / 60
+        ),
+    };
+    stop.cancel();
+    let _ = made.await;
+    Err(why)
+}
+
+/// The most a job can write. `zm-redact` uses at most 2.5 bits for each pixel each
+/// second, or 4 Mbit/s for a small picture, and has two versions of a copy while it
+/// finishes. An event without a recording is made into one first, about as large.
+fn room_needed(copy: bool, from_pictures: bool, width: u16, height: u16, seconds: f64) -> u64 {
+    let bits = (f64::from(width) * f64::from(height) * 2.5).max(4e6);
+    let versions = if copy { 2.0 } else { 0.0 } + if from_pictures { 1.0 } else { 0.0 };
+    (bits / 8.0 * seconds * versions) as u64
+}
+
+async fn make(
+    state: &AppState,
+    job: &media_jobs::Model,
+    event: &EventModel,
+    run: &Run<'_>,
+    stop: &CancellationToken,
+) -> Result<(String, String), String> {
+    let dir = &folder(state, job.id);
+    let copies = job.kind == KIND_COPY;
+    let regions = privacy_zones(state, event)
         .await
         .map_err(|e| e.to_string())?;
-    let (width, height) = crate::repo::monitors::capture_size(&monitor);
-    let regions = pipeline::privacy_percent(&zones, width.into(), height.into())
-        .ok_or("a privacy zone of the monitor can't be placed on the picture")?;
 
     // What an interrupted run left behind.
-    let _ = tokio::fs::remove_dir_all(dir).await;
-    make_folder(dir)
+    delete_files(state, job.id)
         .await
-        .map_err(|e| format!("{}: {e}", dir.display()))?;
+        .map_err(|e| format!("an earlier try's files can't be deleted: {e}"))?;
+    make_folder(state, dir).await.map_err(|e| {
+        warn!("media job {}: {}: {e}", job.id, dir.display());
+        format!("its folder can't be made ({e}); zm-api's log says which")
+    })?;
+    let from_pictures = event.default_video.is_empty();
+    let needed = room_needed(
+        copies,
+        from_pictures,
+        event.width,
+        event.height,
+        seconds(event),
+    );
+    let free = crate::daemon::stats::filesystem_usage(dir)
+        .map_err(|e| format!("the free disk space can't be read: {e}"))?
+        .available_bytes;
+    if free < needed.saturating_add(SPARE_BYTES) {
+        let gb = |bytes: u64| bytes as f64 / 1e9;
+        return Err(format!(
+            "there is not enough disk space for it on the server: it may need {:.1} GB, {:.1} GB \
+             must stay free, and {:.1} GB is free now",
+            gb(needed),
+            gb(SPARE_BYTES),
+            gb(free)
+        ));
+    }
 
-    let files = crate::service::event_storage::event_directory(state, &event)
+    let files = crate::service::event_storage::event_directory(state, event)
         .await
         .map_err(|e| e.to_string())?;
     let made = dir.join("input.mp4");
-    let input = if event.default_video.is_empty() {
+    let input = if from_pictures {
         let plain = GenerateVideoRequest::default();
-        queue::render(state, &event, &files, &plain, made.clone()).await?;
+        queue::render(state, event, &files, &plain, made.clone(), stop).await?;
         made.clone()
     } else {
         video_encode::file_in(&files, &event.default_video)?
@@ -462,7 +667,7 @@ async fn make(
         serde_json::from_str(&job.params).map_err(|e| format!("bad parameters: {e}"))?;
     let mut task = task(state, &input, dir);
     task["regions"] = json!(regions);
-    if job.kind == KIND_PREVIEW {
+    if !copies {
         task["task"] = json!("preview");
         task["scan_file"] = json!(dir.join(SCAN_FILE));
     } else {
@@ -473,14 +678,19 @@ async fn make(
             }
         }
         if let Some(preview) = params.get("preview_job_id").and_then(Value::as_u64) {
-            let scan = state.config.redact.dir.join(preview.to_string());
-            task["scan_file"] = json!(scan.join(SCAN_FILE));
+            let preview = u32::try_from(preview).map_err(|e| e.to_string())?;
+            task["scan_file"] = json!(folder(state, preview).join(SCAN_FILE));
         }
     }
-    let result = zm_redact(&binary(state), &task, run).await?;
-    let _ = tokio::fs::remove_file(&made).await;
+    let result = zm_redact(&binary(state), &task, run, stop).await?;
+    if from_pictures {
+        // It shows everybody.
+        tokio::fs::remove_file(&made)
+            .await
+            .map_err(|e| format!("the video it was made from can't be deleted: {e}"))?;
+    }
 
-    if job.kind == KIND_PREVIEW {
+    if !copies {
         serde_json::from_value::<RedactionPreviewResponse>(result.clone())
             .map_err(|e| format!("zm-redact's preview can't be read: {e}"))?;
         tokio::fs::write(dir.join(PREVIEW_FILE), result.to_string())
@@ -500,13 +710,20 @@ async fn make(
     Ok((file, Value::Object(params).to_string()))
 }
 
-/// Only zm-api's own account may look inside.
-async fn make_folder(dir: &Path) -> std::io::Result<()> {
+/// Only zm-api's own account may look inside. Fails when something is there, as that
+/// isn't this job's.
+async fn make_folder(state: &AppState, dir: &Path) -> std::io::Result<()> {
     let mut builder = tokio::fs::DirBuilder::new();
-    builder.recursive(true);
     #[cfg(unix)]
     builder.mode(0o700);
-    builder.create(dir).await
+    builder
+        .recursive(true)
+        .create(&state.config.redact.dir)
+        .await?;
+    // An empty one can be from a run that ended before it wrote the mark.
+    let _ = tokio::fs::remove_dir(dir).await;
+    builder.recursive(false).create(dir).await?;
+    tokio::fs::write(dir.join(MARK_FILE), mark(state).await).await
 }
 
 /// `zm-redact`'s job file, without what the job itself says.
@@ -541,8 +758,14 @@ fn task(state: &AppState, input: &Path, dir: &Path) -> Value {
     task
 }
 
-/// Run `zm-redact` and give its result. Dropping this stops it.
-async fn zm_redact(binary: &Path, task: &Value, run: &Run<'_>) -> Result<Value, String> {
+/// Run `zm-redact` and give its result. When this returns the process has ended, also
+/// after a `stop`.
+async fn zm_redact(
+    binary: &Path,
+    task: &Value,
+    run: &Run<'_>,
+    stop: &CancellationToken,
+) -> Result<Value, String> {
     let mut child = tokio::process::Command::new(binary)
         .arg("-")
         .stdin(Stdio::piped())
@@ -551,6 +774,20 @@ async fn zm_redact(binary: &Path, task: &Value, run: &Run<'_>) -> Result<Value, 
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("zm-redact can't be started: {e}"))?;
+    let result = tokio::select! {
+        result = talk(&mut child, task, run) => result,
+        () = stop.cancelled() => Err("zm-redact was stopped".into()),
+    };
+    if tokio::time::timeout(queue::ENDING, child.kill())
+        .await
+        .is_err()
+    {
+        warn!("zm-redact doesn't end when it is told to");
+    }
+    result
+}
+
+async fn talk(child: &mut Child, task: &Value, run: &Run<'_>) -> Result<Value, String> {
     let stdout = child.stdout.take().ok_or("zm-redact has no output")?;
     if let Some(stderr) = child.stderr.take() {
         tokio::spawn(async move {
@@ -585,7 +822,10 @@ async fn zm_redact(binary: &Path, task: &Value, run: &Run<'_>) -> Result<Value, 
             last = Some(said);
         }
     }
-    let status = child.wait().await.map_err(|e| e.to_string())?;
+    let status = tokio::time::timeout(SILENCE, child.wait())
+        .await
+        .map_err(|_| "zm-redact doesn't end")?
+        .map_err(|e| e.to_string())?;
     match last {
         Some(mut said) if said["event"] == "done" && status.success() => Ok(said["result"].take()),
         Some(said) if said["event"] == "error" => Err(said["message"]
@@ -593,5 +833,31 @@ async fn zm_redact(binary: &Path, task: &Value, run: &Run<'_>) -> Result<Value, 
             .unwrap_or("zm-redact failed")
             .to_string()),
         _ => Err(format!("zm-redact ended without a result ({status})")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_time_limit_follows_the_length() {
+        let minutes = |set, seconds| time_limit(set, seconds).as_secs() / 60;
+        assert_eq!(minutes(None, 0.0), 15);
+        assert_eq!(minutes(None, 600.0), 215);
+        assert_eq!(minutes(None, 1e9), 720);
+        assert_eq!(minutes(None, 1e300), 720);
+        assert_eq!(minutes(Some(3), 600.0), 3);
+    }
+
+    #[test]
+    fn a_copy_needs_room_for_two_versions() {
+        let hour = |copy, pictures| room_needed(copy, pictures, 3840, 2160, 3600.0) / 1_000_000_000;
+        assert_eq!(hour(true, false), 18);
+        assert_eq!(hour(true, true), 27);
+        assert_eq!(hour(false, true), 9);
+        assert_eq!(hour(false, false), 0);
+        // A small picture gets 4 Mbit/s.
+        assert_eq!(room_needed(true, false, 640, 360, 10.0), 10_000_000);
     }
 }
