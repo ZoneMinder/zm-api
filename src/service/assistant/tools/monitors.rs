@@ -1,26 +1,22 @@
 //! Tools about the monitors themselves and the disks they record to.
 
+use std::sync::Arc;
+
 use futures::future::BoxFuture;
 use futures::FutureExt;
-use jiff::{SignedDuration, Timestamp};
+use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio::sync::Mutex;
 
 use super::super::args::{clean, local, parse, rows, told};
 use super::super::{Output, Tool, ToolCtx, ToolError, ToolResult};
 use super::*;
-use crate::entity::sea_orm_active_enums::{Capturing, Status};
+use crate::dto::response::StorageResponse;
+use crate::entity::sea_orm_active_enums::Capturing;
 use crate::entity::{monitor_status, monitors};
 use crate::repo::assistant as repo;
 use crate::service::zmnext::ondemand;
-use crate::util::timestamp_to_utc;
-
-/// A capture process writes its status every few seconds. One this old is of a
-/// process that is gone.
-const STATUS_IS_CURRENT: SignedDuration = SignedDuration::from_secs(60);
-
-/// An event without an end that began longer ago was left behind by a crash.
-const STILL_RECORDING: SignedDuration = SignedDuration::from_hours(24);
 
 pub const LIST_MONITORS: Tool = Tool {
     name: "list_monitors",
@@ -104,31 +100,39 @@ disk filling up\" and \"how much room is left for recordings\".",
     run: disk_space,
 };
 
-/// Whether the monitor's capture process is there and has a picture.
-fn connected(status: Option<&monitor_status::Model>, now: Timestamp) -> bool {
-    status.is_some_and(|s| {
-        s.status == Status::Connected
-            && now.duration_since(timestamp_to_utc(s.updated_on)).abs() < STATUS_IS_CURRENT
-    })
-}
-
+/// `recording` is `None` for a caller who may not see events, and so not
+/// whether there is one.
 fn monitor_row(
     m: &monitors::Model,
     status: Option<&monitor_status::Model>,
-    recording_now: bool,
+    recording: Option<&[(u32, u64)]>,
     now: Timestamp,
 ) -> Value {
-    json!({
+    let mut row = json!({
         "monitor_id": m.id,
         "name": clean(&m.name, 64),
         "connected": connected(status, now),
-        "recording_now": recording_now,
         "settings": {
             "capturing": m.capturing,
             "analysing": m.analysing,
             "recording": m.recording,
         },
-    })
+    });
+    if let Some(recording) = recording {
+        row["recording_now"] = json!(recording.iter().any(|(id, _)| *id == m.id));
+    }
+    row
+}
+
+/// [`recording`], for a caller who may see events.
+async fn recording_to_see(
+    ctx: &ToolCtx,
+    monitor_ids: Option<&[u32]>,
+) -> ToolResult<Option<Vec<(u32, u64)>>> {
+    if !ctx.may(Feature::Events) {
+        return Ok(None);
+    }
+    Ok(Some(recording(ctx, monitor_ids).await?))
 }
 
 fn list_monitors(ctx: &ToolCtx, args: Value) -> BoxFuture<'_, ToolResult<Output>> {
@@ -146,10 +150,10 @@ fn list_monitors(ctx: &ToolCtx, args: Value) -> BoxFuture<'_, ToolResult<Output>
         let name = args.name.as_deref().map(str::trim);
         let (found, total) = repo::monitors(db, ids.as_deref(), name, limit).await?;
         let now = ctx.now.timestamp();
-        let recording = repo::recording_now(db, ids.as_deref(), now - STILL_RECORDING).await?;
+        let recording = recording_to_see(ctx, ids.as_deref()).await?;
         let rows: Vec<Value> = found
             .iter()
-            .map(|(m, s)| monitor_row(m, s.as_ref(), recording.contains(&m.id), now))
+            .map(|(m, s)| monitor_row(m, s.as_ref(), recording.as_deref(), now))
             .collect();
         let mut notes = Vec::new();
         if found
@@ -188,8 +192,8 @@ fn get_monitor(ctx: &ToolCtx, args: Value) -> BoxFuture<'_, ToolResult<Output>> 
             return Err(no_such_monitor(id));
         };
         let now = ctx.now.timestamp();
-        let recording = repo::recording_now(db, Some(&[id]), now - STILL_RECORDING).await?;
-        let mut data = monitor_row(&monitor, status.as_ref(), !recording.is_empty(), now);
+        let recording = recording_to_see(ctx, Some(&[id])).await?;
+        let mut data = monitor_row(&monitor, status.as_ref(), recording.as_deref(), now);
         if let Some(status) = &status {
             data["capture_frames_per_second"] = json!(status.capture_fps.to_string());
             data["status_at"] = json!(local(timestamp_to_utc(status.updated_on)));
@@ -201,10 +205,8 @@ fn get_monitor(ctx: &ToolCtx, args: Value) -> BoxFuture<'_, ToolResult<Output>> 
         }
         if ctx.may(Feature::Events) {
             let latest = repo::latest_event(db, id).await?;
-            data["latest_event"] = match &latest {
-                Some(event) => events::event_row(event, None),
-                None => Value::Null,
-            };
+            let latest = events::event_rows(ctx, latest.as_slice()).await?.pop();
+            data["latest_event"] = latest.unwrap_or(Value::Null);
         }
         let mut out = Output::from(data);
         if picture {
@@ -263,6 +265,14 @@ fn describe_live_view(ctx: &ToolCtx, args: Value) -> BoxFuture<'_, ToolResult<Ou
                     "Monitor {id} has no vision model, so it can't describe its picture."
                 )))
             }
+            // It says what the worker or its model said, with the address of a
+            // server in it, or with what the camera saw.
+            Err(e @ AppError::ServiceUnavailableError(_)) => {
+                tracing::warn!("no description of monitor {id} for an assistant: {e:?}");
+                return Err(told(
+                    "The vision model gave no answer. Try again later, or look at the picture.",
+                ));
+            }
             other => other?,
         };
         Ok(Output::from(json!({
@@ -274,6 +284,32 @@ fn describe_live_view(ctx: &ToolCtx, args: Value) -> BoxFuture<'_, ToolResult<Ou
     .boxed()
 }
 
+/// What `read` finds out about the disks within `limit`, on a thread that may
+/// wait. One disk that is gone can keep it for ever, so there is one such
+/// thread at most.
+async fn from_the_disks<T: Send + 'static>(
+    disks: &Arc<Mutex<()>>,
+    limit: Duration,
+    read: impl FnOnce() -> T + Send + 'static,
+) -> ToolResult<T> {
+    let disks = disks.clone();
+    let answer = async move {
+        let held = disks.lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let answer = read();
+            drop(held);
+            answer
+        })
+        .await
+    };
+    match tokio::time::timeout(limit, answer).await {
+        Ok(answer) => answer.map_err(|e| ToolError::Failed(e.into())),
+        Err(_) => Err(told(
+            "A disk doesn't answer, so there are no sizes. It may be a network disk that is gone.",
+        )),
+    }
+}
+
 fn disk_space(ctx: &ToolCtx, args: Value) -> BoxFuture<'_, ToolResult<Output>> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -281,7 +317,13 @@ fn disk_space(ctx: &ToolCtx, args: Value) -> BoxFuture<'_, ToolResult<Output>> {
     async move {
         let Args {} = parse(args)?;
         let gb = |bytes: u64| (bytes as f64 / 1e8).round() / 10.0;
-        let areas = crate::service::storage::list_all(&ctx.state).await?;
+        let areas = crate::repo::storage::find_all(ctx.state.db()).await?;
+        let disks = &ctx.state.assistant_calls.disks;
+        let areas = from_the_disks(disks, Duration::from_secs(5), move || {
+            let with_size = |a| StorageResponse::from(a).with_filesystem();
+            areas.iter().map(with_size).collect::<Vec<_>>()
+        })
+        .await?;
         let mut notes = Vec::new();
         if areas.iter().any(|a| a.filesystem.is_none()) {
             notes.push(
@@ -310,4 +352,35 @@ fn disk_space(ctx: &ToolCtx, args: Value) -> BoxFuture<'_, ToolResult<Output>> {
         Ok(output(listed(None, "storage_areas", rows, total, notes)))
     }
     .boxed()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    /// A disk that never answers holds one thread, however often it is asked,
+    /// and none of those that everything else runs on: this test has only one.
+    #[tokio::test]
+    async fn a_disk_that_is_gone_blocks_nobody() {
+        let disks = Arc::default();
+        let (hang_up, gone) = mpsc::channel::<()>();
+        let (note, asked) = mpsc::channel();
+        let ask = |gone: Option<mpsc::Receiver<()>>| {
+            let note = note.clone();
+            from_the_disks(&disks, Duration::from_millis(100), move || {
+                note.send(()).unwrap();
+                gone.map(|gone| gone.recv())
+            })
+        };
+        for gone in [Some(gone), None, None] {
+            let Err(ToolError::Told(why)) = ask(gone).await else {
+                panic!("an answer from a disk that is gone");
+            };
+            assert!(why.contains("doesn't answer"), "{why}");
+        }
+        assert_eq!(asked.try_iter().count(), 1);
+        drop(hang_up);
+        assert!(ask(None).await.is_ok());
+    }
 }

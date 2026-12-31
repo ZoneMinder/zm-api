@@ -6,14 +6,21 @@ mod results;
 
 use std::time::Duration;
 
+use jiff::{SignedDuration, Timestamp};
+use sea_orm::Condition;
 use serde_json::{json, Map, Value};
 
 use super::args::{self, told, Window};
 use super::{Output, Tool, ToolCtx, ToolError, ToolResult};
+use crate::dto::PaginationParams;
+use crate::entity::monitor_status;
+use crate::entity::sea_orm_active_enums::Status;
 use crate::error::AppError;
 use crate::handlers::results::visible_monitors;
+use crate::repo::zmnext_results::{find_page, ResultFilter, ResultTable};
 use crate::server::state::AppState;
 use crate::util::authz::{Feature, Level};
+use crate::util::timestamp_to_utc;
 
 /// Every tool there is. The assistant sees them in this order.
 pub const TOOLS: &[Tool] = &[
@@ -129,15 +136,61 @@ async fn visible_event(ctx: &ToolCtx, id: u64) -> ToolResult<crate::entity::even
     }
 }
 
-/// Say so when `total` rows were found and only `shown` are in the result.
-fn note_cut_off(notes: &mut Vec<String>, what: &str, shown: usize, total: u64) {
-    if total > shown as u64 {
-        notes.push(format!(
-            "Only {shown} of {total} {what} are listed. total counts them all. For the others \
-             raise limit (at most {}), or ask for a shorter time or one monitor.",
-            args::MAX_ROWS
-        ));
-    }
+/// A capture process writes its status every few seconds. One this old is of a
+/// process that is gone.
+const STATUS_IS_CURRENT: SignedDuration = SignedDuration::from_secs(60);
+
+/// Whether the monitor's capture process is there and has a picture.
+fn connected(status: Option<&monitor_status::Model>, now: Timestamp) -> bool {
+    status.is_some_and(|s| {
+        s.status == Status::Connected
+            && now.duration_since(timestamp_to_utc(s.updated_on)).abs() < STATUS_IS_CURRENT
+    })
+}
+
+/// No event goes on for this long.
+const STILL_RECORDING: SignedDuration = SignedDuration::from_hours(24);
+
+/// The events these monitors are recording now, each with its monitor's id.
+///
+/// The one rule for all tools: the newest event of a monitor, if it has no end,
+/// is not old, and the monitor's capture process is there. A crash leaves
+/// events without an end too, and those stay like that.
+async fn recording(ctx: &ToolCtx, monitor_ids: Option<&[u32]>) -> ToolResult<Vec<(u32, u64)>> {
+    let (db, now) = (ctx.state.db(), ctx.now.timestamp());
+    let mut open =
+        crate::repo::assistant::open_events(db, monitor_ids, now - STILL_RECORDING).await?;
+    let there: Vec<u32> = crate::repo::assistant::statuses(db, open.iter().map(|(m, _)| *m))
+        .await?
+        .iter()
+        .filter(|s| connected(Some(s), now))
+        .map(|s| s.monitor_id)
+        .collect();
+    open.retain(|(monitor, _)| there.contains(monitor));
+    Ok(open)
+}
+
+/// The number of `E` rows of `filter`, and the newest `limit` of them.
+async fn page<E>(
+    ctx: &ToolCtx,
+    filter: &ResultFilter,
+    matching: Condition,
+    limit: u64,
+) -> ToolResult<(Vec<E::Model>, u64)>
+where
+    E: ResultTable,
+    E::Model: Sync,
+{
+    let first = PaginationParams {
+        page: Some(1),
+        page_size: Some(limit),
+    };
+    Ok(find_page::<E>(ctx.state.db(), filter, matching, &first).await?)
+}
+
+/// What to say when `total` rows were found and only `shown` are in the result.
+fn cut_off(what: &str, shown: usize, total: u64) -> Option<String> {
+    (total > shown as u64).then(|| format!("Only {shown} of {total} {what} are listed."))
 }
 
 /// A list as every tool gives it.
@@ -148,7 +201,13 @@ fn listed(
     total: u64,
     mut notes: Vec<String>,
 ) -> Map<String, Value> {
-    note_cut_off(&mut notes, what, rows.len(), total);
+    if let Some(cut_off) = cut_off(what, rows.len(), total) {
+        notes.push(format!(
+            "{cut_off} total counts them all. For the others raise limit (at most {}), or ask \
+             for a shorter time or one monitor.",
+            args::MAX_ROWS
+        ));
+    }
     let mut out = Map::new();
     if let Some(window) = window {
         out.insert("time".into(), window.shown());
