@@ -823,7 +823,8 @@ mod tests {
         let names = |m: &Models| -> Vec<String> { m.usable().into_iter().map(|u| u.0).collect() };
         m.find_fetched(&[]);
         assert_eq!(names(&m), ["fast", "d_fine_s.onnx", "yolo26n.onnx"]);
-        assert!(m.file("yolo26n.onnx").unwrap().ends_with("/yolo26n.onnx"));
+        let found = m.file("yolo26n.onnx").unwrap();
+        assert!(std::path::Path::new(&found).ends_with("yolo26n.onnx"));
         assert!(m.file("yolox_s.onnx").is_err() && m.file("stranger.onnx").is_err());
         m.find_fetched(&rows(&[("off", "yolo26n.onnx")]));
         assert_eq!(names(&m), ["fast", "d_fine_s.onnx"]);
