@@ -284,6 +284,7 @@ mod tests {
     /// The packages install zm-next in a folder of its own, with a link to the
     /// worker on PATH.
     #[test]
+    #[cfg(unix)]
     fn a_link_to_the_worker_leads_to_the_folder_with_the_rest() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
