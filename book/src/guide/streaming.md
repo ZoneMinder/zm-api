@@ -71,7 +71,7 @@ Media is relayed through TURN, so size it accordingly.
 ### WHEP: the viewer makes the offer
 
 `POST /api/v3/live/{monitor_id}/webrtc/whep` is WebRTC the standard way
-(WHEP, RFC 9725), for clients whose browser side makes the offer: Home
+(WHEP, an IETF draft), for clients whose browser side makes the offer: Home
 Assistant's camera WebRTC, OBS, WHEP players. Send the browser's SDP offer with
 a header token:
 

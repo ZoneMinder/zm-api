@@ -599,6 +599,12 @@ pub fn create_router_app(state: AppState) -> Router {
     // in the `api` group rather than the streaming group. Row-level ACL is
     // enforced inside the handlers via `MonitorScope`.
     let search_routes = protect(search::add_search_routes(Router::new()), Feature::Events);
+    // No feature gate: whether search is on says nothing about any event.
+    let search_status_routes = search::add_search_status_routes(Router::new(), state.clone());
+    let search_index_routes = protect(
+        search::add_search_index_routes(Router::new()),
+        Feature::System,
+    );
 
     let control_routes = protect(
         controls::add_control_routes(Router::new()),
@@ -852,6 +858,8 @@ pub fn create_router_app(state: AppState) -> Router {
         .merge(event_summary_routes)
         .merge(event_tag_routes)
         .merge(search_routes)
+        .merge(search_status_routes)
+        .merge(search_index_routes)
         .merge(daemon_routes) // Daemon control
         .merge(ptz_routes) // PTZ control
         .merge(crate::util::authz::protect_at(

@@ -33,8 +33,11 @@ pub struct ServiceUrls {
     /// Device service endpoint (the well-known entry point, e.g.
     /// `http://host/onvif/device_service`).
     pub device: String,
-    /// Media service endpoint, if advertised.
+    /// Media service endpoint (`ver10`), if advertised.
     pub media: Option<String>,
+    /// Media2 service endpoint (`ver20`), if advertised. Only `GetServices`
+    /// lists it.
+    pub media2: Option<String>,
     /// PTZ service endpoint, if advertised.
     pub ptz: Option<String>,
     /// Events service endpoint, if advertised.

@@ -1,4 +1,4 @@
-//! WHEP endpoints (RFC 9725) for a monitor's live WebRTC: the viewer sends
+//! WHEP endpoints for a monitor's live WebRTC: the viewer sends
 //! the offer. See [`crate::streaming::live::whep`].
 
 use axum::body::Body;

@@ -1,5 +1,5 @@
 //! The few facts zm-api needs from a detection model: the picture size it was
-//! built for and the names of its classes. ONNX files are protobuf, and both are
+//! built for, the names of its classes and whether it finds outlines. ONNX files are protobuf, and they are
 //! near the top level, so this walks the file and skips the weights instead of
 //! reading them or loading an inference library.
 
@@ -15,6 +15,9 @@ pub struct ModelInfo {
     pub input_size: Option<u32>,
     /// Class names, by class id.
     pub class_names: Option<Vec<String>>,
+    /// Whether it finds outlines the way YOLO-seg does, which is what zm-next's
+    /// `detect_seg` reads: one output of boxes and one of mask prototypes.
+    pub outlines: bool,
 }
 
 /// A name list or a tensor's type is far smaller; anything bigger is weights,
@@ -103,7 +106,7 @@ fn scan_model(r: &mut (impl Read + Seek), end: u64, info: &mut ModelInfo) -> Io<
         match f {
             Field::Bytes(7, len) => {
                 let end = r.stream_position()? + len;
-                info.input_size = graph_input_size(r, end)?;
+                scan_graph(r, end, info)?;
                 r.seek(SeekFrom::Start(end))?;
             }
             Field::Bytes(14, len) if len <= MAX_FIELD => {
@@ -121,18 +124,26 @@ fn scan_model(r: &mut (impl Read + Seek), end: u64, info: &mut ModelInfo) -> Io<
     Ok(())
 }
 
-/// `GraphProto`: the first input (field 11) is the picture.
-fn graph_input_size(r: &mut (impl Read + Seek), end: u64) -> Io<Option<u32>> {
+/// `GraphProto`: the first input (field 11) is the picture, the outputs are
+/// field 12.
+fn scan_graph(r: &mut (impl Read + Seek), end: u64, info: &mut ModelInfo) -> Io<()> {
+    let mut picture = None;
+    let mut outputs = Vec::new();
     while let Some(f) = field(r, end)? {
         match f {
-            Field::Bytes(11, len) => return Ok(square_input(&bytes(r, len)?)),
+            Field::Bytes(11, len) if picture.is_none() => {
+                picture = Some(shape(&bytes(r, len)?));
+                info.input_size = picture.as_deref().and_then(square_side);
+            }
+            Field::Bytes(12, len) => outputs.push(shape(&bytes(r, len)?).len()),
             Field::Bytes(_, len) => {
                 r.seek(SeekFrom::Current(len as i64))?;
             }
             Field::Number(..) => {}
         }
     }
-    Ok(None)
+    info.outlines = matches!(outputs[..], [3, 4] | [4, 3]);
+    Ok(())
 }
 
 /// Every length-delimited field `number` in a message held in memory.
@@ -159,13 +170,13 @@ fn strings(msg: &[u8], number: u64) -> Vec<String> {
         .collect()
 }
 
-/// The side of a `[batch, 3, side, side]` input, from its `ValueInfoProto`:
-/// type (2), tensor type (1), shape (2), dimensions (1), value (1).
-fn square_input(value_info: &[u8]) -> Option<u32> {
+/// The dimensions in a `ValueInfoProto`: type (2), tensor type (1), shape (2),
+/// dimensions (1), value (1). `None` for one that isn't fixed.
+fn shape(value_info: &[u8]) -> Vec<Option<u64>> {
     let shape = [2, 1, 2].iter().try_fold(value_info.to_vec(), |msg, n| {
         messages(&msg, *n).into_iter().next()
-    })?;
-    let sides: Vec<Option<u64>> = messages(&shape, 1)
+    });
+    messages(&shape.unwrap_or_default(), 1)
         .iter()
         .map(|dim| {
             let mut r = std::io::Cursor::new(dim.as_slice());
@@ -174,9 +185,13 @@ fn square_input(value_info: &[u8]) -> Option<u32> {
                 _ => None,
             }
         })
-        .collect();
-    match sides[..] {
-        [_, _, Some(h), Some(w)] if h == w && h > 0 => u32::try_from(h).ok(),
+        .collect()
+}
+
+/// The side of a `[batch, 3, side, side]` input.
+fn square_side(shape: &[Option<u64>]) -> Option<u32> {
+    match shape {
+        [_, _, Some(h), Some(w)] if h == w && *h > 0 => u32::try_from(*h).ok(),
         _ => None,
     }
 }
@@ -215,6 +230,16 @@ fn parse_names(text: &str) -> Option<Vec<String>> {
 /// Bytes of a model file with these facts, for tests that need one on disk.
 #[cfg(test)]
 pub(crate) fn fake_model(side: Option<u32>, names: Option<&str>) -> Vec<u8> {
+    fake_model_with_outputs(side, names, &[3])
+}
+
+/// The same with outputs of these ranks.
+#[cfg(test)]
+pub(crate) fn fake_model_with_outputs(
+    side: Option<u32>,
+    names: Option<&str>,
+    ranks: &[usize],
+) -> Vec<u8> {
     fn varint(mut v: u64) -> Vec<u8> {
         let mut out = Vec::new();
         while v >= 0x80 {
@@ -236,12 +261,21 @@ pub(crate) fn fake_model(side: Option<u32>, names: Option<&str>) -> Vec<u8> {
         Some(v) => msg(1, &[vec![8], varint(u64::from(v))].concat()),
         None => msg(1, &msg(2, b"height")),
     };
-    let shape = [dim(Some(1)), dim(Some(3)), dim(side), dim(side)].concat();
-    let tensor = [vec![8, 1], msg(2, &shape)].concat();
-    let input = [msg(1, b"images"), msg(2, &msg(1, &tensor))].concat();
+    let value = |name: &[u8], dims: Vec<Vec<u8>>| {
+        let tensor = [vec![8, 1], msg(2, &dims.concat())].concat();
+        [msg(1, name), msg(2, &msg(1, &tensor))].concat()
+    };
+    let input = value(
+        b"images",
+        vec![dim(Some(1)), dim(Some(3)), dim(side), dim(side)],
+    );
+    let outputs: Vec<u8> = ranks
+        .iter()
+        .flat_map(|rank| msg(12, &value(b"output", vec![dim(Some(8)); *rank])))
+        .collect();
     // Weights come before the inputs, and are bigger than anything read.
     let weights = msg(5, &vec![0xff; (MAX_FIELD + 10) as usize]);
-    let graph = [weights, msg(2, b"g"), msg(11, &input)].concat();
+    let graph = [weights, msg(2, b"g"), msg(11, &input), outputs].concat();
     let mut model = [vec![8, 9], msg(7, &graph)].concat();
     model.extend(msg(14, &[msg(1, b"stride"), msg(2, b"32")].concat()));
     if let Some(names) = names {
@@ -274,6 +308,23 @@ mod tests {
         assert_eq!(got.class_names.unwrap(), ["person", "driver's cab", "it's"]);
         // A model that takes any size has a named dimension there.
         assert_eq!(info(&fake_model(None, None)), ModelInfo::default());
+    }
+
+    #[test]
+    fn a_model_that_finds_outlines_has_boxes_and_prototypes() {
+        for (ranks, outlines) in [
+            (&[3, 4][..], true),
+            (&[4, 3], true),
+            (&[3], false),
+            (&[], false),
+            (&[3, 3], false),
+            // RF-DETR's: boxes, classes and masks. zm-next can't read those.
+            (&[3, 3, 4], false),
+        ] {
+            let got = info(&fake_model_with_outputs(Some(640), None, ranks));
+            assert_eq!(got.outlines, outlines, "{ranks:?}");
+            assert_eq!(got.input_size, Some(640));
+        }
     }
 
     #[test]

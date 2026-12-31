@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 
 use rust_decimal::prelude::ToPrimitive;
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
 use serde_json::{json, Map, Value};
 
 use super::control::{check, PathError, SecretRule};
@@ -124,6 +124,32 @@ pub struct Detection {
     pub applies: Vec<&'static str>,
     /// The file of the model in `effective`.
     model: PathBuf,
+    /// What finds the outlines motion synopsis is made from, in place of the
+    /// detector.
+    pub outliner: Option<Outliner>,
+}
+
+/// A model that finds objects and their outlines.
+#[derive(Debug, Clone)]
+pub struct Outliner {
+    pub name: String,
+    pub file: PathBuf,
+    pub info: onnx_info::ModelInfo,
+    /// Whether a class id means the same as in the detector's model.
+    pub same_classes: bool,
+}
+
+/// The first of the usable models that finds outlines.
+fn outliner(models: &Models, detector: &Path) -> Option<Outliner> {
+    models.usable().into_iter().find_map(|(name, file)| {
+        let info = onnx_info::read(&file);
+        info.outlines.then(|| Outliner {
+            name,
+            same_classes: info.class_names == onnx_info::read(detector).class_names,
+            file,
+            info,
+        })
+    })
 }
 
 impl Detection {
@@ -150,15 +176,14 @@ impl Detection {
                 Settings::new()
             }
         };
-        let masked = zones::Entity::find()
+        let zones = zones::Entity::find()
             .filter(zones::Column::MonitorId.eq(monitor.id))
-            .filter(zones::Column::Type.eq(ZoneType::Privacy))
-            .count(db)
-            .await?
-            > 0;
+            .all(db)
+            .await?;
+        let masked = zones.iter().any(|z| z.r#type == ZoneType::Privacy);
         let models = Models::load(db, cfg).await?;
         let schema = worker.and_then(|w| installed::schema(w, "decode_detect"));
-        Ok(Self::layer(
+        let mut detection = Self::layer(
             cfg,
             &models,
             schema.as_ref(),
@@ -171,7 +196,23 @@ impl Detection {
                 second_stream: !synopsis && pipeline::second_stream(monitor).is_some(),
             },
             settings,
-        ))
+        );
+        let has_outlines =
+            worker.is_none_or(|w| schema.is_none() || installed::schema(w, "detect_seg").is_some());
+        if synopsis && !masked && has_outlines {
+            detection.outliner = outliner(&models, &detection.model);
+            if detection.outliner.is_some() && pipeline::zones_restrict(&zones) {
+                // `detect_seg` knows no zones, and would raise the alarms they
+                // are there to stop.
+                tracing::warn!(
+                    "monitor {}: its zones leave out part of the picture, so its motion synopsis \
+                     has no object outlines",
+                    monitor.id
+                );
+                detection.outliner = None;
+            }
+        }
+        Ok(detection)
     }
 
     fn layer(
@@ -233,6 +274,7 @@ impl Detection {
             effective,
             applies,
             model,
+            outliner: None,
         }
     }
 
@@ -443,5 +485,32 @@ mod tests {
         assert!(wrong(json!({"input_size": 960, "stream_filter": [0]})).is_empty());
         assert_eq!(wrong(json!({"model_path": "gone"})), ["model_path"]);
         assert_eq!(wrong(json!({"stream_filter": [1]})), ["stream_filter"]);
+    }
+
+    #[test]
+    fn a_model_that_finds_outlines_is_found_among_the_others() {
+        use super::onnx_info::{fake_model, fake_model_with_outputs};
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = PipelineConfig {
+            model_path: dir.path().join("default.onnx"),
+            ..Default::default()
+        };
+        let coco = Some("{0: 'person', 1: 'bicycle'}");
+        let write = |name: &str, bytes| std::fs::write(dir.path().join(name), bytes).unwrap();
+        write("default.onnx", fake_model(Some(640), coco));
+        write("pose.onnx", fake_model(Some(640), coco));
+        let names = ["pose", "seg"].map(|n| (n.to_string(), format!("{n}.onnx")));
+        let models = Models::new(&cfg, names.to_vec());
+        assert!(outliner(&models, &cfg.model_path).is_none());
+
+        write(
+            "seg.onnx",
+            fake_model_with_outputs(Some(320), coco, &[3, 4]),
+        );
+        let found = outliner(&models, &cfg.model_path).unwrap();
+        assert_eq!((found.name.as_str(), found.same_classes), ("seg", true));
+        assert_eq!(found.info.input_size, Some(320));
+        write("default.onnx", fake_model(None, Some("{0: 'deer'}")));
+        assert!(!outliner(&models, &cfg.model_path).unwrap().same_classes);
     }
 }

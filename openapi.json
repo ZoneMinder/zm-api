@@ -32380,6 +32380,13 @@
           "profiles"
         ],
         "properties": {
+          "analytics_metadata": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the device has a metadata stream configured with what its own\nanalytics detected (ONVIF Profile M). `null` when the device doesn't\nsay, which takes the Media2 service."
+          },
           "device_service": {
             "type": "string",
             "description": "The device-service XAddr that was inspected."
@@ -32417,7 +32424,7 @@
               "string",
               "null"
             ],
-            "description": "Resolved Media service XAddr, if the device advertises one."
+            "description": "Resolved Media service XAddr, if the device advertises one. The older\nservice's if there are both, else Media2's."
           },
           "model": {
             "type": [

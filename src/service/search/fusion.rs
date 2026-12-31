@@ -48,6 +48,7 @@ mod tests {
     fn hit(id: u64) -> Hit {
         Hit {
             event_id: id,
+            monitor_id: 1,
             score: 0.0,
             ts: id as i64,
             snippet: format!("event {id}"),

@@ -1,5 +1,6 @@
-//! WHEP (WebRTC-HTTP Egress Protocol, RFC 9725): a viewer POSTs an SDP
-//! offer, gets an SDP answer and a session URL, and plays. Home Assistant's
+//! WHEP (WebRTC-HTTP Egress Protocol, the IETF draft draft-ietf-wish-whep): a
+//! viewer POSTs an SDP offer, gets an SDP answer and a session URL, and plays.
+//! (RFC 9725 is WHIP, the other direction.) Home Assistant's
 //! camera WebRTC works this way (the browser makes the offer), so it can show
 //! zm-api's WebRTC without go2rtc in between.
 //!

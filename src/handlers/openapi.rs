@@ -134,6 +134,8 @@ use crate::util::claim::UserClaims;
         // natural-language / semantic search
         crate::handlers::search::search_events,
         crate::handlers::search::similar_events,
+        crate::handlers::search::search_status,
+        crate::handlers::search::search_index_progress,
 
         // events tags
         crate::handlers::events_tags::create_event_tag,
@@ -566,6 +568,12 @@ use crate::util::claim::UserClaims;
             crate::dto::response::search::SearchCitation,
             crate::dto::response::search::SearchResponse,
             crate::dto::response::search::SimilarResponse,
+            crate::dto::response::search::SearchUnderstood,
+            crate::dto::response::search::SearchApproximateCount,
+            crate::dto::response::search::SearchOffResponse,
+            crate::dto::response::search::SearchStatusResponse,
+            crate::service::search::backfill::BackfillProgress,
+            crate::service::search::backfill::BackfillState,
 
             // event summaries
             crate::dto::response::event_summaries::EventSummaryResponse,

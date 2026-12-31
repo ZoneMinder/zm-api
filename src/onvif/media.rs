@@ -8,6 +8,10 @@
 //! - **GetStreamUri** — resolve an RTP-Unicast/RTSP stream URI for a profile.
 //! - **GetSnapshotUri** — resolve a JPEG snapshot URI for a profile.
 //!
+//! [`media2`](super::media2) does the same for the newer service and shares the
+//! types and parsers here. [`camera_media`](super::camera_media) picks between
+//! the two.
+//!
 //! Each method builds the SOAP body for the operation, hands it to
 //! [`OnvifTransport::call`] against the Media service XAddr, and parses the
 //! response with `quick-xml`.
@@ -222,7 +226,7 @@ impl MediaClient {
 }
 
 /// Minimal XML escaping for element/attribute text we emit.
-fn xml_escape(s: &str) -> String {
+pub(super) fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -238,7 +242,7 @@ fn xml_escape(s: &str) -> String {
 }
 
 /// Strip an XML namespace prefix, returning the local name.
-fn local_name(qname: &str) -> String {
+pub(super) fn local_name(qname: &str) -> String {
     match qname.rsplit_once(':') {
         Some((_, local)) => local.to_string(),
         None => qname.to_string(),
@@ -249,7 +253,9 @@ fn local_name(qname: &str) -> String {
 fn attr_local<'a>(e: &'a quick_xml::events::BytesStart<'a>, want: &str) -> Option<String> {
     for attr in e.attributes().flatten() {
         if local_name(attr.key.as_ref()) == want {
-            return Some(attr.value.clone().into_owned());
+            // A token goes back to the camera, so `&amp;` has to be read.
+            let value = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0);
+            return Some(value.unwrap_or(attr.value).into_owned());
         }
     }
     None
@@ -260,8 +266,8 @@ fn attr_local<'a>(e: &'a quick_xml::events::BytesStart<'a>, want: &str) -> Optio
 /// Prefix-agnostic and tolerant of missing optional fields. Each `<Profiles>`
 /// (or `<Profile>`) element with a `token` attribute becomes one profile; its
 /// `Name` and nested `VideoEncoderConfiguration` (encoding + resolution) are
-/// captured when present.
-fn parse_profiles(xml: &str) -> OnvifResult<Vec<MediaProfile>> {
+/// captured when present. Media2 calls that one `VideoEncoder`.
+pub(super) fn parse_profiles(xml: &str) -> OnvifResult<Vec<MediaProfile>> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
 
@@ -348,8 +354,12 @@ fn assign_profile_field(p: &mut MediaProfile, stack: &[String], local: &str, tex
         "Name" if parent_is(stack, &["Profiles", "Profile"]) && p.name.is_none() => {
             p.name = Some(text.to_string());
         }
-        // `<Encoding>` inside a VideoEncoderConfiguration.
-        "Encoding" if ancestor_is(stack, "VideoEncoderConfiguration") && p.encoding.is_none() => {
+        // `<Encoding>` inside a VideoEncoderConfiguration (Media2: VideoEncoder).
+        "Encoding"
+            if p.encoding.is_none()
+                && (ancestor_is(stack, "VideoEncoderConfiguration")
+                    || ancestor_is(stack, "VideoEncoder")) =>
+        {
             p.encoding = Some(text.to_string());
         }
         // `<Width>` / `<Height>` inside a Resolution (which itself is inside the
@@ -388,8 +398,9 @@ fn ancestor_is(stack: &[String], name: &str) -> bool {
 
 /// Parse a `GetStreamUriResponse` / `GetSnapshotUriResponse` into a
 /// [`MediaUri`]. Both responses wrap a `<MediaUri>`/`<Uri>` payload with the
-/// same shape: a `<Uri>` plus optional validity metadata.
-fn parse_media_uri(xml: &str) -> OnvifResult<MediaUri> {
+/// same shape: a `<Uri>` plus optional validity metadata. Media2 sends the
+/// `<Uri>` alone.
+pub(super) fn parse_media_uri(xml: &str) -> OnvifResult<MediaUri> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
 
@@ -454,7 +465,7 @@ fn parse_media_uri(xml: &str) -> OnvifResult<MediaUri> {
 }
 
 /// Parse an XML-schema boolean (`true`/`false`/`1`/`0`).
-fn parse_bool(s: &str) -> Option<bool> {
+pub(super) fn parse_bool(s: &str) -> Option<bool> {
     match s.trim() {
         "true" | "1" => Some(true),
         "false" | "0" => Some(false),
@@ -614,6 +625,15 @@ mod tests {
         assert_eq!(audio.encoding, None);
         assert_eq!(audio.width, None);
         assert_eq!(audio.height, None);
+    }
+
+    #[test]
+    fn a_token_is_read_as_the_camera_meant_it() {
+        // The last one is not valid XML, but it is still the camera's token.
+        for (sent, token) in [("a&amp;b", "a&b"), ("a", "a"), ("a&b", "a&b")] {
+            let xml = format!("<r><Profiles token=\"{sent}\"/></r>");
+            assert_eq!(parse_profiles(&xml).unwrap()[0].token, token);
+        }
     }
 
     #[test]

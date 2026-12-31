@@ -219,6 +219,12 @@ Extend `ZmNextConfig` / pipeline generation (`src/configure/zmnext.rs:28-80`) wi
    `"none"`, else no polygon is emitted and tubes degrade to bbox-only);
 3. wire `tracker` after it, and `review_export` downstream of `decode_ffmpeg`;
 4. enable `plate_export` on `motion_pixel_diff`.
+Built in `src/service/zmnext/pipeline.rs` (`synopsis_nodes`, `outline_objects`). Steps 1 to 3 need a
+model that finds outlines the way YOLO-seg does (a boxes output and a prototypes output), as the
+configured model or in the model registry. zm-api takes the first by name, and `detect_seg` then runs
+in place of `decode_detect`. Without such a model the camera keeps its detector and the synopsis has no
+objects. The same goes for a camera whose zones leave out part of the picture, because `detect_seg`
+knows no zones.
 Non-synopsis cameras pay none of this. This policy lives in zm-api (the only DB reader), consistent
 with the split. Add a `[synopsis]` section to `settings/base.toml` (`enabled`, `encoder_backend`,
 `render_timeout_seconds`, `max_concurrent_renders`, `retention_days`, `cache_dir`) +
