@@ -139,6 +139,53 @@ async fn reading_another_servers_monitor_row_stays_here() {
     assert!(peer.seen().is_empty());
 }
 
+/// The server that runs a monitor gives its zones to the worker, so a change
+/// to them goes there. Any server can read them.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn changes_to_another_servers_zones_are_relayed() {
+    let peer = peer(StatusCode::ACCEPTED).await;
+    let app = server_one(Some(&peer.url)).await;
+    let monitor = monitor_on(&app.db, "ClusterZones", THERE).await;
+    let _m = RowGuard::monitor(monitor.id);
+    let token = superuser_token();
+    let body = json!({
+        "name": "door", "type": "Active", "units": "Percent",
+        "coords": "0,0 50,0 50,50 0,50"
+    });
+    let request = serde_json::from_value(body.clone()).unwrap();
+    let zone = zm_api::repo::zones::create_for_monitor(&app.db, monitor.id, &request)
+        .await
+        .unwrap();
+    let _z = RowGuard::zone(zone.id);
+
+    let of_monitor = format!("/api/v3/monitors/{}/zones", monitor.id);
+    let one = format!("/api/v3/zones/{}", zone.id);
+    assert_status(&app.get(&of_monitor, &token).await, StatusCode::OK);
+    assert_status(&app.get(&one, &token).await, StatusCode::OK);
+    assert!(peer.seen().is_empty(), "reads stay here");
+
+    let r = app.post_json(&of_monitor, &token, &body).await;
+    assert_status(&r, StatusCode::ACCEPTED);
+    let r = app.put_json(&one, &token, &json!({ "name": "gate" })).await;
+    assert_status(&r, StatusCode::ACCEPTED);
+    assert_status(&app.delete(&one, &token).await, StatusCode::ACCEPTED);
+
+    let seen: Vec<_> = peer
+        .seen()
+        .iter()
+        .map(|r| (r.method.clone(), r.path_and_query.clone()))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (Method::POST, of_monitor),
+            (Method::PUT, one.clone()),
+            (Method::DELETE, one),
+        ]
+    );
+}
+
 /// A caller who can't see the monitor gets the usual 404, and nothing about
 /// them or the request reaches the other server.
 #[tokio::test]

@@ -5,19 +5,26 @@ use sea_orm::*;
 
 use crate::entity::zmnext_monitor;
 
-/// Whether the monitor is switched to zm-next.
-///
-/// No row, a missing table (owned migrations failed or have not run) or any
-/// other DB error reads as `false`, so a monitor falls back to `zmc` rather
-/// than losing capture.
-pub async fn is_enabled<C: ConnectionTrait>(db: &C, monitor_id: u32) -> bool {
+/// Whether the monitor is switched to zm-next. Not when the table is missing: then
+/// zm-api's own migrations haven't run, so nobody can have switched it.
+pub async fn is_enabled<C: ConnectionTrait>(db: &C, monitor_id: u32) -> Result<bool, DbErr> {
     match zmnext_monitor::Entity::find_by_id(monitor_id).one(db).await {
-        Ok(row) => row.is_some_and(|r| r.enabled),
-        Err(e) => {
-            tracing::debug!("zmnext_monitor lookup for monitor {monitor_id} failed: {e}");
-            false
+        Ok(row) => Ok(row.is_some_and(|r| r.enabled)),
+        Err(e) if is_missing_table(&e) => {
+            tracing::debug!("monitor {monitor_id}: no zmnext_monitor table: {e}");
+            Ok(false)
         }
+        Err(e) => Err(e),
     }
+}
+
+/// MySQL's and PostgreSQL's codes for a table that isn't there.
+fn is_missing_table(e: &DbErr) -> bool {
+    let (DbErr::Query(RuntimeErr::SqlxError(e)) | DbErr::Exec(RuntimeErr::SqlxError(e))) = e else {
+        return false;
+    };
+    let code = e.as_database_error().and_then(|e| e.code());
+    code.is_some_and(|code| code == "42S02" || code == "42P01")
 }
 
 /// Whether any monitor is, or was, switched to zm-next.

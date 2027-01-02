@@ -112,7 +112,9 @@ impl Backend for ZmBackend {
             codec: keyframe.codec,
             keyframe: keyframe.keyframe_au,
             keyframe_us: keyframe.timestamp_us,
+            keyframe_pipeline: keyframe.pipeline,
             packets,
+            pipeline: source.subscribe_pipeline(),
         })
     }
 }

@@ -118,8 +118,33 @@ recognisable path forward.
   address an older zm-next used, a server on the same machine. Nothing goes to
   OpenAI unless you say so.
 - An older zm-next is not sent settings it doesn't have.
+- zm-next pipelines with an encoder name the encoded stream for live viewers. Such
+  a camera is shown as H.264, with sound. With a zm-next that can't leave the sound
+  out of a recording, only when the recording has it or nothing is recorded. It needs the processor time to encode also when it only
+  shows live video.
+- Adding, editing or deleting a zone goes to the server that runs the monitor, and
+  fails when that server doesn't answer.
 
 ### Fixed
+- A stored pipeline that keeps or sends single pictures takes zone changes while it
+  runs. It needed a restart for each.
+- A change of a monitor's zones or settings that can't be given to its zm-next worker
+  now is given later, and changes arrive in order. `problems` says so meanwhile.
+- A monitor on zm-next stays on it, and its worker goes on, when the database can't
+  be read for a moment.
+- Zones that another program or an unreachable server saved go to the zm-next worker
+  within a minute. They waited for its next start.
+- A stored pipeline keeps the areas of its own `privacy_mask` stages, and its
+  detectors get the pictures they got before, when its monitor has privacy zones.
+- ZoneMinder's console can't start the worker of a camera whose Capturing is off.
+- A viewer who connects just after a zm-next pipeline changed, or while its worker
+  is away, starts with a picture from the new one. HLS playlists and snapshots start
+  anew too.
+- Saving a zone or a monitor in ZoneMinder's own console restarts the worker of a
+  monitor on zm-next with the new settings. zm-api used to answer that `zmc` wasn't
+  found. It no longer starts a `zmc` for such a monitor.
+- HLS goes on when a camera's video parameters change. WebRTC and RTSP viewers are
+  disconnected when its codec changes, and can connect again.
 - **Events from zm-next start when their video does.** They started at the trigger,
   while the video has the seconds before it too, so every time shown on the event
   page was that much late. This needs a zm-next that sends `pre_roll_sec`.
@@ -158,6 +183,11 @@ recognisable path forward.
   server is still running.
 
 ### Upgrading
+- **If a monitor with privacy zones runs a saved zm-next pipeline**, its video is
+  encoded again, as in the pipelines zm-api makes. That takes about half a processor
+  core more for 1080p, and more for larger pictures. The recording has sound only
+  when the monitor's `record_audio` is on, and ZoneMinder has that off for a new
+  monitor. With an older zm-next the live view has none then either.
 - The audit log adds one table, `audit_log`, at the first start. Behind a proxy
   on another host, check that `trusted_proxies` lists it, or every entry shows
   the proxy's address.

@@ -565,11 +565,16 @@ pub fn create_router_app(state: AppState) -> Router {
         monitors_permissions::add_monitor_permission_routes(Router::new()),
         Feature::System,
     );
-    let zone_routes = monitor_gate(zones::add_monitor_zone_routes(Router::new())).merge(
-        zones::add_zone_routes(Router::new()).route_layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            crate::service::monitor_acl::zone_row_gate,
-        )),
+    let zone_routes = monitor_gate(to_owner(zones::add_monitor_zone_routes(Router::new()))).merge(
+        zones::add_zone_routes(Router::new())
+            .route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                crate::cluster::forward::forward_to_zone_owner,
+            ))
+            .route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                crate::service::monitor_acl::zone_row_gate,
+            )),
     );
     let zone_preset_routes = protect(
         zone_presets::add_zone_preset_routes(Router::new()),

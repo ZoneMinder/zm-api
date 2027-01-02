@@ -107,7 +107,7 @@ impl StoreMode {
     }
 
     /// Whether this mode emits a `store` node at all.
-    fn records(self) -> bool {
+    pub fn records(self) -> bool {
         !matches!(self, StoreMode::None)
     }
 
@@ -657,6 +657,8 @@ pub struct MonitorFrame {
     pub stored: bool,
     /// `RecordAudio`.
     pub record_audio: bool,
+    /// The installed `store` can record without the sound it gets.
+    pub store_can_leave_sound_out: bool,
 }
 
 /// Whether `node` decodes the pictures for zm-api's own [`software_detector`].
@@ -695,38 +697,46 @@ fn detector_picture(camera: Option<(u32, u32)>, side: u32) -> (u32, u32) {
     (fit(width), fit(height))
 }
 
+/// The size of a stage's pictures, `None` when unknown.
+type Size = Option<(u32, u32)>;
+
+/// The size of the pictures a `decode_ffmpeg` makes from pictures of size
+/// `main` in the main stream. `None` when it decodes another stream.
+fn decoded_size(node: &Value, main: Size, streams: usize) -> Size {
+    let scale = cfg_value(node, "scale").and_then(Value::as_str);
+    let side = |s: &str| s.parse().ok().filter(|side| *side > 0);
+    match scale.unwrap_or("orig") {
+        "720p" => return Some((1280, 720)),
+        scale => {
+            if let Some((w, h)) = scale.split_once('x') {
+                if let (Some(w), Some(h)) = (side(w), side(h)) {
+                    return Some((w, h));
+                }
+            }
+        }
+    }
+    let stream = cfg_value(node, "stream_filter")
+        .and_then(|ids| ids.get(0))
+        .and_then(Value::as_u64);
+    match stream {
+        Some(MAIN_STREAM) => main,
+        None if streams < 2 => main,
+        _ => None,
+    }
+}
+
+/// How many streams of the camera the pipeline reads.
+fn stream_count(doc: &Value) -> usize {
+    doc.pointer("/plugins/0/cfg/streams")
+        .and_then(Value::as_array)
+        .map_or(1, Vec::len)
+}
+
 /// Give the stages of a pipeline what only the monitor knows: the size of the
 /// pictures they get, their directories, and the name `output_mqtt` gives the
 /// broker (which drops a client when another connects by the same name). A size
 /// or name already set in the graph is kept, a directory never is.
 pub fn fill_monitor_frame(doc: &mut Value, monitor: &MonitorFrame) {
-    type Size = Option<(u32, u32)>;
-
-    /// The size of the pictures a `decode_ffmpeg` makes from pictures of size
-    /// `main` in the main stream. `None` when it decodes another stream.
-    fn decoded(node: &Value, main: Size, streams: usize) -> Size {
-        let scale = cfg_value(node, "scale").and_then(Value::as_str);
-        let side = |s: &str| s.parse().ok().filter(|side| *side > 0);
-        match scale.unwrap_or("orig") {
-            "720p" => return Some((1280, 720)),
-            scale => {
-                if let Some((w, h)) = scale.split_once('x') {
-                    if let (Some(w), Some(h)) = (side(w), side(h)) {
-                        return Some((w, h));
-                    }
-                }
-            }
-        }
-        let stream = cfg_value(node, "stream_filter")
-            .and_then(|ids| ids.get(0))
-            .and_then(Value::as_u64);
-        match stream {
-            Some(MAIN_STREAM) => main,
-            None if streams < 2 => main,
-            _ => None,
-        }
-    }
-
     /// Whether a `kind` stage has to be told the size of its pictures. The
     /// `lpr` and `privacy_mask` stages find it out themselves.
     fn needs_size(kind: &str, stored: bool) -> bool {
@@ -762,13 +772,16 @@ pub fn fill_monitor_frame(doc: &mut Value, monitor: &MonitorFrame) {
         }
         match kind.as_str() {
             "store_snapshot" => set_cfg(node, "root", json!(monitor.snapshot_dir)),
+            // The recording and the socket take their sound from the encoder too.
+            "encode_ffmpeg" if is_own_encoder(node) => {
+                let kept_out = monitor.store_can_leave_sound_out || !has_kind(node, "store");
+                if monitor.record_audio || kept_out {
+                    set_cfg(node, "output_audio", json!(true));
+                }
+            }
             // Only when it is off, since an older store doesn't know the setting.
             "store" if !monitor.record_audio => {
                 set_cfg(node, "record_audio", json!(false));
-            }
-            // The masked recording takes its sound from the encoder too.
-            "encode_ffmpeg" if monitor.record_audio && !monitor.stored => {
-                set_cfg(node, "output_audio", json!(true));
             }
             "motion_pixel_diff" if cfg_value(node, "plate_export") == Some(&json!(true)) => {
                 set_cfg(node, "plate_dir", json!(monitor.plate_dir));
@@ -823,10 +836,7 @@ pub fn fill_monitor_frame(doc: &mut Value, monitor: &MonitorFrame) {
         }
         // An encoder has to know the size beforehand, so its pictures are made that
         // size, whatever the camera sends.
-        if !monitor.stored
-            && kind == "decode_ffmpeg"
-            && any_node(node, &|n| n["kind"] == "encode_ffmpeg")
-        {
+        if kind == "decode_ffmpeg" && any_node(node, &is_own_encoder) {
             let (width, height) = main.unwrap_or_else(|| {
                 tracing::warn!(
                     "monitor {} has privacy zones and no known size, so it is recorded at \
@@ -842,7 +852,7 @@ pub fn fill_monitor_frame(doc: &mut Value, monitor: &MonitorFrame) {
             );
         }
         let size = match kind.as_str() {
-            "decode_ffmpeg" => decoded(node, main, streams),
+            "decode_ffmpeg" => decoded_size(node, main, streams),
             _ => size,
         };
         let children = node.get_mut("children").and_then(Value::as_array_mut);
@@ -852,10 +862,7 @@ pub fn fill_monitor_frame(doc: &mut Value, monitor: &MonitorFrame) {
     }
 
     let main = (monitor.width > 0 && monitor.height > 0).then_some((monitor.width, monitor.height));
-    let streams = doc
-        .pointer("/plugins/0/cfg/streams")
-        .and_then(Value::as_array)
-        .map_or(1, Vec::len);
+    let streams = stream_count(doc);
     let own_size = !any_node(&doc["plugins"][0], &|n| n["kind"] == "review_export");
     let plugins = doc.get_mut("plugins").and_then(Value::as_array_mut);
     for node in plugins.into_iter().flatten() {
@@ -987,22 +994,134 @@ pub fn compose_pipeline(
     for node in &mut nodes {
         inject_zone_config(node, &given);
     }
-    if !given.privacy.is_empty() && !nodes.iter().any(|n| has_kind(n, "privacy_mask")) {
-        tracing::error!(
-            "monitor {monitor_id} has privacy zones, but its stored pipeline has no \
-             privacy_mask: they are recorded and shown unmasked"
-        );
-    }
 
     // The recorder is composed from the monitor's settings, never stored.
     // `StoreMode::None` records nothing — omit the store node.
-    if mode.records() {
-        let store = build_store_node(monitor_id, cfg, mode, events_root, &nodes);
-        nodes.push(store);
+    let store = mode
+        .records()
+        .then(|| build_store_node(monitor_id, cfg, mode, events_root, &nodes));
+    let mut encoded = None;
+    if given.privacy.is_empty() {
+        nodes.extend(store);
+    } else {
+        let taken = |id: u64| {
+            let gives = |n: &Value| cfg_value(n, "output_stream_id") == Some(&json!(id));
+            nodes.iter().any(|n| any_node(n, &gives))
+        };
+        let stream = (MASKED_STREAM..).find(|id| !taken(*id))?;
+        for node in &mut nodes {
+            mask_kept_pictures(node, &given.privacy, None);
+        }
+        nodes.push(encoded_video(stream, given.privacy, store));
+        encoded = Some(stream);
     }
 
-    let capture = build_capture_node(source_url, username, password, &cfg.rtsp_transport, nodes);
+    let transport = &cfg.rtsp_transport;
+    let mut capture = build_capture_node(source_url, username, password, transport, nodes);
+    if let Some(stream) = encoded {
+        capture["worker_stream"] = json!(stream);
+    }
     Some(pipeline_doc(monitor_id, capture))
+}
+
+/// Whether `node` keeps or sends the pictures it gets.
+fn keeps_pictures(node: &Value) -> bool {
+    let on = |key| cfg_value(node, key).is_some_and(|v| *v != json!(false) && *v != json!(""));
+    match node["kind"].as_str().unwrap_or_default() {
+        "store_snapshot" | "review_export" | vision::DESCRIBE | vision::REVIEW => true,
+        "lpr" => on("log_dir"),
+        "motion_pixel_diff" => on("plate_export"),
+        _ => false,
+    }
+}
+
+/// Put the monitor's zones right above the stages of a stored graph that keep or
+/// send pictures, and above its own masks. `gpu`: whether the pictures `node` gets
+/// are on the GPU, `None` when it gets none. A mask drops those, so only what keeps
+/// pictures goes below one then.
+fn mask_kept_pictures(node: &mut Value, privacy: &[Value], gpu: Option<bool>) {
+    let gpu = match node["kind"] == "decode_ffmpeg" {
+        true => Some(cfg_value(node, "gpu_output") == Some(&json!(true))),
+        false => gpu,
+    };
+    let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let goes_below = |child: &Value| {
+        gpu.is_some_and(|gpu| keeps_pictures(child) || (!gpu && child["kind"] == "privacy_mask"))
+    };
+    let (below, mut beside): (Vec<_>, Vec<_>) =
+        std::mem::take(children).into_iter().partition(goes_below);
+    for child in &mut beside {
+        mask_kept_pictures(child, privacy, gpu);
+    }
+    if !below.is_empty() {
+        beside.push(build_privacy_mask_node(privacy.to_vec(), below));
+    }
+    *children = beside;
+}
+
+/// Hide in [`encoded_video`] what the masks of a stored graph hide as well.
+/// `width` and `height`: the size of the main stream's pictures, 0 when unknown.
+/// `false` when an area can't be placed, because the size of its picture isn't
+/// known.
+pub fn hide_what_the_graph_hides(doc: &mut Value, width: u32, height: u32) -> bool {
+    fn collect(node: &Value, size: Size, main: Size, streams: usize, out: &mut Vec<Option<Value>>) {
+        let size = match node["kind"] == "decode_ffmpeg" {
+            true => decoded_size(node, main, streams),
+            false => size,
+        };
+        let areas = cfg_value(node, "regions").and_then(Value::as_array);
+        for area in areas
+            .into_iter()
+            .flatten()
+            .filter(|_| node["kind"] == "privacy_mask")
+        {
+            if cfg_value(node, "units") == Some(&json!("percent")) {
+                out.push(Some(area.clone()));
+                continue;
+            }
+            let percent = |point: &Value| {
+                let (width, height) = size?;
+                let part = |v: &Value, side: u32| Some(v.as_f64()? * 100.0 / f64::from(side));
+                Some(point_json([
+                    part(&point[0], width)?,
+                    part(&point[1], height)?,
+                ]))
+            };
+            let points = area.as_array().into_iter().flatten().map(percent);
+            out.push(points.collect::<Option<Vec<_>>>().map(Value::from));
+        }
+        for child in node["children"].as_array().into_iter().flatten() {
+            collect(child, size, main, streams, out);
+        }
+    }
+
+    let main = (width > 0 && height > 0).then_some((width, height));
+    let streams = stream_count(doc);
+    let children = doc.pointer_mut("/plugins/0/children");
+    let Some(children) = children.and_then(Value::as_array_mut) else {
+        return true;
+    };
+    let Some(at) = children.iter().position(|n| any_node(n, &is_own_encoder)) else {
+        return true;
+    };
+    let mut areas = Vec::new();
+    for (_, node) in children.iter().enumerate().filter(|(i, _)| *i != at) {
+        collect(node, main, main, streams, &mut areas);
+    }
+    let regions = children[at].pointer_mut("/children/0/cfg/regions");
+    let Some(regions) = regions.and_then(Value::as_array_mut) else {
+        return true;
+    };
+    let placed = areas.iter().all(Option::is_some);
+    for area in areas.into_iter().flatten() {
+        // Also the monitor's zones, which are above the graph's masks.
+        if !regions.contains(&area) {
+            regions.push(area);
+        }
+    }
+    placed
 }
 
 /// Whether `node`, or a stage below it, listens for all of AudioSet's sounds.
@@ -1169,7 +1288,9 @@ fn capture_only(
     cfg: &PipelineConfig,
 ) -> Value {
     let transport = &cfg.rtsp_transport;
-    let capture = build_capture_node(source_url, username, password, transport, vec![]);
+    let mut capture = build_capture_node(source_url, username, password, transport, vec![]);
+    // Nothing makes that stream, so the socket has no video.
+    capture["worker_stream"] = json!(MASKED_STREAM);
     pipeline_doc(monitor_id, capture)
 }
 
@@ -1177,8 +1298,9 @@ fn capture_only(
 pub(super) const MAIN_STREAM: u64 = 0;
 /// The monitor's `SecondPath`.
 const SUB_STREAM: u64 = 1;
-/// The masked picture of a monitor with privacy zones, encoded again. It has a
-/// number of its own because the camera's stream comes with other codec data.
+/// The masked picture of a monitor with privacy zones, encoded again: recorded, and
+/// what the worker's socket carries. It has a number of its own because the
+/// camera's stream comes with other codec data.
 const MASKED_STREAM: u64 = 100;
 
 fn stream_json(id: u64, url: &str, username: &str, password: &str, transport: &str) -> Value {
@@ -1277,7 +1399,9 @@ pub fn add_sub_stream(
             password,
             rtsp_transport,
         ));
-        capture["worker_stream"] = json!(MAIN_STREAM);
+        if capture.get("worker_stream").is_none() {
+            capture["worker_stream"] = json!(MAIN_STREAM);
+        }
     }
 }
 
@@ -1302,7 +1426,7 @@ struct MonitorZones {
 
 /// Recursively inject ZM zone config into the graph: detection zones into any
 /// `zones` node, any `decode_detect` node without zones of its own and zm-api's own
-/// detectors ([`detector_gate`]), and `Privacy` regions into any `privacy_mask` node, with the `units` they are in.
+/// detectors ([`detector_gate`]).
 fn inject_zone_config(node: &mut Value, given: &MonitorZones) {
     match node.get("kind").and_then(Value::as_str) {
         Some("zones") if !given.rows.is_empty() => {
@@ -1320,12 +1444,6 @@ fn inject_zone_config(node: &mut Value, given: &MonitorZones) {
                     set_cfg(child, "zones", json!(given.detect));
                 }
             }
-        }
-        Some("privacy_mask") if !given.privacy.is_empty() => {
-            set_cfg(node, "regions", json!(given.privacy));
-            // The regions are ours, so their units are too: a stored `units`
-            // that disagrees would put the mask in the wrong place.
-            set_cfg(node, "units", json!("percent"));
         }
         _ => {}
     }
@@ -1666,10 +1784,9 @@ fn software_detector(
 }
 
 /// Build the pipeline of a monitor with `Privacy` zones, in two branches below the
-/// capture: the detector ([`software_detector`]), and the recording, which has to
-/// be encoded again from masked pictures: `decode_ffmpeg → privacy_mask →
-/// encode_ffmpeg → store`. Each decodes for itself, because `detect_onnx` takes
-/// small rgb24 pictures and the encoder yuv420p ones of full size.
+/// capture: the detector ([`software_detector`]), and the video for the recording and
+/// the worker's socket ([`encoded_video`]). Each decodes for itself, because
+/// `detect_onnx` takes small rgb24 pictures and the encoder yuv420p ones of full size.
 #[allow(clippy::too_many_arguments)]
 fn build_privacy_transcode_pipeline(
     monitor_id: u32,
@@ -1687,32 +1804,93 @@ fn build_privacy_transcode_pipeline(
     if analysis != Analysis::Off {
         children.push(software_detector(cfg, zones, Some(privacy.clone())));
     }
-    if mode.records() {
-        let mut store = build_store_node(monitor_id, cfg, mode, events_root, &children);
-        store["cfg"]["stream_filter"] = json!([MASKED_STREAM]);
-        let encode = json!({
-            "id": "encode",
-            "kind": "encode_ffmpeg",
-            "cfg": { "codec": "h264", "hwaccel": "none", "output_stream_id": MASKED_STREAM },
-            "queue_depth": 8,
-            "children": [store],
-        });
-        children.push(json!({
-            "id": "decode",
-            "kind": "decode_ffmpeg",
-            "cfg": { "output_format": "yuv420p" },
-            "queue_depth": 8,
-            "children": [build_privacy_mask_node(privacy, vec![encode])],
-        }));
-    }
-    let capture = build_capture_node(
+    let store = mode
+        .records()
+        .then(|| build_store_node(monitor_id, cfg, mode, events_root, &children));
+    children.push(encoded_video(MASKED_STREAM, privacy, store));
+    let mut capture = build_capture_node(
         source_url,
         username,
         password,
         &cfg.rtsp_transport,
         children,
     );
+    capture["worker_stream"] = json!(MASKED_STREAM);
     pipeline_doc(monitor_id, capture)
+}
+
+/// How the ids start that only zm-api gives. A stored graph can't have one.
+pub const OWN_ID: &str = "zm_api_";
+
+/// The id of the encoder in [`encoded_video`], which tells it from one in a stored
+/// graph.
+const ENCODER: &str = "zm_api_encode_video";
+
+/// Pictures from one keyframe to the next. A live view and a still picture start at a
+/// keyframe, so a camera with 5 pictures a second must not make them wait long.
+const KEYFRAME_EVERY: u32 = 20;
+
+fn is_own_encoder(node: &Value) -> bool {
+    node["kind"] == "encode_ffmpeg" && node["id"] == ENCODER
+}
+
+/// The camera's video encoded again from masked pictures, as `stream`:
+/// `decode_ffmpeg → privacy_mask → encode_ffmpeg (→ store)`. The capture's
+/// `worker_stream` names the same stream for the socket.
+fn encoded_video(stream: u64, privacy: Vec<Value>, store: Option<Value>) -> Value {
+    let store = store.map(|mut store| {
+        store["cfg"]["stream_filter"] = json!([stream]);
+        store
+    });
+    let encode = json!({
+        "id": ENCODER,
+        "kind": "encode_ffmpeg",
+        "cfg": {
+            "codec": "h264",
+            "hwaccel": "none",
+            "gop": KEYFRAME_EVERY,
+            "output_stream_id": stream,
+        },
+        "queue_depth": 8,
+        "children": store.into_iter().collect::<Vec<_>>(),
+    });
+    json!({
+        "id": "decode_video",
+        "kind": "decode_ffmpeg",
+        "cfg": { "output_format": "yuv420p", "stream_filter": [MAIN_STREAM] },
+        "queue_depth": 8,
+        "children": [build_privacy_mask_node(privacy, vec![encode])],
+    })
+}
+
+/// Whether [`encoded_video`] is to have the camera's sound.
+pub fn encodes_sound(doc: &Value) -> bool {
+    any_node(&doc["plugins"][0], &|n| {
+        is_own_encoder(n) && n["cfg"]["output_audio"] == true
+    })
+}
+
+/// Take [`encoded_video`] out of a pipeline for a worker that can't give it a stream
+/// of its own. With `record` the recorder gets the camera's stream instead. `false`
+/// when the pipeline has none.
+pub fn leave_out_encoded_video(doc: &mut Value, record: bool) -> bool {
+    let Some(capture) = doc.pointer_mut("/plugins/0").and_then(Value::as_object_mut) else {
+        return false;
+    };
+    let Some(children) = capture.get_mut("children").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let Some(at) = children.iter().position(|n| any_node(n, &is_own_encoder)) else {
+        return false;
+    };
+    let mut branch = children.remove(at);
+    let store = branch.pointer_mut("/children/0/children/0/children/0");
+    if let (Some(store), true) = (store, record) {
+        store["cfg"]["stream_filter"] = json!([MAIN_STREAM]);
+        children.push(store.take());
+    }
+    capture.remove("worker_stream");
+    true
 }
 
 /// Parse ZoneMinder's `Coords` string ("x1,y1 x2,y2 ...") into `[[x,y], ...]`.
@@ -2123,6 +2301,22 @@ pub(crate) mod tests {
             fill_monitor_frame(&mut doc, &monitor);
             let encode = &find(&doc, "encode_ffmpeg").unwrap()["cfg"];
             assert_eq!(encode["output_audio"], sound);
+            // Nor does it have to be silent for a recorder that leaves the sound out.
+            let monitor = MonitorFrame {
+                store_can_leave_sound_out: true,
+                ..monitor
+            };
+            fill_monitor_frame(&mut doc, &monitor);
+            let encode = &find(&doc, "encode_ffmpeg").unwrap()["cfg"];
+            assert_eq!(encode["output_audio"], true);
+            // With no recording the sound is only heard live.
+            let zone = [privacy_zone()];
+            let (cfg, root) = (test_cfg(), Path::new("/e"));
+            let (mode, off) = (StoreMode::None, Analysis::Off);
+            let mut doc = generate_pipeline(7, "", "", "", &zone, &cfg, mode, root, off);
+            fill_monitor_frame(&mut doc, &monitor);
+            let encode = &find(&doc, "encode_ffmpeg").unwrap()["cfg"];
+            assert_eq!(encode["output_audio"], true);
         }
     }
 
@@ -2141,6 +2335,242 @@ pub(crate) mod tests {
                 assert_eq!(store["record_audio"], sent, "{doc}");
             }
         }
+    }
+
+    /// What the worker's socket carries is what the recorder gets, and it is there
+    /// for a monitor that records nothing as well.
+    #[test]
+    fn the_socket_carries_the_encoded_picture() {
+        let zone = [privacy_zone()];
+        let graph = json!({"plugins": [{"id": "d", "kind": "decode_detect", "cfg": {}}]});
+        let modes = [
+            StoreMode::None,
+            StoreMode::Continuous,
+            StoreMode::Event,
+            StoreMode::Both,
+        ];
+        for mode in modes {
+            let root = Path::new("/e");
+            let cfg = test_cfg();
+            let compose = |zones: &[ZoneSpec]| {
+                compose_pipeline(7, "rtsp://c/m", "", "", &graph, zones, &cfg, mode, root).unwrap()
+            };
+            let generate = |zones: &[ZoneSpec], analysis| {
+                generate_pipeline(7, "rtsp://c/m", "", "", zones, &cfg, mode, root, analysis)
+            };
+            for mut doc in [
+                compose(&zone),
+                generate(&zone, Analysis::Detect),
+                generate(&zone, Analysis::Off),
+            ] {
+                let stored = doc_is_stored(&doc);
+                fill_monitor_frame(&mut doc, &frame(1280, 720, stored));
+                let capture = &doc["plugins"][0];
+                let decode = capture["children"].as_array().unwrap().last().unwrap();
+                assert_eq!(decode["cfg"]["scale"], "1280x720", "{doc}");
+                assert_eq!(decode["cfg"]["stream_filter"], json!([MAIN_STREAM]));
+                let mask = &decode["children"][0];
+                assert_eq!(mask["kind"], "privacy_mask", "{doc}");
+                let encode = &mask["children"][0];
+                assert_eq!(encode["kind"], "encode_ffmpeg", "{doc}");
+                assert_eq!(encode["cfg"]["output_stream_id"], capture["worker_stream"]);
+                assert_eq!(encode["cfg"]["gop"], KEYFRAME_EVERY);
+                let stores = encode["children"].as_array().unwrap();
+                assert_eq!(stores.len(), usize::from(mode.records()), "{doc}");
+                for store in stores {
+                    let taken = &store["cfg"]["stream_filter"];
+                    assert_eq!(taken, &json!([capture["worker_stream"]]));
+                }
+                let others = capture["children"].as_array().unwrap();
+                assert!(others.iter().all(|n| n["kind"] != "store"), "{doc}");
+                assert_eq!(control_errors(&doc), [], "{doc}");
+            }
+            for doc in [compose(&[]), generate(&[], Analysis::Detect)] {
+                assert!(doc["plugins"][0].get("worker_stream").is_none(), "{doc}");
+                assert!(find(&doc, "encode_ffmpeg").is_none());
+            }
+        }
+    }
+
+    /// A second stream beside it changes nothing about that, and neither does a
+    /// graph that has an encoder already.
+    #[test]
+    fn the_socket_keeps_the_encoded_picture_beside_other_streams() {
+        let graph = json!({"plugins": [
+            {"kind": "decode_detect", "cfg": {"stream_filter": [1]}},
+            {"kind": "decode_ffmpeg", "cfg": {}, "children": [
+                {"kind": "encode_ffmpeg", "cfg": {"output_stream_id": 100}}]}]});
+        let zone = [privacy_zone()];
+        let root = Path::new("/e");
+        let mode = StoreMode::Event;
+        let doc = compose_pipeline(
+            7,
+            "rtsp://c/m",
+            "",
+            "",
+            &graph,
+            &zone,
+            &test_cfg(),
+            mode,
+            root,
+        );
+        let mut doc = doc.unwrap();
+        add_sub_stream(&mut doc, "rtsp://c/s", "", "", "tcp");
+        let capture = &doc["plugins"][0];
+        assert_eq!(capture["cfg"]["streams"].as_array().unwrap().len(), 2);
+        assert_eq!(capture["worker_stream"], 101, "a number nobody else has");
+        let own = capture["children"].as_array().unwrap().last().unwrap();
+        let encode = find(own, "encode_ffmpeg").unwrap();
+        assert_eq!(encode["cfg"]["output_stream_id"], 101);
+    }
+
+    /// Where the zones can't be placed there is no picture to encode, and none to
+    /// carry.
+    #[test]
+    fn zones_nobody_can_place_leave_the_socket_empty() {
+        let pixels = zone_model(Units::Pixels, ZoneType::Privacy, "0,0 960,0 960,540");
+        let doc = made(
+            &test_cfg(),
+            &zone_specs_from_models(&[pixels], 0, 0),
+            Analysis::Detect,
+        );
+        assert_eq!(doc["plugins"][0]["children"], json!([]));
+        assert_eq!(doc["plugins"][0]["worker_stream"], MASKED_STREAM);
+    }
+
+    fn composed(graph: &Value, zones: &[ZoneSpec]) -> Value {
+        let (cfg, root, mode) = (test_cfg(), Path::new("/e"), StoreMode::Event);
+        compose_pipeline(7, "", "", "", graph, zones, &cfg, mode, root).unwrap()
+    }
+
+    /// What a stored pipeline keeps or sends gets the monitor's zones, right above
+    /// that stage. The rest stays as it was stored.
+    #[test]
+    fn kept_pictures_of_a_stored_pipeline_have_the_zones() {
+        let zone = [privacy_zone()];
+        let below = |cfg: Value, nodes: Value| json!({"plugins": [{"kind": "decode_ffmpeg", "cfg": cfg, "children": nodes}]});
+        let first = |doc: &Value| doc["plugins"][0]["children"][0]["children"].clone();
+        let detect = json!({"kind": "detect_onnx", "children": [{"kind": "tracker"}]});
+        let snapshot = json!({"kind": "store_snapshot"});
+        let own = |doc: &Value| {
+            let last = doc["plugins"][0]["children"].as_array().unwrap().last();
+            find(last.unwrap(), "privacy_mask").unwrap()["cfg"].clone()
+        };
+
+        for cfg in [json!({}), json!({"gpu_output": true})] {
+            let graph = below(cfg.clone(), json!([detect, snapshot]));
+            let doc = composed(&graph, &zone);
+            assert_eq!(first(&doc)[0], detect, "it gets the pictures it got: {doc}");
+            let mask = &first(&doc)[1];
+            assert_eq!(mask["kind"], "privacy_mask", "{doc}");
+            assert_eq!(mask["children"], json!([snapshot]));
+            assert_eq!(mask["cfg"], own(&doc));
+            assert_eq!(control_errors(&doc), [], "{doc}");
+            assert_eq!(
+                first(&composed(&graph, &[])),
+                graph["plugins"][0]["children"]
+            );
+
+            let deep = json!([{"kind": "motion_gate", "children": [detect, snapshot]}]);
+            let doc = composed(&below(cfg, deep), &zone);
+            assert_eq!(first(&doc)[0]["children"][0], detect);
+            assert_eq!(first(&doc)[0]["children"][1]["children"][0], snapshot);
+        }
+        let nothing_kept = json!([detect, {"kind": "lpr", "cfg": {}}]);
+        let doc = composed(&below(json!({}), nothing_kept.clone()), &zone);
+        assert_eq!(first(&doc), nothing_kept);
+        // These get no pictures there.
+        let events = json!([{"kind": "describe_vlm"}, {"kind": "store_snapshot"}]);
+        let doc = composed(
+            &json!({"plugins": [{"kind": "decode_detect", "children": events}]}),
+            &zone,
+        );
+        assert_eq!(first(&doc), events);
+    }
+
+    /// The monitor's zones and those of a stored mask are both hidden, whatever the
+    /// stored one is set to.
+    #[test]
+    fn a_stored_mask_keeps_its_own_areas() {
+        let stored = json!({"kind": "privacy_mask", "children": [{"kind": "store_snapshot"}],
+            "cfg": {"mode": "blur", "blur_size": 1, "stream_filter": [1], "on_size_mismatch": "pass",
+                    "regions": [[[0, 0], [960, 0], [960, 270]]]}});
+        let graph = json!({"plugins": [{"kind": "decode_ffmpeg", "children": [stored]}]});
+        let mut doc = composed(&graph, &[privacy_zone()]);
+        let below = |doc: &Value| doc["plugins"][0]["children"][0]["children"].clone();
+        let zones = below(&doc)[0].clone();
+        assert_eq!(zones["cfg"]["regions"].as_array().unwrap().len(), 1);
+        assert_eq!(zones["cfg"]["on_size_mismatch"], Value::Null, "{zones}");
+        assert_eq!(zones["children"], json!([stored]));
+
+        // The recording and the live view hide them too, in percent.
+        let video = |doc: &Value| {
+            let all = doc["plugins"][0]["children"].as_array().unwrap().clone();
+            find(all.last().unwrap(), "privacy_mask").unwrap()["cfg"]["regions"].clone()
+        };
+        let before = video(&doc);
+        assert!(hide_what_the_graph_hides(&mut doc, 1920, 1080));
+        let after = video(&doc);
+        assert_eq!(after[0], before[0]);
+        assert_eq!(after[1], json!([[0, 0], [50, 0], [50, 25]]));
+        assert_eq!(below(&doc)[0], zones, "only the video");
+
+        let mut unknown = composed(&graph, &[privacy_zone()]);
+        assert!(!hide_what_the_graph_hides(&mut unknown, 0, 0));
+        assert_eq!(video(&unknown), before);
+
+        let mut scaled = composed(&graph, &[privacy_zone()]);
+        scaled["plugins"][0]["children"][0]["cfg"] = json!({"scale": "960x540"});
+        assert!(hide_what_the_graph_hides(&mut scaled, 0, 0));
+        assert_eq!(video(&scaled)[1], json!([[0, 0], [100, 0], [100, 50]]));
+
+        let mut percent = composed(&graph, &[privacy_zone()]);
+        let own = "/plugins/0/children/0/children/0/children/0/cfg";
+        *percent.pointer_mut(own).unwrap() =
+            json!({"units": "percent", "regions": [[[1, 2], [3, 4], [5.5, 6]]]});
+        assert!(hide_what_the_graph_hides(&mut percent, 0, 0));
+        assert_eq!(video(&percent)[1], json!([[1, 2], [3, 4], [5.5, 6]]));
+
+        let mut no_zones = composed(&graph, &[]);
+        let as_it_was = no_zones.clone();
+        assert!(hide_what_the_graph_hides(&mut no_zones, 1920, 1080));
+        assert_eq!(no_zones, as_it_was);
+    }
+
+    /// An encoder of a stored graph is not zm-api's own, whatever it is called there.
+    #[test]
+    fn a_stored_encoder_keeps_its_settings() {
+        for id in ["encode_video", "my_encoder"] {
+            let encoder = json!({"id": id, "kind": "encode_ffmpeg",
+                "cfg": {"frame_width": 320, "frame_height": 180}});
+            let graph = json!({"plugins": [{"kind": "decode_ffmpeg", "cfg": {"scale": "320x180"},
+                "children": [encoder]}]});
+            assert_eq!(
+                crate::service::zmnext::graph::validate_graph(&graph),
+                Ok(())
+            );
+            let mut doc = composed(&graph, &[]);
+            fill_monitor_frame(&mut doc, &frame(1280, 720, true));
+            let decoder = &doc["plugins"][0]["children"][0];
+            assert_eq!(decoder["cfg"]["scale"], "320x180");
+            assert_eq!(decoder["children"][0], encoder);
+        }
+        let own = json!({"plugins": [{"id": ENCODER, "kind": "encode_ffmpeg"}]});
+        assert!(crate::service::zmnext::graph::validate_graph(&own).is_err());
+    }
+
+    fn doc_is_stored(doc: &Value) -> bool {
+        find(doc, "decode_detect").is_some_and(|n| n["id"] == "d")
+    }
+
+    /// What the check before a `configure` finds wrong, apart from the plugins, which
+    /// only a worker can name.
+    fn control_errors(doc: &Value) -> Vec<crate::service::zmnext::control::PathError> {
+        use crate::service::zmnext::control::{validate_graph_with_schemas, SecretRule};
+        let mut errors =
+            validate_graph_with_schemas(doc, &Default::default(), SecretRule::ReferenceOnly);
+        errors.retain(|e| !e.path.ends_with(".kind"));
+        errors
     }
 
     /// zm-next's detector tells a parked car from a moving one with `still_after`.
@@ -3302,6 +3732,7 @@ pub(crate) mod tests {
             snapshot_dir: "/e/snapshots/3".into(),
             stored,
             record_audio: false,
+            store_can_leave_sound_out: false,
         }
     }
 
@@ -3676,46 +4107,6 @@ pub(crate) mod tests {
         assert_eq!(encode["children"][0]["kind"], "store");
     }
 
-    #[test]
-    fn compose_injects_privacy_regions_into_privacy_mask_node() {
-        let cfg = test_cfg();
-        let graph = json!({
-            "plugins": [
-                { "id": "decode", "kind": "decode_ffmpeg",
-                  "children": [ { "id": "pm", "kind": "privacy_mask", "cfg": { "mode": "black" } } ] }
-            ]
-        });
-        let zones = vec![ZoneSpec {
-            name: "Window".to_string(),
-            coords: "1,1 2,1 2,2 1,2".to_string(),
-            zm_type: "Privacy".to_string(),
-            min_pixel_threshold: None,
-            max_pixel_threshold: None,
-            percent: false,
-            percent_coords: Some("1,1 2,1 2,2 1,2".to_string()),
-            ..Default::default()
-        }];
-        let p = compose_pipeline(
-            1,
-            "rtsp://c",
-            "",
-            "",
-            &graph,
-            &zones,
-            &cfg,
-            StoreMode::Event,
-            Path::new("/e"),
-        )
-        .expect("compose");
-        let pm = &p["plugins"][0]["children"][0]["children"][0];
-        assert_eq!(pm["kind"], "privacy_mask");
-        let regions = pm["cfg"]["regions"].as_array().unwrap();
-        assert_eq!(regions.len(), 1);
-        // mode is preserved; regions injected with their units.
-        assert_eq!(pm["cfg"]["mode"], "black");
-        assert_eq!(pm["cfg"]["units"], "percent");
-    }
-
     /// Every kind of pipeline zm-api makes, given to a real zm-core: each setting is
     /// one it has, and every stage starts. Runs where a zm-next is installed, or
     /// with `ZMNEXT_WORKER` naming a `zm-core`.
@@ -3774,6 +4165,27 @@ pub(crate) mod tests {
                 }
             }
         }
+        // A stored one, with a mask of its own and stages that keep pictures.
+        let snapshot = || json!({"kind": "store_snapshot"});
+        let own = json!({"kind": "privacy_mask", "children": [snapshot()],
+            "cfg": {"regions": [[[0, 0], [9, 0], [9, 9]]]}});
+        let gate = json!({"kind": "motion_gate", "children": [snapshot()]});
+        let graph = json!({"plugins": [{"kind": "decode_ffmpeg", "cfg": {"output_format": "rgb24"},
+            "children": [gate, own]}]});
+        let zones = zone_specs_from_models(&[privacy], 1920, 1080);
+        let (cfg, mode, url) = (test_cfg(), StoreMode::Both, "rtsp://127.0.0.1:1/none");
+        let doc = compose_pipeline(7, url, "", "", &graph, &zones, &cfg, mode, dir.path());
+        let mut doc = doc.unwrap();
+        let mut frame = frame(1920, 1080, true);
+        frame.snapshot_dir = dir.path().join("snapshots");
+        fill_monitor_frame(&mut doc, &frame);
+        assert!(hide_what_the_graph_hides(&mut doc, 1920, 1080));
+        fit::leave_out_unknown(&mut doc, &schemas);
+        let rule = control::SecretRule::LiteralOrReference;
+        let errors = control::validate_graph_with_schemas(&doc, &schemas, rule);
+        assert!(errors.is_empty(), "stored: {errors:?}");
+        runs.push(("stored".into(), doc));
+
         for (what, doc) in runs {
             let mut child = Command::new(&worker)
                 .args(["--pipeline", "-"])

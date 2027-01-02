@@ -172,6 +172,9 @@ impl AppServer {
             tokio::spawn(crate::service::media_jobs::worker(self.state.clone()));
             if self.state.config.zmnext.enabled {
                 tokio::spawn(crate::service::vision::watch(self.state.clone()));
+                tokio::spawn(crate::service::monitor_pipeline::watch_zones(
+                    self.state.clone(),
+                ));
             }
         }
         let rtsp_state = self.state.clone();

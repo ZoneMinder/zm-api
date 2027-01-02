@@ -88,6 +88,8 @@ pub struct SegmentRef {
     /// The source restarted before this segment, so nothing in it follows on
     /// from the one before.
     pub discontinuity: bool,
+    /// The init segment from here on, where it is another than before.
+    pub init_uri: Option<String>,
     /// For LL-HLS: partial segments
     pub parts: Vec<PartialSegmentRef>,
 }
@@ -192,12 +194,12 @@ impl MediaPlaylist {
     pub fn trim_to_size(&mut self, max_segments: usize) {
         if self.segments.len() > max_segments {
             let remove_count = self.segments.len() - max_segments;
-            let discontinuities = self
-                .segments
-                .drain(0..remove_count)
-                .filter(|s| s.discontinuity)
-                .count();
-            self.discontinuity_sequence += discontinuities as u64;
+            for gone in self.segments.drain(0..remove_count) {
+                self.discontinuity_sequence += u64::from(gone.discontinuity);
+                if gone.init_uri.is_some() {
+                    self.init_segment_uri = gone.init_uri;
+                }
+            }
             self.media_sequence += remove_count as u64;
         }
     }
@@ -256,6 +258,9 @@ impl MediaPlaylist {
         for segment in &self.segments {
             if segment.discontinuity {
                 writeln!(output, "#EXT-X-DISCONTINUITY").unwrap();
+            }
+            if let Some(init_uri) = &segment.init_uri {
+                writeln!(output, "#EXT-X-MAP:URI=\"{init_uri}\"").unwrap();
             }
 
             // LL-HLS partial segments
@@ -399,6 +404,7 @@ mod tests {
             uri: "segment_00000.m4s".to_string(),
             is_independent: true,
             discontinuity: false,
+            init_uri: None,
             parts: vec![],
         });
 
@@ -408,6 +414,7 @@ mod tests {
             uri: "segment_00001.m4s".to_string(),
             is_independent: false,
             discontinuity: false,
+            init_uri: None,
             parts: vec![],
         });
 
@@ -435,6 +442,7 @@ mod tests {
             uri: "segment_00000.m4s".to_string(),
             is_independent: true,
             discontinuity: false,
+            init_uri: None,
             parts: vec![
                 PartialSegmentRef {
                     duration: 0.3,
@@ -468,6 +476,7 @@ mod tests {
                 uri: format!("segment_{:05}.m4s", i),
                 is_independent: i == 0,
                 discontinuity: false,
+                init_uri: None,
                 parts: vec![],
             });
         }
@@ -526,6 +535,7 @@ mod tests {
             uri: "segment_00000.m4s".to_string(),
             is_independent: true,
             discontinuity: false,
+            init_uri: None,
             parts: vec![],
         });
 
@@ -535,6 +545,7 @@ mod tests {
             uri: "segment_00001.m4s".to_string(),
             is_independent: true,
             discontinuity: false,
+            init_uri: None,
             parts: vec![],
         });
 
@@ -580,6 +591,7 @@ mod tests {
                 uri: format!("segment_{sequence}.m4s"),
                 is_independent: true,
                 discontinuity: sequence == 2,
+                init_uri: None,
                 parts: vec![],
             });
         }

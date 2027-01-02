@@ -538,10 +538,14 @@ pub async fn get_live_init_segment(
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "video/mp4")
-        .header(header::CACHE_CONTROL, "max-age=31536000")
+        .header(header::CACHE_CONTROL, NOT_KEPT)
         .body(Body::from(data))
         .unwrap())
 }
+
+/// Init and media segments must not be kept by a browser: every session of a monitor
+/// uses the same names.
+const NOT_KEPT: &str = "no-store";
 
 /// Path parameters for HLS segment
 #[derive(Debug, Deserialize)]
@@ -575,31 +579,42 @@ pub async fn get_live_segment(
         path.segment, path.monitor_id
     );
 
-    let sequence = parse_segment_sequence(&path.segment).ok_or_else(|| {
-        AppError::BadRequestError(format!("Invalid segment name: {}", path.segment))
-    })?;
+    let init = path.segment.strip_prefix("init_");
+    let init = init.and_then(|name| name.strip_suffix(".mp4")?.parse().ok());
+    let sequence = parse_segment_sequence(&path.segment);
 
     let hls_manager = state.hls_session_manager.as_ref().ok_or_else(|| {
         AppError::ServiceUnavailableError("HLS streaming not configured".to_string())
     })?;
 
-    let data = hls_manager
-        .get_segment(path.monitor_id, sequence)
-        .await
-        .map_err(|_| {
-            AppError::NotFoundError(crate::error::Resource {
-                resource_type: crate::error::ResourceType::Monitor,
-                details: vec![
-                    ("monitor_id".to_string(), path.monitor_id.to_string()),
-                    ("segment".to_string(), path.segment.clone()),
-                ],
-            })
-        })?;
+    let monitor_id = path.monitor_id;
+    let data = match (init, sequence) {
+        (Some(first), _) => hls_manager.get_later_init_segment(monitor_id, first).await,
+        (_, Some(sequence)) => hls_manager.get_segment(monitor_id, sequence).await,
+        _ => {
+            let problem = format!("Invalid segment name: {}", path.segment);
+            return Err(AppError::BadRequestError(problem));
+        }
+    };
+    let data = data.map_err(|_| {
+        AppError::NotFoundError(crate::error::Resource {
+            resource_type: crate::error::ResourceType::Monitor,
+            details: vec![
+                ("monitor_id".to_string(), path.monitor_id.to_string()),
+                ("segment".to_string(), path.segment.clone()),
+            ],
+        })
+    })?;
 
+    let kind = if init.is_some() {
+        "video/mp4"
+    } else {
+        "video/iso.segment"
+    };
     Ok(Response::builder()
         .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "video/iso.segment")
-        .header(header::CACHE_CONTROL, "max-age=31536000")
+        .header(header::CONTENT_TYPE, kind)
+        .header(header::CACHE_CONTROL, NOT_KEPT)
         .body(Body::from(data))
         .unwrap())
 }
@@ -805,21 +820,18 @@ pub async fn webrtc_websocket_handler(
 /// Inject a keyframe at DTLS-connected time so the viewer sees a picture
 /// immediately instead of waiting a full GOP for the next natural IDR.
 ///
-/// Crucially this re-reads the source's keyframe cache **live**. On a cold
-/// start the cache is empty when signaling begins, but the socket reader almost
-/// always populates it during the seconds of ICE/DTLS negotiation. The old code
-/// injected the snapshot captured *before* signaling (`pre_signaling`), which on
-/// a cold start was `None` — throwing away the freshly-cached keyframe and
-/// forcing a GOP-length stall (1–8s depending on the camera). We prefer the live
-/// read, fall back to the pre-signaling snapshot, then to nothing (the normal
-/// access-unit path then waits for the next keyframe). See REVIEW_FIXES_PLAN §2.1.
+/// Crucially this reads the source's keyframe cache **live**. On a cold start the
+/// cache is empty when signaling begins, but the socket reader almost always
+/// populates it during the seconds of ICE/DTLS negotiation. When there is none, the
+/// normal access-unit path waits for the next keyframe. One read before signaling
+/// is no substitute: the source may have dropped it since, for a reason. See
+/// REVIEW_FIXES_PLAN §2.1.
 async fn inject_startup_keyframe(
     webrtc_manager: &WebRtcLiveManager,
     source: &MonitorSource,
-    pre_signaling: &Option<CachedKeyframe>,
     pump: &mut crate::streaming::live::webrtc::MediaPump,
 ) -> bool {
-    let keyframe = source.cached_keyframe().or_else(|| pre_signaling.clone());
+    let keyframe = source.cached_keyframe();
     pump.inject_keyframe(webrtc_manager, keyframe.as_ref())
         .await
 }
@@ -1068,7 +1080,7 @@ async fn handle_webrtc_websocket(
                                                     source_router.record_webrtc_connected(monitor_id, connect_at.elapsed().as_millis() as u64);
                                                     // Inject the freshest keyframe for instant video start
                                                     if !cache_injected {
-                                                        cache_injected = inject_startup_keyframe(&webrtc_manager, &source, &cached, &mut pump).await;
+                                                        cache_injected = inject_startup_keyframe(&webrtc_manager, &source, &mut pump).await;
                                                         if cache_injected {
                                                             info!("Injected startup keyframe for session {} (fast start)", session_id);
                                                         }
@@ -1143,7 +1155,7 @@ async fn handle_webrtc_websocket(
                                 source_router.record_webrtc_connected(monitor_id, connect_at.elapsed().as_millis() as u64);
                                 // Inject the freshest keyframe for instant video start
                                 if !cache_injected {
-                                    cache_injected = inject_startup_keyframe(&webrtc_manager, &source, &cached, &mut pump).await;
+                                    cache_injected = inject_startup_keyframe(&webrtc_manager, &source, &mut pump).await;
                                     if cache_injected {
                                         info!("Injected startup keyframe for session {} (fast start)", session_id);
                                     }
@@ -1269,6 +1281,17 @@ async fn handle_webrtc_websocket(
             // Handle video packets for streaming (only after DTLS connected)
             result = video_rx.recv(), if streaming_started => {
                 match result {
+                    // The viewer's decoder was set up for the other codec. It
+                    // gets the new one by connecting again.
+                    Ok(packet) if packet.codec != codec => {
+                        info!(
+                            "WebRTC session {}: monitor {} now sends {}; closing",
+                            session_id,
+                            monitor_id,
+                            packet.codec.as_str()
+                        );
+                        break;
+                    }
                     Ok(packet) => {
                         // Feed each NAL into the assembler; when a complete
                         // access unit (frame) is ready, send it as one sample

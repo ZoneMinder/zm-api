@@ -648,6 +648,10 @@ fn validate_node(node: &Value) -> Result<(), String> {
     if let Some(key) = obj.keys().find(|k| !NODE_KEYS.contains(&k.as_str())) {
         return Err(format!("`{kind}` node may not have `{key}`"));
     }
+    let id = obj.get("id").and_then(Value::as_str).unwrap_or_default();
+    if id.starts_with(super::pipeline::OWN_ID) {
+        return Err(format!("`{kind}` node: only zm-api gives ids like {id:?}"));
+    }
     // zm-core and zm-api would each have to pick one; they needn't agree.
     if obj.contains_key("cfg") && obj.contains_key("config") {
         return Err(format!("`{kind}` node: give cfg or config, not both"));

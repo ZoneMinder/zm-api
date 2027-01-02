@@ -21,16 +21,17 @@ use crate::configure::zmnext::ZmNextConfig;
 use crate::daemon::config::DaemonConfig;
 use crate::daemon::daemons::DaemonDefinition;
 use crate::daemon::ipc::{
-    canonical_daemon_id, DaemonResponse, ProcessStatus, SystemStats, SystemStatus,
+    canonical_daemon_id, DaemonCommand, DaemonResponse, ProcessStatus, SystemStats, SystemStatus,
 };
 use crate::daemon::process::{ManagedProcess, ProcessState};
 use crate::daemon::stats;
-use crate::entity::sea_orm_active_enums::{Capturing, Function, MonitorType, Status};
+use crate::entity::sea_orm_active_enums::{Capturing, Function, MonitorType, Status, ZoneType};
 use crate::entity::{filters, monitors, servers, storage, zones};
 use crate::error::AppResult;
 use crate::service::zmnext::detection::Detection;
 use crate::service::zmnext::{pipeline, vision};
 use crate::zm_shm::{MonitorShm, DEFAULT_SHM_PATH, DEFAULT_SHM_PREFIX};
+use dashmap::DashMap;
 
 /// Runtime context the manager needs to drive zm-next workers: the validated
 /// config plus the stream-socket directory (from the streaming config) used to
@@ -147,6 +148,53 @@ pub struct DaemonManager {
     no_gpu: Arc<RwLock<HashMap<u32, String>>>,
     /// What each monitor's worker was told to do without, for its status.
     zmnext_problems: Arc<RwLock<HashMap<u32, Vec<Problem>>>>,
+    /// Which monitors were on zm-next when the database last said.
+    on_zmnext: Arc<DashMap<u32, bool>>,
+    /// Held while a monitor's worker is given a pipeline, from reading what goes in
+    /// it to the end, so that the newest one comes last.
+    turns: Arc<DashMap<u32, Arc<tokio::sync::Mutex<()>>>>,
+    /// The zones each monitor had when its worker was last given a pipeline.
+    zones_given: Arc<DashMap<u32, Vec<zones::Model>>>,
+    /// Changes the worker still has to be given.
+    pub(crate) changes: Arc<PipelineChanges>,
+}
+
+/// How many changes of its pipeline each monitor's worker still has to be given, and
+/// why it couldn't be.
+#[derive(Default)]
+pub(crate) struct PipelineChanges(DashMap<u32, (u64, Option<String>)>);
+
+impl PipelineChanges {
+    /// Count one more. `true` when there was none, so somebody has to see to it.
+    pub fn add(&self, monitor_id: u32) -> bool {
+        let mut change = self.0.entry(monitor_id).or_default();
+        change.0 += 1;
+        change.0 == 1
+    }
+
+    pub fn count(&self, monitor_id: u32) -> u64 {
+        self.0.get(&monitor_id).map_or(0, |change| change.0)
+    }
+
+    /// The worker has the first `count` of them. `false` when there are more.
+    pub fn applied(&self, monitor_id: u32, count: u64) -> bool {
+        if let Some(mut change) = self.0.get_mut(&monitor_id) {
+            change.1 = None;
+        }
+        self.0.remove_if(&monitor_id, |_, change| change.0 == count);
+        !self.0.contains_key(&monitor_id)
+    }
+
+    pub fn failed(&self, monitor_id: u32, why: String) {
+        if let Some(mut change) = self.0.get_mut(&monitor_id) {
+            change.1 = Some(why);
+        }
+    }
+
+    fn problem(&self, monitor_id: u32) -> Option<Problem> {
+        let change = self.0.get(&monitor_id)?;
+        change.1.clone().map(Problem::minor)
+    }
 }
 
 impl DaemonManager {
@@ -171,6 +219,10 @@ impl DaemonManager {
             own_model: Default::default(),
             no_gpu: Default::default(),
             zmnext_problems: Default::default(),
+            on_zmnext: Default::default(),
+            turns: Default::default(),
+            zones_given: Default::default(),
+            changes: Default::default(),
         }
     }
 
@@ -247,6 +299,10 @@ impl DaemonManager {
             own_model: Default::default(),
             no_gpu: Default::default(),
             zmnext_problems: Default::default(),
+            on_zmnext: Default::default(),
+            turns: Default::default(),
+            zones_given: Default::default(),
+            changes: Default::default(),
         }
     }
 
@@ -385,6 +441,14 @@ impl DaemonManager {
             ("zm-infer", Some(rt)) => self.config.resolve_infer_binary(&self.zmcore_binary(rt)),
             _ => self.config.resolve_daemon_path(&command),
         };
+
+        // It would take the worker's socket.
+        if let Some(monitor_id) = self.zmc_on_zmnext(id).await? {
+            return Ok(DaemonResponse::error(format!(
+                "Monitor {monitor_id} runs on zm-next, so it has no zmc: its daemon is \"{}\"",
+                zmnext_daemon_id(monitor_id)
+            )));
+        }
 
         // The daemon will read further inputs from the database itself. Refuse
         // to start it when one of those would reach a shell or module loader
@@ -777,6 +841,7 @@ impl DaemonManager {
             // Regenerate the in-memory payload and stash it on the process entry
             // so the restart (which passes no payload) re-delivers the fresh
             // config over stdin. If no entry exists yet, start the worker fresh.
+            let _turn = self.pipeline_turn(monitor_id).await;
             let had_entry = self.refresh_zmnext_payload(monitor_id).await?;
             info!("Regenerated zm-next pipeline for monitor {monitor_id}, restarting worker");
             if had_entry {
@@ -1166,7 +1231,17 @@ impl DaemonManager {
             // zm-next monitors run a single self-contained worker (capture +
             // analysis + record) instead of zmc/zma/zmcontrol. PTZ for these is
             // handled out-of-band via zm-api's ONVIF client, not a daemon.
-            if self.use_zmnext(monitor_id).await {
+            let on_zmnext = match self.use_zmnext(monitor_id).await {
+                Ok(on) => on,
+                Err(e) => {
+                    failed += 1;
+                    errors.push(e.to_string());
+                    error!("{e}");
+                    continue;
+                }
+            };
+            if on_zmnext {
+                let _turn = self.pipeline_turn(monitor_id).await;
                 match self.start_zmnext_worker(monitor).await {
                     Ok(resp) if resp.success => {
                         started += 1;
@@ -2146,15 +2221,133 @@ impl DaemonManager {
 
     /// Whether this monitor should run on a zm-next worker instead of legacy
     /// zmc/zma: requires zm-next to be enabled in config AND the monitor to be
-    /// switched to it in `zmnext_monitor`. Any DB error reads as `false`.
-    async fn use_zmnext(&self, monitor_id: u32) -> bool {
-        if self.zmnext.is_none() {
-            return false;
+    /// switched to it in `zmnext_monitor`.
+    ///
+    /// While the database can't say, it is what it was before. If that isn't known
+    /// either, a monitor goes to zmc, so that it is recorded, unless it has a privacy
+    /// zone: then this is an error, and nothing is to be started.
+    pub async fn use_zmnext(&self, monitor_id: u32) -> AppResult<bool> {
+        let (Some(_), Some(db)) = (&self.zmnext, &self.db) else {
+            return Ok(false);
+        };
+        let known = self.on_zmnext.get(&monitor_id).map(|on| *on);
+        let why = match crate::repo::zmnext_monitor::is_enabled(db.as_ref(), monitor_id).await {
+            // A table that is gone says no as well.
+            Ok(false) if known == Some(true) => {
+                match crate::repo::zmnext_monitor::ever_used(db.as_ref()).await {
+                    Ok(_) => {
+                        self.on_zmnext.insert(monitor_id, false);
+                        return Ok(false);
+                    }
+                    Err(e) => e,
+                }
+            }
+            Ok(on) => {
+                self.on_zmnext.insert(monitor_id, on);
+                return Ok(on);
+            }
+            Err(e) => e,
+        };
+        if let Some(on) = known {
+            warn!("monitor {monitor_id}: can't read whether it is on zm-next ({why}); it stays");
+            return Ok(on);
         }
-        match &self.db {
-            Some(db) => crate::repo::zmnext_monitor::is_enabled(db.as_ref(), monitor_id).await,
-            None => false,
+        let private = zones::Entity::find()
+            .filter(zones::Column::MonitorId.eq(monitor_id))
+            .filter(zones::Column::Type.eq(ZoneType::Privacy))
+            .one(db.as_ref())
+            .await;
+        if matches!(private, Ok(None)) {
+            warn!("monitor {monitor_id}: can't read whether it is on zm-next ({why}); using zmc");
+            return Ok(false);
         }
+        Err(crate::error::AppError::InternalServerError(format!(
+            "Monitor {monitor_id} isn't started, because the database can't say whether it runs \
+             on zm-next: {why}"
+        )))
+    }
+
+    /// The daemon that captures the monitor. While nobody can say, the one that is
+    /// there.
+    async fn capture_daemon(&self, monitor_id: u32) -> String {
+        let worker = zmnext_daemon_id(monitor_id);
+        let on = match self.use_zmnext(monitor_id).await {
+            Ok(on) => on,
+            Err(_) => self.processes.read().await.contains_key(&worker),
+        };
+        if on {
+            worker
+        } else {
+            self.zmc_id_for_monitor(monitor_id).await
+        }
+    }
+
+    /// Wait until nobody else gives the monitor's worker a pipeline.
+    pub async fn pipeline_turn(&self, monitor_id: u32) -> tokio::sync::OwnedMutexGuard<()> {
+        let turn = self.turns.entry(monitor_id).or_default().clone();
+        turn.lock_owned().await
+    }
+
+    /// The monitor of a `zmc -m N` when it runs on zm-next.
+    async fn zmc_on_zmnext(&self, id: &str) -> AppResult<Option<u32>> {
+        let monitor = id
+            .strip_prefix("zmc -m ")
+            .and_then(|n| n.trim().parse().ok());
+        let Some(monitor_id) = monitor else {
+            return Ok(None);
+        };
+        Ok(self.use_zmnext(monitor_id).await?.then_some(monitor_id))
+    }
+
+    /// Carry out a zmdc.pl command for `zmc -m N` on the worker of a monitor that
+    /// runs on zm-next. ZoneMinder's console sends one after it saved a monitor or a
+    /// zone. `None` for any other command or daemon.
+    pub async fn command_for_worker(
+        &self,
+        command: &DaemonCommand,
+    ) -> Option<AppResult<DaemonResponse>> {
+        use DaemonCommand::{Reload, Restart, Start, Stop};
+        let (Start { daemon, args }
+        | Stop { daemon, args }
+        | Restart { daemon, args }
+        | Reload { daemon, args }) = command
+        else {
+            return None;
+        };
+        let id = canonical_daemon_id(daemon, args);
+        let monitor_id = match self.zmc_on_zmnext(&id).await {
+            Ok(monitor_id) => monitor_id?,
+            Err(e) => return Some(Err(e)),
+        };
+        let runs = match self.should_run(monitor_id).await {
+            Ok(runs) => runs,
+            Err(e) => return Some(Err(e)),
+        };
+        Some(match command {
+            _ if !runs => self.stop_monitor(monitor_id).await,
+            Start { .. } => {
+                // The console restarts with a stop and a start right after it.
+                self.wait_for_stop(&zmnext_daemon_id(monitor_id)).await;
+                self.start_monitor(monitor_id).await
+            }
+            Stop { .. } => self.stop_monitor(monitor_id).await,
+            Reload { .. } if !self.zmnext_worker_running(monitor_id).await => {
+                let _turn = self.pipeline_turn(monitor_id).await;
+                let next = self.refresh_zmnext_payload(monitor_id).await;
+                next.map(|_| DaemonResponse::ok("The worker's next start has the new settings"))
+            }
+            _ => self.restart_monitor(monitor_id).await,
+        })
+    }
+
+    /// Whether the monitor is set to capture.
+    async fn should_run(&self, monitor_id: u32) -> AppResult<bool> {
+        let Some(db) = &self.db else {
+            return Ok(false);
+        };
+        let row = monitors::Entity::find_by_id(monitor_id).one(db.as_ref());
+        let row = row.await?;
+        Ok(row.is_some_and(|m| crate::service::monitor_daemons::should_run(&m)))
     }
 
     /// Ensure the per-GPU `zm-infer` daemon is running (idempotent). Called before
@@ -2385,6 +2578,37 @@ impl DaemonManager {
             .is_some_and(|p| p.is_running())
     }
 
+    /// Remember the zones a pipeline is about to be made with.
+    pub(crate) async fn note_zones(&self, monitor_id: u32) -> AppResult<()> {
+        if let Some(db) = &self.db {
+            let now = crate::repo::zones::of_monitors(db.as_ref(), [monitor_id]).await?;
+            self.zones_given.insert(monitor_id, now);
+        }
+        Ok(())
+    }
+
+    /// The monitors whose worker runs with other zones than the database has.
+    pub(crate) async fn with_other_zones(&self) -> AppResult<Vec<u32>> {
+        let Some(db) = &self.db else {
+            return Ok(Vec::new());
+        };
+        let running: Vec<u32> = {
+            let processes = self.processes.read().await;
+            let up = processes.iter().filter(|(_, p)| p.is_running());
+            up.filter_map(|(id, _)| zmnext_monitor_id_from_id(id))
+                .collect()
+        };
+        let mut now: HashMap<u32, Vec<zones::Model>> = HashMap::new();
+        for zone in crate::repo::zones::of_monitors(db.as_ref(), running.clone()).await? {
+            now.entry(zone.monitor_id).or_default().push(zone);
+        }
+        let changed = |id: &u32| {
+            let given = self.zones_given.get(id);
+            given.is_none_or(|given| *given != now.remove(id).unwrap_or_default())
+        };
+        Ok(running.into_iter().filter(changed).collect())
+    }
+
     /// Rebuild the pipeline the monitor's worker is given when the supervisor
     /// restarts it. `false` when it has no process entry, or doesn't exist.
     pub async fn refresh_zmnext_payload(&self, monitor_id: u32) -> AppResult<bool> {
@@ -2417,6 +2641,7 @@ impl DaemonManager {
         monitor: &monitors::Model,
         rt: &ZmNextRuntime,
     ) -> AppResult<Vec<u8>> {
+        self.note_zones(monitor.id).await?;
         let (value, _) = self.build_zmnext_pipeline(monitor, rt, false).await?;
         serde_json::to_vec(&value).map_err(|e| {
             crate::error::AppError::InternalServerError(format!(
@@ -2501,8 +2726,8 @@ impl DaemonManager {
             };
             problems.push(Problem {
                 text: format!(
-                    "Nothing is recorded or detected, because the privacy zone {zone:?} can't be \
-                     placed: {why}."
+                    "Nothing is recorded, detected or shown live, because the privacy zone \
+                     {zone:?} can't be placed: {why}."
                 ),
                 stops_recording: true,
             });
@@ -2587,6 +2812,26 @@ impl DaemonManager {
             },
             None => default(),
         };
+
+        let encoder_has =
+            |key| crate::service::zmnext::installed::encoder_has(&self.zmcore_binary(rt), key);
+        if !encoder_has("output_stream_id")
+            && pipeline::leave_out_encoded_video(&mut value, own_graph)
+        {
+            let stops_recording = mode.records() && !own_graph;
+            let what = match (mode.records(), own_graph) {
+                (true, true) => "The recording and the live view don't have",
+                (true, false) => "Nothing is recorded, and the live view doesn't have",
+                (false, _) => "The live view doesn't have",
+            };
+            problems.push(Problem {
+                text: format!(
+                    "{what} this monitor's privacy zones, because the installed zm-next is too \
+                     old. Update it to 0.2.0 or newer."
+                ),
+                stops_recording,
+            });
+        }
 
         if let Some(why) = self.no_gpu.read().await.get(&monitor_id) {
             let hw = &rt.config.pipeline.detect_hw;
@@ -2677,8 +2922,34 @@ impl DaemonManager {
                 snapshot_dir: events_root.join("snapshots").join(monitor_id.to_string()),
                 stored: own_graph,
                 record_audio: monitor.record_audio != 0,
+                store_can_leave_sound_out: crate::service::zmnext::installed::has_setting(
+                    &self.zmcore_binary(rt),
+                    "store",
+                    "record_audio",
+                ),
             },
         );
+
+        if own_graph && !pipeline::hide_what_the_graph_hides(&mut value, width, height) {
+            problems.push(Problem::minor(
+                "The recording and the live view don't have all areas that this monitor's own \
+                 pipeline hides, because the size of the picture isn't known. Set the monitor's \
+                 width and height, or give those areas in percent."
+                    .to_string(),
+            ));
+        }
+
+        if pipeline::encodes_sound(&value) && !encoder_has("output_audio") {
+            let what = if mode.records() {
+                "The recording and the live view have"
+            } else {
+                "The live view has"
+            };
+            problems.push(Problem::minor(format!(
+                "{what} no sound, because the installed zm-next is too old. Update it to 0.2.0 \
+                 or newer."
+            )));
+        }
 
         // Shared inference (Phase 1): when enabled, route detection to the per-GPU
         // zm-infer daemon by injecting `infer_endpoint`/`gpu_id` into each detect
@@ -2869,6 +3140,11 @@ impl DaemonManager {
     }
 
     pub async fn start_monitor(&self, monitor_id: u32) -> AppResult<DaemonResponse> {
+        let _turn = self.pipeline_turn(monitor_id).await;
+        self.start_monitor_now(monitor_id).await
+    }
+
+    async fn start_monitor_now(&self, monitor_id: u32) -> AppResult<DaemonResponse> {
         let db = match &self.db {
             Some(db) => db.clone(),
             None => {
@@ -2891,7 +3167,7 @@ impl DaemonManager {
 
         // zm-next monitors run a single worker instead of zmc/zma. Tear down
         // any legacy daemons first so flipping the flag swaps cleanly.
-        if self.use_zmnext(monitor_id).await {
+        if self.use_zmnext(monitor_id).await? {
             let _ = self
                 .stop_daemon(&zmc_daemon_id(&monitor.r#type, &monitor.device, monitor_id))
                 .await;
@@ -3033,8 +3309,14 @@ impl DaemonManager {
 
     /// Restart all daemons for a specific monitor.
     ///
-    /// This stops then starts the monitor's daemons.
+    /// This stops then starts the monitor's daemons. An error before that leaves them
+    /// as they are.
     pub async fn restart_monitor(&self, monitor_id: u32) -> AppResult<DaemonResponse> {
+        let _turn = self.pipeline_turn(monitor_id).await;
+        if self.use_zmnext(monitor_id).await? {
+            // A worker without its next pipeline would only be gone.
+            self.zmnext_configure_pipeline(monitor_id).await?;
+        }
         info!("Restarting daemons for monitor {}", monitor_id);
 
         // Stop first
@@ -3052,7 +3334,7 @@ impl DaemonManager {
         self.wait_for_monitor_stop(monitor_id).await;
 
         // Start
-        self.start_monitor(monitor_id).await
+        self.start_monitor_now(monitor_id).await
     }
 
     /// Wait for every daemon a monitor can own to leave `Stopping`.
@@ -3142,7 +3424,9 @@ impl DaemonManager {
     /// currently flagged for zm-next.
     pub async fn zmnext_problems(&self, monitor_id: u32) -> Vec<Problem> {
         let problems = self.zmnext_problems.read().await;
-        problems.get(&monitor_id).cloned().unwrap_or_default()
+        let mut problems = problems.get(&monitor_id).cloned().unwrap_or_default();
+        problems.extend(self.changes.problem(monitor_id));
+        problems
     }
 
     pub async fn zmnext_worker_status(&self, monitor_id: u32) -> Option<ProcessStatus> {
@@ -3154,21 +3438,13 @@ impl DaemonManager {
 
     /// Whether supervision gave up on this monitor's capture daemon.
     async fn monitor_daemon_gave_up(&self, monitor_id: u32) -> bool {
-        let id = if self.use_zmnext(monitor_id).await {
-            zmnext_daemon_id(monitor_id)
-        } else {
-            self.zmc_id_for_monitor(monitor_id).await
-        };
+        let id = self.capture_daemon(monitor_id).await;
         let processes = self.processes.read().await;
         processes.get(&id).is_some_and(|p| p.gave_up.is_some())
     }
 
     async fn monitor_daemon_state(&self, monitor_id: u32) -> Option<ProcessState> {
-        let id = if self.use_zmnext(monitor_id).await {
-            zmnext_daemon_id(monitor_id)
-        } else {
-            self.zmc_id_for_monitor(monitor_id).await
-        };
+        let id = self.capture_daemon(monitor_id).await;
         let processes = self.processes.read().await;
         processes.get(&id).map(|process| process.state)
     }

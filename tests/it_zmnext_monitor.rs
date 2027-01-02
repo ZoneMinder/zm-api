@@ -34,12 +34,16 @@ async fn switch_is_off_by_default_and_round_trips() {
     let _mon = RowGuard::monitor(monitor.id);
     let now = zm_api::util::time::utc_now();
 
-    assert!(!repo::zmnext_monitor::is_enabled(&db, monitor.id).await);
+    assert!(!repo::zmnext_monitor::is_enabled(&db, monitor.id)
+        .await
+        .unwrap());
 
     repo::zmnext_monitor::set_enabled(&db, monitor.id, true, now)
         .await
         .unwrap();
-    assert!(repo::zmnext_monitor::is_enabled(&db, monitor.id).await);
+    assert!(repo::zmnext_monitor::is_enabled(&db, monitor.id)
+        .await
+        .unwrap());
     let status = app
         .get(
             &format!("/api/v3/monitors/{}/zmnext", monitor.id),
@@ -53,7 +57,9 @@ async fn switch_is_off_by_default_and_round_trips() {
     repo::zmnext_monitor::set_enabled(&db, monitor.id, false, now)
         .await
         .unwrap();
-    assert!(!repo::zmnext_monitor::is_enabled(&db, monitor.id).await);
+    assert!(!repo::zmnext_monitor::is_enabled(&db, monitor.id)
+        .await
+        .unwrap());
 
     let _ = zmnext_monitor::Entity::delete_by_id(monitor.id)
         .exec(&db)

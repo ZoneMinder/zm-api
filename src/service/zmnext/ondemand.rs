@@ -68,9 +68,8 @@ async fn send(
 ) -> AppResult<Value> {
     // 404 for a missing or hidden monitor, before anything else.
     crate::service::monitor::get_by_id(state, monitor_id, scope).await?;
-    if !state.config.zmnext.enabled
-        || !crate::repo::zmnext_monitor::is_enabled(state.db(), monitor_id).await
-    {
+    let is_enabled = crate::repo::zmnext_monitor::is_enabled(state.db(), monitor_id);
+    if !state.config.zmnext.enabled || !is_enabled.await? {
         return Err(AppError::ConflictError(format!(
             "monitor {monitor_id} is not running on zm-next; on-demand snapshots and \
              descriptions need the monitor switched to zm-next and [zmnext].enabled"

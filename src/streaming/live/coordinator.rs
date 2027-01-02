@@ -238,6 +238,7 @@ impl LiveStreamCoordinator {
         let video_rx = source.subscribe_video();
         let audio_rx = Some(source.subscribe_audio());
         let reader_health_rx = source.subscribe_reader_health();
+        let pipeline_rx = source.subscribe_pipeline();
 
         // NOW start the stream-socket reader
         self.source_router
@@ -274,8 +275,14 @@ impl LiveStreamCoordinator {
         }
 
         // Start processing task with pre-subscribed receivers
-        let task_handle =
-            self.start_processing_task(monitor_id, config, video_rx, audio_rx, reader_health_rx);
+        let task_handle = self.start_processing_task(
+            monitor_id,
+            config,
+            video_rx,
+            audio_rx,
+            reader_health_rx,
+            pipeline_rx,
+        );
 
         // Store the task handle
         {
@@ -303,6 +310,7 @@ impl LiveStreamCoordinator {
         video_rx: tokio::sync::broadcast::Receiver<crate::streaming::source::VideoPacket>,
         audio_rx: Option<tokio::sync::broadcast::Receiver<crate::streaming::source::AudioPacket>>,
         reader_health_rx: tokio::sync::watch::Receiver<ReaderHealth>,
+        mut pipeline_rx: tokio::sync::watch::Receiver<u64>,
     ) -> JoinHandle<()> {
         /// Maximum time to wait for the first video packet before marking the
         /// session as errored. Covers socket connect retries + ZoneMinder startup.
@@ -369,6 +377,16 @@ impl LiveStreamCoordinator {
                 } else {
                     tokio::select! {
                         result = video_rx.recv() => result,
+                        // The next pipeline may be long in making video, or make none.
+                        Ok(()) = pipeline_rx.changed() => {
+                            let pipeline = *pipeline_rx.borrow_and_update();
+                            if let Some(hls) = hls_manager.as_ref().filter(|_| config.enable_hls) {
+                                if let Err(e) = hls.follow_pipeline(monitor_id, pipeline).await {
+                                    warn!("HLS of monitor {monitor_id}: {e}");
+                                }
+                            }
+                            continue;
+                        }
                         // Audio rides alongside video once the stream is up.
                         // The branch pends forever when the monitor has no
                         // audio (or its channel closed).

@@ -1391,7 +1391,7 @@ pub async fn control_alarm(
             })
         })?;
 
-    let on_zmnext = super::monitor_pipeline::runs_here(state, id).await;
+    let on_zmnext = super::monitor_pipeline::runs_here(state, id).await?;
     // Handle the alarm action via shared memory, or the zm-next worker
     match req.action.as_str() {
         _ if on_zmnext => control_zmnext_alarm(state, id, &req).await?,

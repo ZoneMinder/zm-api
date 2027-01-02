@@ -22,7 +22,7 @@ use super::webrtc::{
     audio_plan, MediaPump, SessionHandshake, WebRtcLiveConfig, WebRtcLiveError, WebRtcLiveManager,
 };
 use crate::server::state::AppState;
-use crate::streaming::source::{CachedKeyframe, MonitorSource, SourceStream, VideoCodec};
+use crate::streaming::source::{MonitorSource, SourceStream, VideoCodec};
 use crate::util::authz::Feature;
 use crate::util::slots::per_user_share;
 
@@ -162,7 +162,7 @@ impl WhepSessions {
             manager,
             handshake,
             source,
-            cached,
+            codec,
             MediaPump::new(session_id.clone(), transcoder),
             has_audio,
             uid,
@@ -233,7 +233,7 @@ async fn run(
     manager: Arc<WebRtcLiveManager>,
     handshake: SessionHandshake,
     source: Arc<MonitorSource>,
-    cached: Option<CachedKeyframe>,
+    codec: VideoCodec,
     mut pump: MediaPump,
     has_audio: bool,
     uid: u32,
@@ -263,7 +263,7 @@ async fn run(
 
     if connected {
         info!("WHEP session {session_id} connected");
-        let keyframe = source.cached_keyframe().or(cached);
+        let keyframe = source.cached_keyframe();
         pump.inject_keyframe(&manager, keyframe.as_ref()).await;
         let mut video_rx = source.subscribe_video();
         let mut audio_rx = has_audio.then(|| source.subscribe_audio());
@@ -273,6 +273,13 @@ async fn run(
         loop {
             tokio::select! {
                 r = video_rx.recv() => match r {
+                    Ok(p) if p.codec != codec => {
+                        info!(
+                            "WHEP session {session_id}: monitor {monitor_id} now sends {}; closing",
+                            p.codec.as_str()
+                        );
+                        break;
+                    }
                     Ok(p) => { pump.video(&manager, &p).await; }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         debug!("WHEP session {session_id} lagged {n} packets");

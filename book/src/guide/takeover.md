@@ -51,7 +51,8 @@ This is an upgrade, not a lateral move. What you gain:
   files.
 
 The legacy `zmdc.sock` IPC shim is still bound, so tooling that talks to
-`zmdc.pl` keeps working.
+`zmdc.pl` keeps working. For a monitor on zm-next, starting, stopping or reloading
+`zmc -m N` does that to its worker.
 
 **Exactly one supervisor may run.** On startup in takeover mode zm-api runs
 `kill_orphan_daemons()`, which `pkill -9`s `zmc`, `zma`, `zmfilter.pl` and
