@@ -21,6 +21,8 @@ need `Edit`.
 | `Snapshots` | Snapshots |
 | `System` | Config, logs, storage, users, servers, reports, daemon control, AI registry |
 
+The tools at `/mcp` ask for the same permissions. See [Assistants](assistants.md).
+
 `Stream` has no `Edit` tier in ZoneMinder — `View` is the maximum.
 
 Granting permissions is deliberately `System`-tier, not the tier of the thing

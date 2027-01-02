@@ -825,36 +825,52 @@ pub async fn get_event_thumbnail(
     Path(path): Path<EventPlaybackPath>,
     scope: MonitorScope,
 ) -> Result<Response, AppError> {
-    debug!("Getting thumbnail for event {}", path.id);
+    let jpeg = event_picture(&state, path.id, &scope).await?;
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "image/jpeg")
+        .header(header::CACHE_CONTROL, "max-age=86400")
+        .body(Body::from(jpeg))
+        .unwrap())
+}
+
+/// An event's picture as a JPEG, the right way up: ZoneMinder's snapshot, or a
+/// frame of the recording.
+pub(crate) async fn event_picture(
+    state: &AppState,
+    event_id: u64,
+    scope: &MonitorScope,
+) -> AppResult<Vec<u8>> {
+    debug!("Getting thumbnail for event {}", event_id);
 
     // Get event from database (using repo to get raw entity)
-    let event = get_event_entity(&state, path.id, &scope).await?;
+    let event = get_event_entity(state, event_id, scope).await?;
 
-    let storage_path = resolve_event_storage_path(&state, &event).await?;
+    let storage_path = resolve_event_storage_path(state, &event).await?;
 
     // ZoneMinder's own web UI serves an already-rotated still, and clients size
     // their thumbnails on that assumption, so apply the monitor's orientation
     // here rather than leaving each client to do it (GH #61). One lookup, and
     // the common ROTATE_0 case still serves the bytes straight off disk.
-    let orientation = monitor_orientation(&state, event.monitor_id).await;
+    let orientation = monitor_orientation(state, event.monitor_id).await;
 
     // Build event directory path based on scheme
     let event_dir = build_event_directory_path(
         &storage_path,
         event.monitor_id,
-        path.id,
+        event_id,
         event.start_date_time,
         &event.scheme,
     );
 
     // Try various thumbnail/snapshot filenames
     let thumbnail_candidates = [
-        format!("{}-snapshot.jpg", path.id),
+        format!("{}-snapshot.jpg", event_id),
         "snapshot.jpg".to_string(),
         format!("{:05}-capture.jpg", 1), // First capture frame
         format!("{:05}-analyse.jpg", 1), // First analyse frame
-        format!("{}-00001-analyse.jpg", path.id),
-        format!("{}-00001-capture.jpg", path.id),
+        format!("{}-00001-analyse.jpg", event_id),
+        format!("{}-00001-capture.jpg", event_id),
     ];
 
     for filename in &thumbnail_candidates {
@@ -862,12 +878,7 @@ pub async fn get_event_thumbnail(
         if let Ok(data) = tokio::fs::read(&thumb_path).await {
             debug!("Found thumbnail at: {:?}", thumb_path);
             let data = crate::service::image_orientation::orient_jpeg(data, orientation).await;
-            return Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "image/jpeg")
-                .header(header::CACHE_CONTROL, "max-age=86400")
-                .body(Body::from(data))
-                .unwrap());
+            return Ok(data);
         }
     }
 
@@ -875,10 +886,10 @@ pub async fn get_event_thumbnail(
     // the event's MP4. This is the case for in-flight events or recordings
     // where ZoneMinder hasn't materialised a snapshot.jpg yet.
     let video_candidates = [
-        select_video_filename(path.id, &event.default_video),
-        format!("{}-video.mp4", path.id),
-        format!("{}-video.h264.mp4", path.id),
-        format!("{}.mp4", path.id),
+        select_video_filename(event_id, &event.default_video),
+        format!("{}-video.mp4", event_id),
+        format!("{}-video.h264.mp4", event_id),
+        format!("{}.mp4", event_id),
     ];
     let mut tried_videos: Vec<PathBuf> = Vec::with_capacity(video_candidates.len());
 
@@ -893,17 +904,12 @@ pub async fn get_event_thumbnail(
             Ok(jpeg) => {
                 let jpeg =
                     crate::service::image_orientation::orient_jpeg(jpeg, orientation.clone()).await;
-                return Ok(Response::builder()
-                    .status(StatusCode::OK)
-                    .header(header::CONTENT_TYPE, "image/jpeg")
-                    .header(header::CACHE_CONTROL, "max-age=86400")
-                    .body(Body::from(jpeg))
-                    .unwrap());
+                return Ok(jpeg);
             }
             Err(e) => {
                 warn!(
                     "Failed to extract thumbnail from {:?} for event {}: {}",
-                    video_path, path.id, e
+                    video_path, event_id, e
                 );
                 tried_videos.push(video_path);
                 continue;
@@ -913,13 +919,13 @@ pub async fn get_event_thumbnail(
 
     warn!(
         "Thumbnail not found for event {}. Tried directory: {:?}",
-        path.id, event_dir
+        event_id, event_dir
     );
 
     Err(AppError::NotFoundError(Resource {
         resource_type: ResourceType::Event,
         details: vec![
-            ("event_id".to_string(), path.id.to_string()),
+            ("event_id".to_string(), event_id.to_string()),
             ("reason".to_string(), "Thumbnail not found".to_string()),
             ("tried_path".to_string(), event_dir.display().to_string()),
         ],

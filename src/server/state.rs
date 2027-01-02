@@ -67,6 +67,8 @@ pub struct AppState {
     /// Live WebRTC session slots, shared by WebSocket signalling and WHEP
     /// (`streaming.webrtc.max_connections`).
     pub webrtc_slots: Arc<crate::util::slots::UserSlots>,
+    /// What the assistant's tool calls share, such as the places for them.
+    pub assistant_calls: Arc<crate::service::assistant::Calls>,
     /// The zm-next monitors whose alarms someone turned off.
     pub alarms_held_off: Arc<crate::service::zmnext::alarm::HeldOff>,
     /// This host's server id as ZoneMinder's own daemons and web UI work it
@@ -459,6 +461,7 @@ impl AppState {
             media_job_store: Default::default(),
             redactions: Default::default(),
             webrtc_slots: Default::default(),
+            assistant_calls: Default::default(),
             alarms_held_off: Default::default(),
         })
     }
@@ -522,6 +525,7 @@ impl AppState {
             media_job_store: Default::default(),
             redactions: Default::default(),
             webrtc_slots: Default::default(),
+            assistant_calls: Default::default(),
             alarms_held_off: Default::default(),
         }
     }

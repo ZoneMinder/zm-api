@@ -22,7 +22,7 @@ use super::store::{
 use super::{SearchError, SearchResult};
 
 /// The zm-api-owned vector index table (additive — never touches ZM's tables).
-const TABLE: &str = "zmnext_event_vectors";
+pub(crate) const TABLE: &str = "zmnext_event_vectors";
 
 /// What zm-next detected in each event. The index gets it from here, so an event
 /// can be indexed later than it happened, or again. Also zm-api's own.
@@ -131,7 +131,7 @@ fn class_list(classes: &[String]) -> String {
 
 /// The condition that the `classes` column holds a label, whole: "dog" is not
 /// in "hot dog". Takes the label twice.
-fn has_class(col: &str) -> String {
+pub(crate) fn has_class(col: &str) -> String {
     format!(
         "(FIND_IN_SET(?, {col}) > 0 OR ({col} NOT LIKE '%,%' \
          AND LOCATE(CONCAT(' ', ?, ' '), CONCAT(' ', {col}, ' ')) > 0))"

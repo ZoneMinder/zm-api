@@ -8,9 +8,10 @@ use crate::util::dir::get_project_root;
 
 use self::{
     daemon::DaemonConfig, db::DatabaseConfig, http::HttpClientConfig,
-    maintenance::MaintenanceConfig, redact::RedactConfig, retention::RetentionConfig,
-    search::SearchConfig, secret::SecretConfig, sentry::SentryConfig, server::ServerConfig,
-    streaming::StreamingConfig, synopsis::SynopsisConfig, web::WebConfig, zmnext::ZmNextConfig,
+    maintenance::MaintenanceConfig, mcp::McpConfig, redact::RedactConfig,
+    retention::RetentionConfig, search::SearchConfig, secret::SecretConfig, sentry::SentryConfig,
+    server::ServerConfig, streaming::StreamingConfig, synopsis::SynopsisConfig, web::WebConfig,
+    zmnext::ZmNextConfig,
 };
 
 pub mod audit_log;
@@ -20,6 +21,7 @@ pub mod db;
 pub mod env;
 pub mod http;
 pub mod maintenance;
+pub mod mcp;
 pub mod redact;
 pub mod retention;
 pub mod search;
@@ -75,6 +77,9 @@ pub struct AppConfig {
     /// The record of who did what.
     #[serde(default)]
     pub audit_log: audit_log::AuditLogConfig,
+    /// The MCP server for assistants, at `/mcp`. Off by default.
+    #[serde(default)]
+    pub mcp: McpConfig,
 }
 
 impl AppConfig {

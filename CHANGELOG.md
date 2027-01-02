@@ -16,6 +16,13 @@ recognisable path forward.
   Passwords, tokens and the login in a camera's address are never stored. It is
   on by default and keeps a year. Recording who watched video is off by default.
   See [Audit log](https://zoneminder.github.io/zm-api/guide/audit-log.html).
+- **An assistant can ask about your cameras.** `/mcp` is a read-only Model Context
+  Protocol server with tools that count and find events, plates, speeds, people and
+  reviews, sum up a night, and say which monitors work and how full the disks are.
+  Each tool sees what the user it logs in as may see. It is off by default: set
+  `enabled = true` under `[mcp]`. `scripts/zm-mcp-bridge.py` connects clients that
+  can't log in by themselves, such as Claude Desktop. See
+  [Assistants](https://zoneminder.github.io/zm-api/guide/assistants.html).
 - **Event search indexes the events you already have**, newest first and in the
   background. `GET /api/v3/search/index` shows how far it is. Set
   `backfill = false` under `[search]` to leave them out.
