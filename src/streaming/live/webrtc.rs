@@ -1227,7 +1227,7 @@ impl WebRtcLiveManager {
         })
     }
 
-    /// Create a session that answers a client's offer (WHEP, RFC 9725).
+    /// Create a session that answers a client's offer (WHEP).
     ///
     /// The offer is applied first so the send-only tracks bind to the
     /// client's receive slots. Audio is attached only when the offer has an

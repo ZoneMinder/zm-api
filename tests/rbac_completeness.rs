@@ -58,6 +58,11 @@ const AUTHENTICATED_UNGATED: &[(&str, &str)] = &[
         "the caller's own push tokens; another user's row is a 404",
     ),
     (
+        "/api/v3/search/status",
+        "whether search is on, and why not: a client asks before it shows a \
+         search box, and it says nothing about any event",
+    ),
+    (
         "/api/v3/system/menu",
         "the navbar's entries: every user's UI renders it, including a \
          System:None operator",

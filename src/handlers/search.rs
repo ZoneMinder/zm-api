@@ -3,52 +3,85 @@
 //! All retrieval is bounded by the caller's [`MonitorScope`] ACL: a restricted
 //! user only ever sees events from monitors they may view, and a request for a
 //! monitor outside their scope yields empty results (never a leak). Search is
-//! off by default; when disabled the endpoints return `503`.
+//! off by default; when it is off the endpoints return `503` with a `reason`.
 
 use std::sync::Arc;
 
 use axum::{
     extract::{Path, Query, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
     Json,
 };
 use garde::Validate;
 use tracing::instrument;
 
 use crate::dto::request::search::{SearchQueryParams, SimilarQueryParams};
-use crate::dto::response::search::{SearchCitation, SearchResponse, SimilarResponse};
-use crate::error::{AppError, AppResponseError, AppResult};
+use crate::dto::response::search::{
+    SearchCitation, SearchOffResponse, SearchResponse, SearchStatusResponse, SimilarResponse,
+};
+use crate::error::{AppError, AppResponseError};
 use crate::handlers::events_playback::get_event_entity;
 use crate::server::state::AppState;
 use crate::service::monitor_acl::MonitorScope;
-use crate::service::search::store::Filter;
-use crate::service::search::{SearchError, SearchService};
+use crate::service::search::backfill::BackfillProgress;
+use crate::service::search::store::{Backend, Filter, OFF_BY_SETTING};
+use crate::service::search::{SearchError, SearchOutcome, SearchService};
 use crate::util::authz::Level;
 
 /// Default page size when the caller omits `k`.
 const DEFAULT_K: usize = 10;
 
-/// Map a [`SearchError`] to an HTTP error. `Disabled` is a 503 (the feature is
-/// off / no backend); everything else is an internal error.
-fn map_search_err(e: SearchError) -> AppError {
-    match e {
-        SearchError::Disabled => {
-            AppError::ServiceUnavailableError("event search is disabled".into())
-        }
+/// Why a search was not done.
+#[derive(Debug)]
+pub enum SearchFailure {
+    /// Search is off, for this reason.
+    Off(&'static str),
+    Other(AppError),
+}
+
+impl From<AppError> for SearchFailure {
+    fn from(e: AppError) -> Self {
+        Self::Other(e)
+    }
+}
+
+impl From<SearchError> for SearchFailure {
+    fn from(e: SearchError) -> Self {
         // The backends' own words: addresses, and what they answered.
-        other => {
-            tracing::warn!("event search failed: {other}");
-            AppError::InternalServerError("event search failed; the server log says why".into())
+        tracing::warn!("event search failed: {e}");
+        Self::Other(AppError::InternalServerError(
+            "event search failed; the server log says why".into(),
+        ))
+    }
+}
+
+impl IntoResponse for SearchFailure {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Off(reason) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(SearchOffResponse::new(reason)),
+            )
+                .into_response(),
+            Self::Other(e) => e.into_response(),
         }
     }
 }
 
-/// Fetch the search service, or fail with 503 when search is off / no backend.
-fn require_search(state: &AppState) -> AppResult<Arc<SearchService>> {
+/// Why search is off, or `None` when it is on.
+fn search_off(state: &AppState) -> Option<&'static str> {
     match state.search_service.as_ref() {
-        Some(s) if s.enabled() => Ok(s.clone()),
-        _ => Err(AppError::ServiceUnavailableError(
-            "event search is disabled".into(),
-        )),
+        Some(s) => s.off(),
+        None => Some(OFF_BY_SETTING),
+    }
+}
+
+/// The search service, or why there is none.
+fn require_search(state: &AppState) -> Result<Arc<SearchService>, SearchFailure> {
+    match (search_off(state), state.search_service.as_ref()) {
+        (None, Some(s)) => Ok(s.clone()),
+        (off, _) => Err(SearchFailure::Off(off.unwrap_or(OFF_BY_SETTING))),
     }
 }
 
@@ -93,7 +126,9 @@ fn parse_classes(raw: Option<&str>) -> Vec<String> {
 
 /// Natural-language event search: hybrid retrieval (vector ANN + lexical FTS,
 /// RRF-fused and cross-encoder reranked), an exact count for "how many …"
-/// queries, and a grounded NL answer when the router LLM is reachable.
+/// queries, and a grounded NL answer when the router LLM is reachable. Time and
+/// object words in the query ("cars yesterday") become filters, unless the
+/// request sets `from`, `to` or `class` itself.
 #[utoipa::path(
     get,
     path = "/api/v3/search",
@@ -111,7 +146,7 @@ fn parse_classes(raw: Option<&str>) -> Vec<String> {
         (status = 200, description = "Search results", body = SearchResponse),
         (status = 400, description = "Bad request", body = AppResponseError),
         (status = 401, description = "Unauthorized", body = AppResponseError),
-        (status = 503, description = "Search disabled / no backend", body = AppResponseError),
+        (status = 503, description = "Search is off; `reason` says why", body = SearchOffResponse),
     ),
     security(("jwt" = []))
 )]
@@ -120,46 +155,87 @@ pub async fn search_events(
     State(state): State<AppState>,
     scope: MonitorScope,
     Query(params): Query<SearchQueryParams>,
-) -> AppResult<Json<SearchResponse>> {
+) -> Result<Json<SearchResponse>, SearchFailure> {
     params.validate().map_err(AppError::InvalidInputError)?;
     let search = require_search(&state)?;
     let k = params.k.unwrap_or(DEFAULT_K);
     let backend = search.backend().as_str().to_string();
 
-    let monitor_ids = match resolve_monitor_ids(&scope, params.monitor_id) {
-        ScopeFilter::Run(ids) => ids,
-        ScopeFilter::Empty => {
-            return Ok(Json(SearchResponse {
-                answer: None,
-                count: None,
-                citations: Vec::new(),
-                backend,
-            }));
-        }
-    };
-
-    let filter = Filter {
-        monitor_ids,
+    let mut filter = Filter {
         from: params.from,
         to: params.to,
         classes: parse_classes(params.class.as_deref()),
+        ..Default::default()
     };
-
-    let outcome = search
-        .answer(&params.q, &filter, k)
-        .await
-        .map_err(map_search_err)?;
-    let citations = outcome
-        .citations
-        .into_iter()
-        .map(SearchCitation::from)
-        .collect();
+    let outcome = match resolve_monitor_ids(&scope, params.monitor_id) {
+        ScopeFilter::Run(ids) => {
+            filter.monitor_ids = ids;
+            search.answer(&params.q, &filter, k).await?
+        }
+        ScopeFilter::Empty => SearchOutcome {
+            understood: search.read(&params.q, &filter).0.understood,
+            ..Default::default()
+        },
+    };
     Ok(Json(SearchResponse {
         answer: outcome.answer,
         count: outcome.count,
-        citations,
+        citations: outcome
+            .citations
+            .into_iter()
+            .map(SearchCitation::from)
+            .collect(),
         backend,
+        understood: outcome.understood.map(Into::into),
+        approximate_count: outcome.approximate.map(Into::into),
     }))
+}
+
+/// Whether event search can be used, and if not, why. Any signed-in user may
+/// ask. It asks no model and reads no event.
+#[utoipa::path(
+    get,
+    path = "/api/v3/search/status",
+    operation_id = "getSearchStatus",
+    tag = "Search",
+    responses(
+        (status = 200, description = "Whether search is on", body = SearchStatusResponse),
+        (status = 401, description = "Unauthorized", body = AppResponseError),
+    ),
+    security(("jwt" = []))
+)]
+pub async fn search_status(State(state): State<AppState>) -> Json<SearchStatusResponse> {
+    let off = search_off(&state);
+    let backend = match (off, state.search_service.as_ref()) {
+        (None, Some(s)) => s.backend(),
+        _ => Backend::None,
+    };
+    Json(SearchStatusResponse {
+        enabled: off.is_none(),
+        backend: backend.as_str().into(),
+        reason: off.map(Into::into),
+    })
+}
+
+/// How far the indexing of older events is. Events recorded before search was
+/// on are indexed in the background, newest first.
+#[utoipa::path(
+    get,
+    path = "/api/v3/search/index",
+    operation_id = "getSearchIndexProgress",
+    tag = "Search",
+    responses(
+        (status = 200, description = "Progress of the indexing", body = BackfillProgress),
+        (status = 401, description = "Unauthorized", body = AppResponseError),
+        (status = 403, description = "Needs the System view permission", body = AppResponseError),
+        (status = 503, description = "Search is off; `reason` says why", body = SearchOffResponse),
+    ),
+    security(("jwt" = []))
+)]
+pub async fn search_index_progress(
+    State(state): State<AppState>,
+) -> Result<Json<BackfillProgress>, SearchFailure> {
+    Ok(Json(require_search(&state)?.backfill()))
 }
 
 /// "More like this": events nearest the given event's stored embedding. The
@@ -178,7 +254,7 @@ pub async fn search_events(
         (status = 200, description = "Similar events", body = SimilarResponse),
         (status = 401, description = "Unauthorized", body = AppResponseError),
         (status = 404, description = "Event not found / not visible", body = AppResponseError),
-        (status = 503, description = "Search disabled / no backend", body = AppResponseError),
+        (status = 503, description = "Search is off; `reason` says why", body = SearchOffResponse),
     ),
     security(("jwt" = []))
 )]
@@ -188,7 +264,7 @@ pub async fn similar_events(
     scope: MonitorScope,
     Path(id): Path<u64>,
     Query(params): Query<SimilarQueryParams>,
-) -> AppResult<Json<SimilarResponse>> {
+) -> Result<Json<SimilarResponse>, SearchFailure> {
     params.validate().map_err(AppError::InvalidInputError)?;
     let search = require_search(&state)?;
     let k = params.k.unwrap_or(DEFAULT_K);
@@ -210,10 +286,7 @@ pub async fn similar_events(
         monitor_ids,
         ..Default::default()
     };
-    let hits = search
-        .similar(id, &filter, k)
-        .await
-        .map_err(map_search_err)?;
+    let hits = search.similar(id, &filter, k).await?;
     let citations = hits.into_iter().map(SearchCitation::from).collect();
     Ok(Json(SimilarResponse { citations, backend }))
 }
@@ -284,10 +357,24 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn off_says_why_beside_the_usual_error() {
+        let res = SearchFailure::Off("no vectors here").into_response();
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["reason"], "no vectors here");
+        assert_eq!(body["kind"], "SERVICE_UNAVAILABLE_ERROR");
+        assert!(body["error_message"]
+            .as_str()
+            .unwrap()
+            .contains("no vectors here"));
+    }
+
     /// The backend's text carries its address, and more.
     #[test]
     fn a_backend_error_is_not_passed_on() {
-        let err = map_search_err(SearchError::Store(
+        let err = SearchFailure::from(SearchError::Store(
             "http://user:pw@10.0.0.9:6333 refused".into(),
         ));
         let text = format!("{err:?}");

@@ -9,6 +9,45 @@ recognisable path forward.
 ## [Unreleased]
 
 ### Added
+- **Event search indexes the events you already have**, newest first and in the
+  background. `GET /api/v3/search/index` shows how far it is. Set
+  `backfill = false` under `[search]` to leave them out.
+- **Event search reads times and objects in the question**, such as "cars last
+  night" or "between 2 and 4pm". `understood` in the response shows what it read.
+- Event search takes an OpenAI-style embeddings endpoint, so one llama.cpp server
+  can do everything it needs. See
+  [Event search](https://zoneminder.github.io/zm-api/guide/search.html).
+- `GET /api/v3/search/status` tells any signed-in user whether event search is on,
+  and why not. The 503 of a search has the same `reason`.
+- Search results have a `monitor_id`.
+- `timeout_seconds` under `[search]` limits a request to a model server. It is 30
+  seconds, where it was a fixed 120.
+- **Motion synopsis has objects in it** when a model that finds outlines, such as
+  YOLO-seg, is in the model registry. zm-next's `detect_seg` then takes the place
+  of the detector on the monitors in `[synopsis] enabled_monitors`, and a tracker
+  follows it. It runs on the processor, and monitors whose zones leave out part of
+  the picture keep their detector.
+
+### Changed
+- `count` in a search response follows the question. When a word can't be counted
+  by, as in "how many red cars", `count` is null and `approximate_count` has the
+  number and the words it leaves out. The same goes for a count of objects while
+  events it would cover are not in the index.
+
+### Fixed
+- A slow model server for event search held up the recordings of every camera.
+- Dropping deleted events from the search index held up ZoneMinder's updates of
+  events once an hour.
+- The search index takes any text on a database made with latin1. An index that
+  is there already is converted at the next start.
+- Reranking failed, without a trace, on Text Embeddings Inference with more than
+  32 results to sort. They go 32 at a time now, and the log has any failure.
+- Event search was on, and always empty, with a database that can't store
+  vectors. It is off there now.
+- A search with a narrow filter, such as one day, could miss events that matched.
+- An event that zm-next detected something in, but did not describe, could not be
+  found.
+- A generated answer no longer cites events that were not in the results.
 - **Cameras with the newer ONVIF media service (Media2, Profile T)** are read
   through it when you inspect or onboard them, so H.265 streams come with their
   encoding and size. Where a camera's Media2 fails, zm-api asks the older service
@@ -489,7 +528,7 @@ daemons.
   shared memory four times a second and events from the `Events` table, and
   runs only while someone is subscribed. Heartbeat every 15 s; the stream
   ends at token expiry or loss of access.
-- **WHEP for live WebRTC** (RFC 9725): `POST /api/v3/live/{monitor_id}/webrtc/whep`
+- **WHEP for live WebRTC** (an IETF draft): `POST /api/v3/live/{monitor_id}/webrtc/whep`
   takes the viewer's SDP offer and answers `201` with the SDP answer
   (zm-api's candidates included) and the session in `Location`;
   `PATCH` it with trickled candidates, `DELETE` it to stop. Clients whose
