@@ -122,6 +122,8 @@ zm-api's own `zmnext_monitor` table, so ZoneMinder's schema needs no change. zm-
 | `zmnext.share_inference.enabled` | `"auto"` | Whether workers share one detection model, held by `zm-infer`, instead of each loading its own. `"auto"` does so when `zm-infer` is installed and zm-api can open the NVIDIA GPU, and gives a worker its own model if `zm-infer` fails it for two minutes. With `true` there is no such fallback |
 | `zmnext.share_inference.gpu_id` | `0` | The GPU `zm-infer` runs on |
 | `zmnext.ingest.idle_finalize_seconds` | `60` | How long after its last detection an event with no recording is closed; `0` leaves it open |
+| `zmnext.results.retention_days` | `30` | Days to keep number plates, faces and vehicle speeds, and descriptions that belong to no event; `0` keeps them as long as their event. See [Plates, speeds, faces and reviews](analysis-results.md) |
+| `zmnext.results.review_retention_days` | `0` | Days to keep the descriptions and reviews of an event; `0` keeps them as long as the event |
 
 A monitor's stored pipeline names its models and never gives a path:
 `"model_path": {"$model": "yolo-pose"}`. The name is one registered under

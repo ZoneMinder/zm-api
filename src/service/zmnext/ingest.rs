@@ -27,6 +27,10 @@
 //! per-monitor event model. A monitor whose `Recording` is `None` gets no
 //! events at all, as in ZoneMinder; its detections still reach live viewers.
 //!
+//! What the analysis stages found (plates, speeds, faces, reviews) opens no
+//! event. It arrives after the fact, so it goes to the event its frame falls
+//! in, which may have ended (see [`super::results`]).
+//!
 //! An event normally ends with its recording. Two cases have no such end: a
 //! detection that no recording follows closes once it goes quiet
 //! (`idle_finalize_seconds`), and a recording whose worker died closes when
@@ -39,7 +43,7 @@ use std::time::{Duration, Instant};
 
 use crate::util::{time, utc_to_datetime, utc_to_naive_local, utc_to_timestamp};
 use jiff::civil::DateTime as Civil;
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use rust_decimal::Decimal;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, Set,
@@ -48,8 +52,10 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use super::detail::{
-    DescriptionDetail, DetectionDetail, RecordingOpeningDetail, RecordingSavedDetail, TubeManifest,
+    AnalysisHead, DescriptionDetail, DetectionDetail, FaceDetail, PlatePassDetail,
+    RecordingOpeningDetail, RecordingSavedDetail, ReviewDetail, TubeManifest, VehicleSpeedDetail,
 };
+use super::results::{self, Place, Review, StreamClocks};
 use crate::configure::synopsis::SynopsisConfig;
 use crate::configure::zmnext::IngestConfig;
 use crate::entity::sea_orm_active_enums::{FrameType, Recording, Scheme, SynopsisStatus};
@@ -155,6 +161,17 @@ struct MonitorDims {
 /// its recording setting or storage applies without a restart.
 const MONITOR_CACHE: Duration = Duration::from_secs(10);
 
+/// How long after its event ended a result may still belong to it, when the
+/// time of its frame is known.
+const FRAME_SLACK: SignedDuration = SignedDuration::from_secs(2);
+
+/// The same when only the time it was sent is known. zm-next waits three
+/// seconds to be sure that a vehicle has gone.
+const SENT_SLACK: SignedDuration = SignedDuration::from_secs(15);
+
+/// The same for a review, which waits for a model.
+const REVIEW_SLACK: SignedDuration = SignedDuration::from_mins(10);
+
 /// Consumes [`MonitorEventEnvelope`]s and writes Events/Frames rows (and, for
 /// `review_assets`, `event_synopsis` rows).
 pub struct EventIngestor {
@@ -166,6 +183,7 @@ pub struct EventIngestor {
     /// disabled service) makes indexing a no-op.
     search: Option<Arc<SearchService>>,
     open: HashMap<u32, OpenEvent>,
+    clocks: StreamClocks,
     dims: HashMap<u32, MonitorDims>,
     /// Cached active monitoring-state id. `Events.StateId` is NOT NULL with no
     /// DB default, so every Events row must carry one.
@@ -187,6 +205,7 @@ impl EventIngestor {
             synopsis,
             search,
             open: HashMap::new(),
+            clocks: StreamClocks::default(),
             dims: HashMap::new(),
             active_state_id: None,
             detections: None,
@@ -323,9 +342,19 @@ impl EventIngestor {
 
     async fn handle(&mut self, env: &MonitorEventEnvelope) -> AppResult<()> {
         let monitor_id = env.monitor_id;
+        let head = analysis_head(&env.event);
+        if let Some(pts) = head
+            .pts_usec
+            .filter(|_| StreamClocks::is_prompt(&head.kind))
+        {
+            self.clocks
+                .follow(monitor_id, head.stream_id, pts, event_time(&env.event));
+        }
         match env.event.code {
             protocol::EVENT_DETECTION => self.handle_detection(monitor_id, &env.event).await,
-            protocol::EVENT_DESCRIPTION => self.handle_description(monitor_id, &env.event).await,
+            protocol::EVENT_DESCRIPTION => {
+                self.handle_description(monitor_id, &env.event, &head).await
+            }
             protocol::EVENT_RECORDING_OPENING => {
                 self.handle_recording_opening(monitor_id, &env.event, &env.reply)
                     .await
@@ -349,10 +378,17 @@ impl EventIngestor {
                 );
                 Ok(())
             }
-            other => {
-                debug!("zm-next ingest: monitor {monitor_id} ignoring event {other:#06x}");
-                Ok(())
-            }
+            // Results have no code of their own yet, so their type tells.
+            other => match head.kind.as_str() {
+                "plate_pass" => self.handle_plate_pass(monitor_id, &env.event, &head).await,
+                "vehicle_speed" => self.handle_speed(monitor_id, &env.event, &head).await,
+                "face" => self.handle_faces(monitor_id, &env.event, &head).await,
+                "reasoning" => self.handle_review(monitor_id, &env.event, &head).await,
+                _ => {
+                    debug!("zm-next ingest: monitor {monitor_id} ignoring event {other:#06x}");
+                    Ok(())
+                }
+            },
         }
     }
 
@@ -427,43 +463,199 @@ impl EventIngestor {
         Ok(())
     }
 
-    async fn handle_description(&mut self, monitor_id: u32, ev: &MonitorEvent) -> AppResult<()> {
-        let detail = ev
-            .json_detail
-            .as_deref()
-            .and_then(|j| DescriptionDetail::parse(j).ok())
-            .unwrap_or_default();
-        if !self.makes_events(monitor_id).await? {
+    async fn handle_description(
+        &mut self,
+        monitor_id: u32,
+        ev: &MonitorEvent,
+        head: &AnalysisHead,
+    ) -> AppResult<()> {
+        let detail: DescriptionDetail = parse_detail(ev).unwrap_or_default();
+        let text = detail.text.trim().to_string();
+        if text.is_empty() {
             return Ok(());
         }
-        let when = event_time(ev);
-        // A description on its own still implies activity worth a row.
-        let event_id = self.ensure_open_event(monitor_id, when, None).await?;
-
-        let text = detail.text.trim().to_string();
-        events::ActiveModel {
-            id: Set(event_id),
-            notes: Set(non_empty(text.clone())),
-            ..Default::default()
+        let mut place = self.place(monitor_id, ev, head, SENT_SLACK).await?;
+        if place.event_id.is_none() && self.makes_events(monitor_id).await? {
+            // A description on its own still implies activity worth a row.
+            place.event_id = Some(self.ensure_open_event(monitor_id, place.at, None).await?);
         }
-        .update(&*self.db)
-        .await?;
+        let review = Review {
+            kind: "description",
+            summary: text.clone(),
+            label: detail.label,
+            model: detail.model.unwrap_or_default(),
+            provider: detail.provider,
+            ..Default::default()
+        };
+        let event_id = place.event_id;
+        let saved = self.save_review(place, review).await;
+        // ZoneMinder's own column has room for one: the last. It may be latin1
+        // and refuse a text that zm-api's table takes.
+        if let Some(event_id) = event_id {
+            let row = events::ActiveModel {
+                id: Set(event_id),
+                notes: Set(Some(text)),
+                ..Default::default()
+            };
+            if let Err(e) = row.update(&*self.db).await {
+                warn!(
+                    "zm-next ingest: event {event_id}'s Notes don't have its last description: {e}"
+                );
+            }
+        }
+        saved
+    }
 
-        if !text.is_empty() {
-            let labels = self.open.get(&monitor_id).map(|o| &o.labels);
-            self.index_for_search(event_id, labels).await;
+    async fn handle_review(
+        &mut self,
+        monitor_id: u32,
+        ev: &MonitorEvent,
+        head: &AnalysisHead,
+    ) -> AppResult<()> {
+        let Some(detail) = parse_detail::<ReviewDetail>(ev).filter(|d| !d.text.trim().is_empty())
+        else {
+            return Ok(());
+        };
+        let mut place = self.place(monitor_id, ev, head, REVIEW_SLACK).await?;
+        // A narrative sums up a track and names no frame. It belongs with the
+        // reviews it is made from.
+        if let (None, Some(track)) = (head.pts_usec, detail.track_id) {
+            let since = place.at - SignedDuration::from_hours(1);
+            let event = repo::zmnext_results::event_of_track(
+                &self.db,
+                monitor_id,
+                head.stream_id,
+                track,
+                since,
+            );
+            place.event_id = event.await?.or(place.event_id);
+        }
+        let review = Review {
+            kind: "review",
+            summary: detail.text.trim().to_string(),
+            rating: results::rating(&detail.rating),
+            track_id: detail.track_id,
+            label: detail.label,
+            mode: detail.mode,
+            model: detail.model,
+            provider: detail.provider,
+        };
+        self.save_review(place, review).await
+    }
+
+    /// Keep a description or review, and make it searchable with the others of
+    /// its event.
+    async fn save_review(&self, place: Place, review: Review) -> AppResult<()> {
+        let label = review.label.to_lowercase();
+        place.save_review(&self.db, review).await?;
+        let Some(event_id) = place.event_id else {
+            return Ok(());
+        };
+        let open = self.open.get(&place.monitor_id);
+        let mut labels = open
+            .filter(|open| open.event_id == event_id)
+            .map(|open| open.labels.clone())
+            .unwrap_or_default();
+        if !label.is_empty() {
+            labels.insert(label);
+        }
+        self.index_for_search(event_id, &labels).await;
+        Ok(())
+    }
+
+    async fn handle_plate_pass(
+        &mut self,
+        monitor_id: u32,
+        ev: &MonitorEvent,
+        head: &AnalysisHead,
+    ) -> AppResult<()> {
+        let Some(pass) = parse_detail::<PlatePassDetail>(ev) else {
+            return Ok(());
+        };
+        let place = self.place(monitor_id, ev, head, SENT_SLACK).await?;
+        // How long it was in view, whichever clock `at` is from.
+        let in_view = match (head.pts_usec, pass.first_pts_usec) {
+            (Some(last), Some(first)) => SignedDuration::from_micros(last.saturating_sub(first))
+                .clamp(SignedDuration::ZERO, SignedDuration::from_hours(24)),
+            _ => SignedDuration::ZERO,
+        };
+        let first_seen = place.at - in_view;
+        Ok(place.save_plate(&self.db, pass, first_seen).await?)
+    }
+
+    async fn handle_speed(
+        &mut self,
+        monitor_id: u32,
+        ev: &MonitorEvent,
+        head: &AnalysisHead,
+    ) -> AppResult<()> {
+        let Some(speed) = parse_detail::<VehicleSpeedDetail>(ev) else {
+            return Ok(());
+        };
+        let place = self.place(monitor_id, ev, head, SENT_SLACK).await?;
+        Ok(place.save_speed(&self.db, speed).await?)
+    }
+
+    async fn handle_faces(
+        &mut self,
+        monitor_id: u32,
+        ev: &MonitorEvent,
+        head: &AnalysisHead,
+    ) -> AppResult<()> {
+        let detail: FaceDetail = parse_detail(ev).unwrap_or_default();
+        let people = detail.enrolled();
+        if people.is_empty() {
+            return Ok(());
+        }
+        let place = self.place(monitor_id, ev, head, FRAME_SLACK).await?;
+        for (name, similarity) in people {
+            place.saw_person(&self.db, name, similarity).await?;
         }
         Ok(())
+    }
+
+    /// When a result's frame was, and the event that covers it. `slack` is for
+    /// a result whose frame time isn't known.
+    async fn place(
+        &self,
+        monitor_id: u32,
+        ev: &MonitorEvent,
+        head: &AnalysisHead,
+        slack: SignedDuration,
+    ) -> AppResult<Place> {
+        let sent = event_time(ev);
+        let frame = head
+            .pts_usec
+            .and_then(|pts| self.clocks.time_of(monitor_id, head.stream_id, pts, sent));
+        let (at, slack) = match frame {
+            Some(at) => (at, FRAME_SLACK),
+            None => (sent, slack),
+        };
+        // Workers stop with zm-api, so an event that is still running is one
+        // this task opened.
+        let event_id = match self.open.get(&monitor_id) {
+            Some(open) if open.start <= at + SignedDuration::from_secs(1) => Some(open.event_id),
+            open => {
+                let running = open.map(|open| open.event_id);
+                repo::zmnext_results::event_at(&self.db, monitor_id, at, slack, running).await?
+            }
+        };
+        Ok(Place {
+            monitor_id,
+            stream_id: head.stream_id,
+            event_id,
+            at,
+        })
     }
 
     /// Have search index an event that has something new, which it reads from the
     /// database. Never waits for the model server: every camera's recordings
     /// wait for this task. No-op when search is off.
-    async fn index_for_search(&self, event_id: u64, labels: Option<&BTreeSet<String>>) {
+    async fn index_for_search(&self, event_id: u64, labels: &BTreeSet<String>) {
         let Some(search) = &self.search else {
             return;
         };
-        let labels: Vec<String> = labels.into_iter().flatten().cloned().collect();
+        let labels: Vec<String> = labels.iter().cloned().collect();
         if let Err(e) = search.save_labels(event_id, &labels).await {
             warn!("zm-next ingest: event {event_id}'s labels are not kept for search: {e}");
         }
@@ -473,8 +665,7 @@ impl EventIngestor {
     /// Tell search what was detected in an event that is over.
     async fn index_labels(&self, open: &OpenEvent) {
         if !open.labels.is_empty() {
-            self.index_for_search(open.event_id, Some(&open.labels))
-                .await;
+            self.index_for_search(open.event_id, &open.labels).await;
         }
     }
 
@@ -635,9 +826,10 @@ impl EventIngestor {
             .get(&monitor_id)
             .is_some_and(|o| o.event_id == event_id)
         {
-            if let Some(open) = self.open.remove(&monitor_id) {
-                self.index_labels(&open).await;
+            if let Some(open) = self.open.get(&monitor_id) {
+                self.index_labels(open).await;
             }
+            self.open.remove(&monitor_id);
         }
         Ok(())
     }
@@ -901,6 +1093,30 @@ fn event_bytes(event_id: u64, clip: &Path) -> Option<u64> {
     let files = std::fs::read_dir(dir).ok()?.flatten();
     let sizes = files.filter_map(|f| f.metadata().ok().filter(|m| m.is_file()));
     Some(sizes.map(|m| m.len()).sum())
+}
+
+/// The JSON of an analysis event. One without a code of its own has it in the
+/// message TLV (zm-next's `WorkerLink::publishEventJson`).
+fn analysis_json(ev: &MonitorEvent) -> Option<&str> {
+    ev.json_detail.as_deref().or(ev.message.as_deref())
+}
+
+fn analysis_head(ev: &MonitorEvent) -> AnalysisHead {
+    analysis_json(ev)
+        .and_then(|json| serde_json::from_str(json).ok())
+        .unwrap_or_default()
+}
+
+/// The detail of an analysis event, or `None` with a log entry when it isn't
+/// what zm-next sends. The error would quote the contents, which may be
+/// personal, so only its place is logged.
+fn parse_detail<T: serde::de::DeserializeOwned>(ev: &MonitorEvent) -> Option<T> {
+    serde_json::from_str(analysis_json(ev)?)
+        .inspect_err(|e| {
+            let (kind, column) = (e.classify(), e.column());
+            warn!("zm-next ingest: skipping an event that can't be read ({kind:?} at {column})");
+        })
+        .ok()
 }
 
 /// When the event happened: the wall-clock TLV when present, else now.

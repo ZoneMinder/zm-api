@@ -278,7 +278,7 @@ impl SearchService {
         }
     }
 
-    /// Keep what was detected in an event, so that it is found and counted by its
+    /// Add to what was detected in an event, so that it is found and counted by its
     /// objects once it is indexed.
     pub async fn save_labels(&self, event_id: u64, labels: &[String]) -> SearchResult<()> {
         if !self.enabled() || labels.is_empty() {

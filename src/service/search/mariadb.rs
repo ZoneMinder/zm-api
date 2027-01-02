@@ -45,8 +45,14 @@ const EVENT_PAGE: u64 = 500;
 /// Deleted events whose rows [`VectorStore::prune`] drops in one statement.
 const PRUNE_BATCH: usize = 1000;
 
-/// The text event `e` is indexed by.
-const TEXT: &str = "e.Notes";
+/// The text event `e` is indexed by: what zm-next's descriptions and reviews say,
+/// newest first, or else the event's notes. ZoneMinder's tables can have another
+/// character set or collation than zm-api's, and MariaDB 12.3 refuses to search a
+/// mix of two, so both are brought to one.
+const TEXT: &str = "COALESCE((SELECT CONVERT(LEFT(GROUP_CONCAT(r.summary ORDER BY r.id DESC \
+     SEPARATOR '\n'), 2000) USING utf8mb4) COLLATE utf8mb4_bin \
+     FROM zmnext_review r WHERE r.event_id = e.Id), \
+     CONVERT(e.Notes USING utf8mb4) COLLATE utf8mb4_bin)";
 
 /// The condition that event `e` is over.
 const ENDED: &str = "e.EndDateTime IS NOT NULL AND e.StartDateTime IS NOT NULL";
@@ -550,12 +556,17 @@ impl VectorStore for MariaDbVectorStore {
     }
 
     async fn save_labels(&self, event_id: u64, labels: &[String]) -> SearchResult<()> {
+        let event = self.event(event_id).await?;
+        let mut all = event.map(|e| e.labels).unwrap_or_default();
+        all.extend_from_slice(labels);
+        all.sort();
+        all.dedup();
         self.execute(
             format!(
                 "INSERT INTO {LABELS} (event_id, labels) VALUES (?, ?) \
                  ON DUPLICATE KEY UPDATE labels = VALUES(labels)"
             ),
-            vec![Value::from(event_id), Value::from(class_list(labels))],
+            vec![Value::from(event_id), Value::from(class_list(&all))],
         )
         .await?;
         Ok(())

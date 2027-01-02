@@ -66,8 +66,12 @@ pub mod user_preferences;
 pub mod user_roles;
 pub mod users;
 pub mod zmnext_detection;
+pub mod zmnext_face;
 pub mod zmnext_monitor;
+pub mod zmnext_plate;
+pub mod zmnext_review;
 pub mod zmnext_secret;
+pub mod zmnext_speed;
 pub mod zone_presets;
 pub mod zones;
 

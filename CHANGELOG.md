@@ -16,11 +16,6 @@ recognisable path forward.
   Passwords, tokens and the login in a camera's address are never stored. It is
   on by default and keeps a year. Recording who watched video is off by default.
   See [Audit log](https://zoneminder.github.io/zm-api/guide/audit-log.html).
-
-### Upgrading
-- The audit log adds one table, `audit_log`, at the first start. Behind a proxy
-  on another host, check that `trusted_proxies` lists it, or every entry shows
-  the proxy's address.
 - **Event search indexes the events you already have**, newest first and in the
   background. `GET /api/v3/search/index` shows how far it is. Set
   `backfill = false` under `[search]` to leave them out.
@@ -39,8 +34,30 @@ recognisable path forward.
   of the detector on the monitors in `[synopsis] enabled_monitors`, and a tracker
   follows it. It runs on the processor, and monitors whose zones leave out part of
   the picture keep their detector.
+- **Cameras with the newer ONVIF media service (Media2, Profile T)** are read
+  through it when you inspect or onboard them, so H.265 streams come with their
+  encoding and size. Where a camera's Media2 fails, zm-api asks the older service
+  instead, call by call. Tested against a fake camera, not yet against real ones.
+- **zm-api logs in with HTTP Digest** (MD5 or SHA-256) to ONVIF cameras that ask
+  for it. Before, it only offered WS-Security. It remembers which cameras asked,
+  so a wrong password fails once per call and not twice. Inspecting, PTZ and
+  events share this login; only inspecting has been tried, with the fake camera.
+- `POST /discovery/inspect` says in `analytics_metadata` whether the camera has a
+  metadata stream set up with its own analytics. It is `null` when the camera
+  doesn't say.
+- zm-next: zm-api keeps the number plates, vehicle speeds, enrolled faces and
+  reviews its workers send, and you can read them. `GET /api/v3/plates` finds a
+  plate exactly, by a part, or with one wrong character. `GET /api/v3/speeds`,
+  `/faces` and `/reviews` list the rest, and `GET /api/v3/events/{id}/results`
+  returns everything found in one event. See
+  [Plates, speeds, faces and reviews](https://zoneminder.github.io/zm-api/guide/analysis-results.html).
+- zm-next: plates, faces and speeds are deleted after 30 days, or with their
+  event if that goes first. Set `zmnext.results.retention_days` to change it.
 
 ### Changed
+- zm-next: every description of an event is kept, where a new one used to replace
+  the last. `Notes` still shows the last one, and search reads the newest 2000
+  characters.
 - `count` in a search response follows the question. When a word can't be counted
   by, as in "how many red cars", `count` is null and `approximate_count` has the
   number and the words it leaves out. The same goes for a count of objects while
@@ -60,17 +77,11 @@ recognisable path forward.
 - An event that zm-next detected something in, but did not describe, could not be
   found.
 - A generated answer no longer cites events that were not in the results.
-- **Cameras with the newer ONVIF media service (Media2, Profile T)** are read
-  through it when you inspect or onboard them, so H.265 streams come with their
-  encoding and size. Where a camera's Media2 fails, zm-api asks the older service
-  instead, call by call. Tested against a fake camera, not yet against real ones.
-- **zm-api logs in with HTTP Digest** (MD5 or SHA-256) to ONVIF cameras that ask
-  for it. Before, it only offered WS-Security. It remembers which cameras asked,
-  so a wrong password fails once per call and not twice. Inspecting, PTZ and
-  events share this login; only inspecting has been tried, with the fake camera.
-- `POST /discovery/inspect` says in `analytics_metadata` whether the camera has a
-  metadata stream set up with its own analytics. It is `null` when the camera
-  doesn't say.
+
+### Upgrading
+- The audit log adds one table, `audit_log`, at the first start. Behind a proxy
+  on another host, check that `trusted_proxies` lists it, or every entry shows
+  the proxy's address.
 
 ## [3.0.0-alpha.4]
 

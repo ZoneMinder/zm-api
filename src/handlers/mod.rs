@@ -57,6 +57,7 @@ pub mod monitor_actions;
 pub mod monitor_detection;
 pub mod monitor_pipeline;
 pub mod notifications;
+pub mod results;
 pub mod role_permissions;
 pub mod roles;
 pub mod search;

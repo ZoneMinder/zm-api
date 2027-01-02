@@ -130,8 +130,12 @@ async fn startup_leaves_zoneminders_tables_alone() {
             "monitor_pipeline",
             "seaql_migrations",
             "zmnext_detection",
+            "zmnext_face",
             "zmnext_monitor",
-            "zmnext_secret"
+            "zmnext_plate",
+            "zmnext_review",
+            "zmnext_secret",
+            "zmnext_speed"
         ]
     );
 

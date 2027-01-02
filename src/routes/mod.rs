@@ -55,6 +55,7 @@ pub mod notifications; // push token registrations (#175)
 pub mod object_types; // Object Types
 pub mod ptz; // PTZ control
 pub mod reports; // Reports
+pub mod results; // what zm-next's analysis stages found
 pub mod roles; // Roles (ZoneMinder 1.39)
 pub mod search; // Natural-language / semantic event search
 pub mod server;
@@ -605,6 +606,7 @@ pub fn create_router_app(state: AppState) -> Router {
         search::add_search_index_routes(Router::new()),
         Feature::System,
     );
+    let result_routes = protect(results::add_result_routes(Router::new()), Feature::Events);
 
     let control_routes = protect(
         controls::add_control_routes(Router::new()),
@@ -860,6 +862,7 @@ pub fn create_router_app(state: AppState) -> Router {
         .merge(search_routes)
         .merge(search_status_routes)
         .merge(search_index_routes)
+        .merge(result_routes)
         .merge(daemon_routes) // Daemon control
         .merge(ptz_routes) // PTZ control
         .merge(crate::util::authz::protect_at(

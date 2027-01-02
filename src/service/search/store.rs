@@ -170,7 +170,7 @@ pub trait VectorStore: Send + Sync {
     async fn set_classes(&self, _event_id: u64, _classes: &[String]) -> SearchResult<bool> {
         Ok(false)
     }
-    /// Keep what was detected in an event, for whoever indexes it.
+    /// Add to what was detected in an event, for whoever indexes it.
     async fn save_labels(&self, _event_id: u64, _labels: &[String]) -> SearchResult<()> {
         Ok(())
     }

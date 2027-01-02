@@ -9,6 +9,7 @@
 //! * [`models`] — the model files a stored graph may load.
 //! * [`ondemand`] — snapshot / describe a monitor now via worker commands.
 //! * [`onnx_info`] — the input size and class names in a model file.
+//! * [`results`] — keeps the plates, speeds, faces and reviews workers report.
 //! * [`status_row`] — the `Monitor_Status` rows zmc would have written.
 //! * [`shared_inference`] — gives workers their own models when `zm-infer` fails.
 //! * [`pipeline`] — generates/composes a worker pipeline JSON from a monitor,
@@ -25,6 +26,7 @@ pub mod models;
 pub mod ondemand;
 pub mod onnx_info;
 pub mod pipeline;
+pub mod results;
 pub mod secrets;
 pub mod shared_inference;
 pub mod status_row;

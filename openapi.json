@@ -5876,6 +5876,75 @@
         ]
       }
     },
+    "/api/v3/events/{id}/results": {
+      "get": {
+        "tags": [
+          "Analysis Results"
+        ],
+        "summary": "Everything zm-next found in one event: plates, speeds, faces and reviews,\neach in the order it happened.",
+        "operationId": "getEventResults",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Event id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "What was found; empty lists when nothing was",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EventResultsResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Event not found / not visible",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "jwt": []
+          }
+        ]
+      }
+    },
     "/api/v3/events/{id}/similar": {
       "get": {
         "tags": [
@@ -7044,6 +7113,143 @@
           },
           "409": {
             "description": "The event's recording",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "jwt": []
+          }
+        ]
+      }
+    },
+    "/api/v3/faces": {
+      "get": {
+        "tags": [
+          "Analysis Results"
+        ],
+        "summary": "List when enrolled people were in view, newest first. Faces that match\nnobody are never kept.",
+        "operationId": "listFaces",
+        "parameters": [
+          {
+            "name": "page",
+            "in": "query",
+            "description": "Page number, from 1.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 1
+            },
+            "example": 1
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "description": "Items per page (default 25, at most 1000).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "maximum": 1000,
+              "minimum": 1
+            },
+            "example": 25
+          },
+          {
+            "name": "monitor_id",
+            "in": "query",
+            "description": "Only this monitor's.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "event_id",
+            "in": "query",
+            "description": "Only this event's.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "start_time",
+            "in": "query",
+            "description": "From this time on, RFC 3339.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-30T00:00:00Z"
+          },
+          {
+            "name": "end_time",
+            "in": "query",
+            "description": "Up to and including this time, RFC 3339.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-30T23:59:59Z"
+          },
+          {
+            "name": "name",
+            "in": "query",
+            "description": "Only this person, by the whole name they are enrolled under.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "Ada"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Sightings, newest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PaginatedFacesResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
             "content": {
               "application/json": {
                 "schema": {
@@ -15302,6 +15508,182 @@
         ]
       }
     },
+    "/api/v3/plates": {
+      "get": {
+        "tags": [
+          "Analysis Results"
+        ],
+        "summary": "List and search the number plates that passed, newest first.",
+        "operationId": "listPlates",
+        "parameters": [
+          {
+            "name": "page",
+            "in": "query",
+            "description": "Page number, from 1.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 1
+            },
+            "example": 1
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "description": "Items per page (default 25, at most 1000).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "maximum": 1000,
+              "minimum": 1
+            },
+            "example": 25
+          },
+          {
+            "name": "monitor_id",
+            "in": "query",
+            "description": "Only this monitor's.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "event_id",
+            "in": "query",
+            "description": "Only this event's.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "start_time",
+            "in": "query",
+            "description": "From this time on, RFC 3339.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-30T00:00:00Z"
+          },
+          {
+            "name": "end_time",
+            "in": "query",
+            "description": "Up to and including this time, RFC 3339.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-30T23:59:59Z"
+          },
+          {
+            "name": "plate",
+            "in": "query",
+            "description": "The plate to look for. Case, spaces and dashes don't matter.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "1AB2CD"
+          },
+          {
+            "name": "match",
+            "in": "query",
+            "description": "How to compare `plate` (default `exact`).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "How `plate` is compared.",
+              "enum": [
+                "exact",
+                "partial",
+                "similar"
+              ]
+            }
+          },
+          {
+            "name": "result",
+            "in": "query",
+            "description": "Only passes with this result.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "How sure the reader is of a plate.",
+              "enum": [
+                "confident",
+                "doubtful",
+                "unreadable"
+              ]
+            }
+          },
+          {
+            "name": "watchlisted",
+            "in": "query",
+            "description": "Only plates that are on the reader's watch list, or only those that\naren't.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Plates, newest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PaginatedPlatesResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "jwt": []
+          }
+        ]
+      }
+    },
     "/api/v3/ptz/monitors/{id}/absolute": {
       "post": {
         "tags": [
@@ -18944,6 +19326,157 @@
         ]
       }
     },
+    "/api/v3/reviews": {
+      "get": {
+        "tags": [
+          "Analysis Results"
+        ],
+        "summary": "List what vision models wrote, newest first: descriptions of a picture, and\nreviews of what a person or vehicle did, with their rating.",
+        "operationId": "listReviews",
+        "parameters": [
+          {
+            "name": "page",
+            "in": "query",
+            "description": "Page number, from 1.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 1
+            },
+            "example": 1
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "description": "Items per page (default 25, at most 1000).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "maximum": 1000,
+              "minimum": 1
+            },
+            "example": 25
+          },
+          {
+            "name": "monitor_id",
+            "in": "query",
+            "description": "Only this monitor's.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "event_id",
+            "in": "query",
+            "description": "Only this event's.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "start_time",
+            "in": "query",
+            "description": "From this time on, RFC 3339.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-30T00:00:00Z"
+          },
+          {
+            "name": "end_time",
+            "in": "query",
+            "description": "Up to and including this time, RFC 3339.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-30T23:59:59Z"
+          },
+          {
+            "name": "rating",
+            "in": "query",
+            "description": "Only these ratings: `normal`, `unusual`, `urgent`, or several with\ncommas.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "unusual,urgent"
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "description": "Only descriptions, or only reviews.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Who wrote a review.",
+              "enum": [
+                "description",
+                "review"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Descriptions and reviews, newest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PaginatedReviewsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "jwt": []
+          }
+        ]
+      }
+    },
     "/api/v3/roles": {
       "get": {
         "tags": [
@@ -20779,6 +21312,153 @@
           },
           "403": {
             "description": "It has events the caller can't see",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "jwt": []
+          }
+        ]
+      }
+    },
+    "/api/v3/speeds": {
+      "get": {
+        "tags": [
+          "Analysis Results"
+        ],
+        "summary": "List vehicle speeds with their error margin, newest first.",
+        "operationId": "listSpeeds",
+        "parameters": [
+          {
+            "name": "page",
+            "in": "query",
+            "description": "Page number, from 1.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 1
+            },
+            "example": 1
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "description": "Items per page (default 25, at most 1000).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "maximum": 1000,
+              "minimum": 1
+            },
+            "example": 25
+          },
+          {
+            "name": "monitor_id",
+            "in": "query",
+            "description": "Only this monitor's.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "event_id",
+            "in": "query",
+            "description": "Only this event's.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "start_time",
+            "in": "query",
+            "description": "From this time on, RFC 3339.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-30T00:00:00Z"
+          },
+          {
+            "name": "end_time",
+            "in": "query",
+            "description": "Up to and including this time, RFC 3339.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-30T23:59:59Z"
+          },
+          {
+            "name": "min_kmh",
+            "in": "query",
+            "description": "Only vehicles measured at this speed or more, in km/h.",
+            "required": false,
+            "schema": {
+              "type": "number",
+              "format": "double"
+            },
+            "example": 60.0
+          },
+          {
+            "name": "over_limit",
+            "in": "query",
+            "description": "`true`: only vehicles over the limit by more than the margin. `false`:\nonly those that aren't. Both leave out vehicles measured with no limit\nset.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Speeds, newest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PaginatedSpeedsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
             "content": {
               "application/json": {
                 "schema": {
@@ -31334,6 +32014,56 @@
           }
         }
       },
+      "EventResultsResponse": {
+        "type": "object",
+        "description": "Everything found in one event, each list in the order it happened. A list\nholds the first 1000; the rest are on the list endpoints with `event_id`.",
+        "required": [
+          "event_id",
+          "monitor_id",
+          "plates",
+          "speeds",
+          "faces",
+          "reviews"
+        ],
+        "properties": {
+          "event_id": {
+            "type": "integer",
+            "format": "int64",
+            "example": 512,
+            "minimum": 0
+          },
+          "faces": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FaceSightingResponse"
+            }
+          },
+          "monitor_id": {
+            "type": "integer",
+            "format": "int32",
+            "example": 3,
+            "minimum": 0
+          },
+          "plates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PlatePassResponse"
+            }
+          },
+          "reviews": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReviewResponse"
+            }
+          },
+          "speeds": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VehicleSpeedResponse"
+            }
+          }
+        }
+      },
       "EventSortField": {
         "type": "string",
         "description": "Field to sort events by",
@@ -31737,6 +32467,66 @@
           "video",
           "misc"
         ]
+      },
+      "FaceSightingResponse": {
+        "type": "object",
+        "description": "An enrolled person who was in view. Faces that match nobody are not kept.",
+        "required": [
+          "id",
+          "monitor_id",
+          "occurred_at",
+          "first_seen_at",
+          "name",
+          "similarity",
+          "frames"
+        ],
+        "properties": {
+          "event_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The event it was in; `null` when none covers it.",
+            "example": 512,
+            "minimum": 0
+          },
+          "first_seen_at": {
+            "$ref": "#/components/schemas/DateTimeWrapper"
+          },
+          "frames": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Frames they were recognised in.",
+            "example": 42,
+            "minimum": 0
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "monitor_id": {
+            "type": "integer",
+            "format": "int32",
+            "example": 3,
+            "minimum": 0
+          },
+          "name": {
+            "type": "string",
+            "example": "Ada"
+          },
+          "occurred_at": {
+            "$ref": "#/components/schemas/DateTimeWrapper",
+            "description": "When they were last seen."
+          },
+          "similarity": {
+            "type": "number",
+            "format": "double",
+            "description": "The best match with the enrolled face while they were in view, up to 1.",
+            "example": 0.81
+          }
+        }
       },
       "FilterExpr": {
         "oneOf": [
@@ -35429,6 +36219,45 @@
           }
         }
       },
+      "PaginatedFacesResponse": {
+        "type": "object",
+        "description": "One page, newest first.",
+        "required": [
+          "items",
+          "total",
+          "per_page",
+          "current_page",
+          "last_page"
+        ],
+        "properties": {
+          "current_page": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FaceSightingResponse"
+            }
+          },
+          "last_page": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "per_page": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "PaginatedFiltersResponse": {
         "type": "object",
         "description": "Paginated response for filters",
@@ -35989,6 +36818,45 @@
           }
         }
       },
+      "PaginatedPlatesResponse": {
+        "type": "object",
+        "description": "One page, newest first.",
+        "required": [
+          "items",
+          "total",
+          "per_page",
+          "current_page",
+          "last_page"
+        ],
+        "properties": {
+          "current_page": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PlatePassResponse"
+            }
+          },
+          "last_page": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "per_page": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "PaginatedReportsResponse": {
         "type": "object",
         "description": "Paginated response for reports",
@@ -36009,6 +36877,45 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/ReportResponse"
+            }
+          },
+          "last_page": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "per_page": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "PaginatedReviewsResponse": {
+        "type": "object",
+        "description": "One page, newest first.",
+        "required": [
+          "items",
+          "total",
+          "per_page",
+          "current_page",
+          "last_page"
+        ],
+        "properties": {
+          "current_page": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReviewResponse"
             }
           },
           "last_page": {
@@ -36203,6 +37110,45 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/SnapshotResponse"
+            }
+          },
+          "last_page": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "per_page": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "PaginatedSpeedsResponse": {
+        "type": "object",
+        "description": "One page, newest first.",
+        "required": [
+          "items",
+          "total",
+          "per_page",
+          "current_page",
+          "last_page"
+        ],
+        "properties": {
+          "current_page": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VehicleSpeedResponse"
             }
           },
           "last_page": {
@@ -36700,6 +37646,115 @@
             "type": "boolean"
           }
         }
+      },
+      "PlatePassResponse": {
+        "type": "object",
+        "description": "A vehicle that passed a number plate reader.",
+        "required": [
+          "id",
+          "monitor_id",
+          "occurred_at",
+          "first_seen_at",
+          "result",
+          "confidence",
+          "views",
+          "plate_px",
+          "direction",
+          "label",
+          "watchlisted"
+        ],
+        "properties": {
+          "confidence": {
+            "type": "number",
+            "format": "double",
+            "description": "0 to 1.",
+            "example": 0.94
+          },
+          "direction": {
+            "type": "string",
+            "description": "`left`, `right`, `towards`, `away` or `still`, as the camera sees it.",
+            "example": "towards"
+          },
+          "event_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The event it was in; `null` when none covers it.",
+            "example": 512,
+            "minimum": 0
+          },
+          "first_seen_at": {
+            "$ref": "#/components/schemas/DateTimeWrapper"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "label": {
+            "type": "string",
+            "example": "car"
+          },
+          "monitor_id": {
+            "type": "integer",
+            "format": "int32",
+            "example": 3,
+            "minimum": 0
+          },
+          "occurred_at": {
+            "$ref": "#/components/schemas/DateTimeWrapper",
+            "description": "When it was last seen."
+          },
+          "plate": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Letters and digits only; `null` when unreadable.",
+            "example": "1AB2CD"
+          },
+          "plate_px": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Width of the plate in the picture, in pixels. Under 50 is hard to read.",
+            "example": 118,
+            "minimum": 0
+          },
+          "result": {
+            "$ref": "#/components/schemas/PlateResult"
+          },
+          "track_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The vehicle's number in the worker's tracker. The same number in the\nsame event is the same vehicle, in speeds and reviews too.",
+            "example": 9
+          },
+          "views": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Frames the plate was read in.",
+            "example": 21,
+            "minimum": 0
+          },
+          "watchlisted": {
+            "type": "boolean",
+            "description": "It is on the reader's watch list."
+          }
+        }
+      },
+      "PlateResult": {
+        "type": "string",
+        "description": "How sure the reader is of a plate.",
+        "enum": [
+          "confident",
+          "doubtful",
+          "unreadable"
+        ]
       },
       "PowerCapabilities": {
         "type": "object",
@@ -37382,6 +38437,112 @@
           "CronJob",
           "Server"
         ]
+      },
+      "ReviewKind": {
+        "type": "string",
+        "description": "Who wrote a review.",
+        "enum": [
+          "description",
+          "review"
+        ]
+      },
+      "ReviewRating": {
+        "type": "string",
+        "description": "How much attention a review asks for.",
+        "enum": [
+          "normal",
+          "unusual",
+          "urgent"
+        ]
+      },
+      "ReviewResponse": {
+        "type": "object",
+        "description": "What a vision model wrote about a picture or about what someone did.",
+        "required": [
+          "id",
+          "monitor_id",
+          "occurred_at",
+          "kind",
+          "summary",
+          "label",
+          "mode",
+          "model",
+          "provider"
+        ],
+        "properties": {
+          "event_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The event it is about; `null` when none covers it.",
+            "example": 512,
+            "minimum": 0
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ReviewKind"
+          },
+          "label": {
+            "type": "string",
+            "description": "What was detected; empty when unknown.",
+            "example": "person"
+          },
+          "mode": {
+            "type": "string",
+            "description": "What a review was made from: `single` or `montage` pictures, or\n`narrative`, which sums up the reviews before it. Empty for a\ndescription.",
+            "example": "montage"
+          },
+          "model": {
+            "type": "string",
+            "example": "qwen3-vl-8b"
+          },
+          "monitor_id": {
+            "type": "integer",
+            "format": "int32",
+            "example": 3,
+            "minimum": 0
+          },
+          "occurred_at": {
+            "$ref": "#/components/schemas/DateTimeWrapper",
+            "description": "When the picture was taken, or for a narrative, when it was written."
+          },
+          "provider": {
+            "type": "string",
+            "description": "Empty when the worker didn't say.",
+            "example": "local"
+          },
+          "rating": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReviewRating",
+                "description": "`null` when the model gave none. It is a model's opinion: use it to sort\nand label, not to hide anything."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "summary": {
+            "type": "string",
+            "description": "The model's text, which can repeat words that were in the picture. Show\nit as plain text.",
+            "example": "A person walks to the front door carrying a parcel."
+          },
+          "track_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The number of the person or vehicle in the worker's tracker; `null` for\na description, which is about the whole picture.",
+            "example": 7
+          }
+        }
       },
       "RolePermissionResponse": {
         "type": "object",
@@ -42913,6 +44074,112 @@
           }
         }
       },
+      "VehicleSpeedResponse": {
+        "type": "object",
+        "description": "A vehicle whose speed was measured.",
+        "required": [
+          "id",
+          "monitor_id",
+          "occurred_at",
+          "kmh",
+          "margin_kmh",
+          "direction",
+          "label",
+          "length_m",
+          "distance_m",
+          "frames"
+        ],
+        "properties": {
+          "direction": {
+            "type": "string",
+            "description": "`forward` or `reverse` along the calibrated road.",
+            "example": "forward"
+          },
+          "distance_m": {
+            "type": "number",
+            "format": "double",
+            "description": "How far it was followed.",
+            "example": 18.2
+          },
+          "event_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The event it was in; `null` when none covers it.",
+            "example": 512,
+            "minimum": 0
+          },
+          "frames": {
+            "type": "integer",
+            "format": "int32",
+            "example": 36,
+            "minimum": 0
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "kmh": {
+            "type": "number",
+            "format": "double",
+            "description": "Its average speed over the measuring zone.",
+            "example": 47.3
+          },
+          "label": {
+            "type": "string",
+            "example": "car"
+          },
+          "length_m": {
+            "type": "number",
+            "format": "double",
+            "example": 4.5
+          },
+          "limit_kmh": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The limit set for the monitor at the time, if any.",
+            "example": 40.0
+          },
+          "margin_kmh": {
+            "type": "number",
+            "format": "double",
+            "description": "The error margin: the speed is `kmh` give or take this much. Show it\nwith the speed. It is a measurement, not legal evidence.",
+            "example": 1.6
+          },
+          "monitor_id": {
+            "type": "integer",
+            "format": "int32",
+            "example": 3,
+            "minimum": 0
+          },
+          "occurred_at": {
+            "$ref": "#/components/schemas/DateTimeWrapper"
+          },
+          "over_limit": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Over the limit by more than the margin. `null` with no limit set.",
+            "example": true
+          },
+          "track_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The vehicle's number in the worker's tracker. The same number in the\nsame event is the same vehicle, in plates and reviews too.",
+            "example": 9
+          }
+        }
+      },
       "VersionResponse": {
         "type": "object",
         "required": [
@@ -43820,6 +45087,10 @@
     }
   },
   "tags": [
+    {
+      "name": "Analysis Results",
+      "description": "Number plates, vehicle speeds, faces and reviews from zm-next"
+    },
     {
       "name": "Auth",
       "description": "Authentication endpoints"

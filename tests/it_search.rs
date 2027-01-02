@@ -477,6 +477,7 @@ async fn search_service_round_trip() {
 
 /// A store of its own tests' width, or `None` where there are no vectors.
 async fn vector_store(db: &sea_orm::DatabaseConnection) -> Option<Arc<MariaDbVectorStore>> {
+    migrate_test_db(db).await; // the text of an event is in a table of zm-api's
     if !probe_mariadb_vector(db).await {
         eprintln!("skipping: the database lacks native VECTOR (need MariaDB 11.8+)");
         return None;

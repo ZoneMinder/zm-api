@@ -118,7 +118,8 @@ pub const EVENT_DETECTION: u16 = 0x0301; // motion / object detection
 pub const EVENT_DESCRIPTION: u16 = 0x0302; // VLM scene description
 pub const EVENT_RECORDING_SAVED: u16 = 0x0303; // a clip was written to storage
 pub const EVENT_RECORDING_OPENING: u16 = 0x0304; // a clip segment opened; awaits an event-id assignment
-                                                 // 0x0305 is reserved for a future `reasoning` event.
+                                                 // 0x0305 is reserved for `reasoning` (a review). Until zm-next uses it, reviews come
+                                                 // as 0x0000 with their JSON in the message TLV, like plates, speeds and faces.
 pub const EVENT_REVIEW_ASSETS: u16 = 0x0306; // motion-synopsis ingredients: tube + plate manifest in json_detail
 pub const EVENT_SNAPSHOT_SAVED: u16 = 0x0307; // a JPEG snapshot was written (routine, or the snapshot_now result)
                                               // zm-next worker status codes (reserved 0x04xx range; zm-next

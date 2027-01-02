@@ -13,7 +13,7 @@ need `Edit`.
 | Feature | Gates |
 | --- | --- |
 | `Stream` | Live video (WebRTC, HLS, snapshots) |
-| `Events` | Event list, playback, frames, filters, tags, search |
+| `Events` | Event list, playback, frames, filters, tags, search, plates, speeds, faces, reviews |
 | `Control` | PTZ, control presets, X10 triggers |
 | `Monitors` | Monitors, zones, monitor presets, ONVIF discovery |
 | `Groups` | Groups and group membership |
