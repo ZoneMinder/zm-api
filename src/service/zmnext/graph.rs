@@ -85,6 +85,17 @@ const SERVER_PATH_KEYS: &[(&str, &str)] = &[
     ("decode_detect", "decode_path"),
     ("store_snapshot", "root"),
     ("motion_pixel_diff", "plate_dir"),
+    ("privacy_mask", "plan"),
+];
+
+/// `(kind, key)` settings that have zm-next look a key up in a file or variable
+/// of the server's. Whoever may edit a graph also says where that key is sent,
+/// so they have to know it already.
+const KEY_SOURCES: &[(&str, &str)] = &[
+    ("describe_vlm", "api_key_file"),
+    ("describe_vlm", "api_key_env"),
+    ("llm_event_review", "api_key_file"),
+    ("llm_event_review", "api_key_env"),
 ];
 
 /// zm-next takes a folder for the `lpr` log. A graph only says whether to keep
@@ -102,7 +113,7 @@ const DESTINATION_HOST_KEYS: &[(&str, &str)] = &[
 
 /// Every setting a stored graph may give each plugin: the ones zm-next's
 /// plugins read, minus those the server sets ([`SERVER_PATH_KEYS`], shared
-/// inference). A list of what is allowed and not of what isn't, so that a
+/// inference) and [`KEY_SOURCES`]. A list of what is allowed and not of what isn't, so that a
 /// setting zm-next adds is refused until somebody has looked at what it does.
 /// A test checks it against zm-next's schemas.
 const CFG_KEYS: &[(&str, &[&str])] = &[
@@ -117,12 +128,14 @@ const CFG_KEYS: &[(&str, &[&str])] = &[
             "hw_decode",
             "hwaccel",
             "gpu_output",
+            "flush_on_stop",
         ],
     ),
     (
         "decode_detect",
         &[
             "model_path",
+            "model_format",
             "input_size",
             "conf_threshold",
             "roi_motion",
@@ -142,7 +155,12 @@ const CFG_KEYS: &[(&str, &[&str])] = &[
         "detect_onnx",
         &[
             "model_path",
+            "model_format",
             "input_size",
+            "max_fps",
+            "still_after",
+            "zones",
+            "low_priority",
             "conf_threshold",
             "frame_width",
             "frame_height",
@@ -152,6 +170,8 @@ const CFG_KEYS: &[(&str, &[&str])] = &[
             "reid_input_h",
             "ep",
             "openvino_device",
+            "threads",
+            "tiles",
             "class_filter",
             "stream_filter",
             "class_names",
@@ -212,18 +232,22 @@ const CFG_KEYS: &[(&str, &[&str])] = &[
             "num_classes",
             "soft_mask_max_edge",
             "stream_filter",
+            "zones",
         ],
     ),
     (
         "motion_gate",
         &[
+            "background_seconds",
             "cooldown_frames",
             "downscale",
             "frame_width",
             "frame_height",
             "gate",
             "min_changed_pixels",
+            "motion_events",
             "pixel_threshold",
+            "probe_interval",
             "stream_filter",
         ],
     ),
@@ -282,8 +306,11 @@ const CFG_KEYS: &[(&str, &[&str])] = &[
     (
         "describe_vlm",
         &[
+            "provider",
             "server_url",
             "model",
+            "api_key",
+            "allow_data_collection",
             "prompt",
             "frames",
             "frame_interval_ms",
@@ -303,9 +330,11 @@ const CFG_KEYS: &[(&str, &[&str])] = &[
             "server_url",
             "model",
             "api_key",
+            "allow_data_collection",
             "frame_width",
             "frame_height",
             "prompt",
+            "normal_activity",
             "max_pixels",
             "timeout_sec",
             "enable_thinking",
@@ -341,6 +370,7 @@ const CFG_KEYS: &[(&str, &[&str])] = &[
             "fmin",
             "hop_length",
             "hop_sec",
+            "ignore",
             "input_type",
             "labels",
             "mel_log10",
@@ -490,6 +520,7 @@ const CFG_KEYS: &[(&str, &[&str])] = &[
             "frame_height",
             "stream_filter",
             "output_stream_id",
+            "output_audio",
         ],
     ),
     ("hello", &[]),
@@ -645,6 +676,11 @@ fn validate_node(node: &Value) -> Result<(), String> {
                     "`{kind}` cfg may not contain `{key}`: the server sets it"
                 ));
             }
+            if KEY_SOURCES.contains(&(kind, key.as_str())) {
+                return Err(format!(
+                    "`{kind}` cfg may not contain `{key}`: give the key itself, as `api_key`"
+                ));
+            }
             if (kind, key.as_str()) == LPR_LOG && !value.is_boolean() {
                 return Err(format!(
                     "`{kind}` `{key}` must be true or false: the server chooses the folder"
@@ -741,6 +777,8 @@ mod tests {
         let actual: BTreeSet<&str> = cmake
             .lines()
             .filter_map(|l| l.trim().strip_prefix("zm_add_plugin(")?.strip_suffix(')'))
+            // What follows the name is about the build.
+            .filter_map(|l| l.split_whitespace().next())
             .collect();
         assert_eq!(
             zmnext_plugin_kinds(),
@@ -895,6 +933,29 @@ mod tests {
         }
     }
 
+    /// A file or a variable of the server's would be sent to whichever address
+    /// the same graph names.
+    #[test]
+    fn a_vision_key_is_given_and_never_looked_up_on_the_server() {
+        for kind in ["describe_vlm", "llm_event_review"] {
+            assert_eq!(
+                one(json!({ "kind": kind, "cfg": { "provider": "openai", "api_key": "sk" } })),
+                Ok(())
+            );
+            for key in ["api_key_file", "api_key_env"] {
+                for cfg_key in ["cfg", "config"] {
+                    let node = json!({ "kind": kind, cfg_key: { key: "x" } });
+                    let err = one(node.clone()).unwrap_err();
+                    assert!(err.contains(key) && err.contains("`api_key`"), "{err}");
+                    let mut old = json!({ "plugins": [node] });
+                    prepare_stored(&mut old);
+                    assert_eq!(old["plugins"][0]["cfg"], json!({}));
+                }
+                assert!(!may_set(kind, key));
+            }
+        }
+    }
+
     /// Whether to log number plates is the graph's choice, where isn't.
     #[test]
     fn the_plate_log_is_a_switch() {
@@ -999,6 +1060,33 @@ mod tests {
         assert_eq!(validate_graph(&old), Ok(()));
     }
 
+    /// What zm-next gained with its detectors, sound models and vision providers.
+    #[test]
+    fn accepts_the_settings_of_zm_nexts_new_models() {
+        for (kind, cfg) in [
+            ("decode_detect", json!({ "model_format": "yolox" })),
+            ("detect_onnx", json!({ "model_format": "d_fine" })),
+            (
+                "audio_detect",
+                json!({ "input_type": "ced", "window_sec": 2, "hop_sec": 1 }),
+            ),
+            (
+                "describe_vlm",
+                json!({ "provider": "openrouter", "allow_data_collection": false }),
+            ),
+            (
+                "llm_event_review",
+                json!({ "normal_activity": "The dog.", "allow_data_collection": true }),
+            ),
+            (
+                "analytics_rules",
+                json!({ "rules": [ { "type": "sound", "sounds": ["Glass"], "seconds": 5 } ] }),
+            ),
+        ] {
+            assert_eq!(one(json!({ "kind": kind, "cfg": cfg })), Ok(()), "{kind}");
+        }
+    }
+
     /// The lists have to agree on every plugin, and nothing the server sets may
     /// be let in by the allowlist.
     #[test]
@@ -1006,7 +1094,7 @@ mod tests {
         let listed: BTreeSet<&str> = CFG_KEYS.iter().map(|(k, _)| *k).collect();
         assert_eq!(listed, KNOWN_KINDS.iter().copied().collect());
         assert_eq!(listed.len(), CFG_KEYS.len(), "a kind is listed twice");
-        for (kind, key) in SERVER_PATH_KEYS {
+        for (kind, key) in SERVER_PATH_KEYS.iter().chain(KEY_SOURCES) {
             assert!(!known_cfg_key(kind, key), "{kind}.{key}");
         }
         for (kind, keys) in CFG_KEYS {
@@ -1055,6 +1143,7 @@ mod tests {
                 .keys()
                 .map(String::as_str)
                 .filter(|k| !SERVER_PATH_KEYS.contains(&(kind, k)))
+                .filter(|k| !KEY_SOURCES.contains(&(kind, k)))
                 .filter(|k| !matches!(*k, "infer_endpoint" | "gpu_id"))
                 .collect();
             assert_eq!(theirs, keys.iter().copied().collect(), "{kind}");

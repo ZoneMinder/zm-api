@@ -14155,7 +14155,7 @@
         "tags": [
           "Monitors"
         ],
-        "description": "Replace the monitor's processing graph. A setting that takes a model (`model_path` and the like) names an enabled one from `/ai/models`, as `{\"$model\": \"<name>\"}`; a file path is refused. Leave `model_path` out of an object detector to use the server's configured model. The error for an unknown name lists the models there are.",
+        "description": "Replace the monitor's processing graph. A setting that takes a model (`model_path` and the like) names one from `/zmnext/models` or an enabled one from `/ai/models`, as `{\"$model\": \"<name>\"}`; a file path is refused. Leave `model_path` out of an object detector to use the server's configured model. The error for an unknown name lists the models there are.",
         "operationId": "put_monitor_pipeline",
         "parameters": [
           {
@@ -24977,7 +24977,7 @@
         "tags": [
           "Monitors"
         ],
-        "description": "The models a zm-next detector on this server can use: the enabled ones in the registry whose file is in the models directory, and the one in the server's configuration.",
+        "description": "The models a zm-next detector on this server can use: the enabled ones in the registry whose file is in the models directory, the detectors zm-next's download script put there, and the server's default. `no_model` says how to get one when there is none.",
         "operationId": "list_zmnext_models",
         "responses": {
           "200": {
@@ -31998,7 +31998,7 @@
               "null"
             ],
             "format": "double",
-            "description": "0 to 1."
+            "description": "0 to 1. A model brings the one that suits it."
           },
           "hw": {
             "type": [
@@ -32022,6 +32022,13 @@
             ],
             "format": "double",
             "description": "0: every picture."
+          },
+          "model_format": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How zm-next reads the model's results. The model's file says, so leave it\nout unless zm-next can't tell."
           },
           "model_path": {
             "type": [
@@ -35250,6 +35257,17 @@
             "format": "int32",
             "minimum": 0
           },
+          "no_model": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/NoModel",
+                "description": "Set when `graph` detects with the server's default model and that isn't\ninstalled."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "stored": {
             "type": "boolean",
             "description": "`false`: nothing is stored for this monitor, and `graph` is what zm-api\nmakes from its settings. Its zones are added when the worker starts."
@@ -36400,6 +36418,25 @@
         "type": "string",
         "description": "Local wall-clock time with no offset, as stored by ZoneMinder",
         "example": "2025-04-24T12:34:56"
+      },
+      "NoModel": {
+        "type": "object",
+        "description": "Why detectors that name no model find nothing, and what to do about it.",
+        "required": [
+          "message"
+        ],
+        "properties": {
+          "command": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The command that fetches a model, to run on the server. `null` where the\ninstalled zm-next can't use one it fetches."
+          },
+          "message": {
+            "type": "string"
+          }
+        }
       },
       "NotificationResponse": {
         "type": "object",
@@ -45815,7 +45852,8 @@
         "type": "object",
         "description": "A detection model on this server.",
         "required": [
-          "name"
+          "name",
+          "settings"
         ],
         "properties": {
           "class_names": {
@@ -45837,9 +45875,20 @@
             "description": "Side of the square picture it takes, or `null` when it takes any size or\ndoesn't say.",
             "minimum": 0
           },
+          "license": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "An SPDX name such as `Apache-2.0`, or `null` when unknown. Ask a person\nwho picks an `AGPL-3.0` model whether they can keep to it."
+          },
           "name": {
             "type": "string",
             "description": "What to call it, in detector settings and in a pipeline's\n`{\"$model\": \"<name>\"}`."
+          },
+          "settings": {
+            "type": "object",
+            "description": "The settings a stage gets with this model unless it is given others."
           },
           "size": {
             "type": [
@@ -45855,14 +45904,30 @@
       "ZmNextModelsResponse": {
         "type": "object",
         "required": [
-          "models"
+          "models",
+          "default"
         ],
         "properties": {
+          "default": {
+            "type": "string",
+            "description": "The name of the model a detector gets when it isn't given one. It isn't\nin `models` when its file is missing."
+          },
           "models": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/ZmNextModel"
             }
+          },
+          "no_model": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/NoModel",
+                "description": "Set when the default model isn't installed."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -45917,7 +45982,8 @@
           "monitor_id",
           "use_zmnext",
           "available",
-          "supervised"
+          "supervised",
+          "problems"
         ],
         "properties": {
           "available": {
@@ -45939,6 +46005,13 @@
             "type": "integer",
             "format": "int32",
             "minimum": 0
+          },
+          "problems": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "What the monitor does without and what to do about it, in words for the\noperator. Empty when nothing is wrong."
           },
           "supervised": {
             "type": "boolean",

@@ -129,7 +129,8 @@ pub async fn list_zmnext_plugins(
     get,
     path = "/api/v3/zmnext/models",
     description = "The models a zm-next detector on this server can use: the enabled ones in the \
-        registry whose file is in the models directory, and the one in the server's configuration.",
+        registry whose file is in the models directory, the detectors zm-next's download script put \
+        there, and the server's default. `no_model` says how to get one when there is none.",
     responses(
         (status = 200, description = "The models, by name", body = ZmNextModelsResponse),
         (status = 401, description = "Unauthorized", body = AppResponseError),

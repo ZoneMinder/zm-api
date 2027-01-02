@@ -660,6 +660,52 @@ async fn a_worker_zm_infer_keeps_failing_gets_its_own_model() {
     rig.finish().await;
 }
 
+/// A GPU that opens and then can't be used would leave the camera with no
+/// detection. The processor takes over, and the monitor's status says why.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn a_camera_the_gpu_fails_is_watched_on_the_processor() {
+    use zm_api::service::zmnext::gpu_fallback::Watch;
+    let rig = Rig::new("worker_no_gpu", |c| c.pipeline.detect_hw = "cuda".into()).await;
+    rig.enable().await;
+    detector(&rig.pipeline(0).await);
+    let socket = FakeSocket::open(&rig);
+    rig.router().keep_events_for(&[rig.monitor]).await;
+    rig.worker_says(|_| true).await;
+    let watch = Watch::new(rig.manager.clone(), rig.router().clone());
+    watch.check().await;
+    assert!(given(rig.dir.path(), 1).is_none(), "nothing is wrong yet");
+
+    let failed = degraded("decode_detect", "the decoder did not start");
+    socket.events.send(failed).unwrap();
+    rig.worker_says(|w| w.degraded.contains_key("decode_detect"))
+        .await;
+    watch.check().await;
+    let software = rig.pipeline(1).await;
+    let gate = &software["plugins"][0]["children"][0]["children"][0];
+    assert_eq!(gate["children"][0]["kind"], "detect_onnx", "{software}");
+    assert_eq!(gate["children"][0]["cfg"]["ep"], "cpu");
+    let monitor = format!("/monitors/{}", rig.monitor);
+    let status = rig
+        .send(Method::GET, &format!("{monitor}/zmnext"), json!({}))
+        .await;
+    let said = status["problems"][0].as_str().unwrap();
+    assert!(
+        said.contains("detect_hw") && said.contains("did not start"),
+        "{said}"
+    );
+    let settings = rig
+        .send(Method::GET, &format!("{monitor}/detection"), json!({}))
+        .await;
+    assert!(settings["effective"].get("hw").is_none(), "{settings}");
+
+    // The status it left behind is no reason to restart it again.
+    watch.check().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(given(rig.dir.path(), 2).is_none());
+    rig.finish().await;
+}
+
 /// An editor starts from the graph the API gives and saves it back. The worker
 /// then runs what it ran before.
 #[tokio::test]
@@ -813,9 +859,12 @@ fn camera_lost() -> Vec<u8> {
 
 /// worker_degraded, as a worker says it when `zm-infer` doesn't answer.
 fn no_detections() -> Vec<u8> {
-    let detail = json!({"type": "worker_degraded", "component": "zm-infer",
-                        "effect": "detections_dropped", "degraded": true,
-                        "reason": "connect failed"})
+    degraded("zm-infer", "connect failed")
+}
+
+fn degraded(component: &str, reason: &str) -> Vec<u8> {
+    let detail = json!({"type": "worker_degraded", "component": component,
+                        "effect": "detections_dropped", "degraded": true, "reason": reason})
     .to_string();
     let mut p = 0x0403u16.to_le_bytes().to_vec();
     p.push(0x10);
@@ -1133,6 +1182,14 @@ fn install_plugins(rig: &Rig) {
             "zones": {"type": "array", "x-server": true}}}),
     );
     put(
+        "detect_onnx",
+        json!({"type": "object", "additionalProperties": false, "properties": {
+            "model_path": {"type": "string"}, "input_size": {"type": "integer"},
+            "conf_threshold": {"type": "number"}, "class_filter": {"type": "array"},
+            "ep": {"type": "string"}, "frame_width": {"type": "integer"},
+            "frame_height": {"type": "integer"}}}),
+    );
+    put(
         "store",
         json!({"x-ui": {"group": "record"}, "properties": {}}),
     );
@@ -1145,9 +1202,48 @@ fn install_plugins(rig: &Rig) {
     put("hello", json!({"properties": {}}));
     std::fs::write(
         plugins.join("manifest.json"),
-        r#"{"version": "0.3.0", "plugins": [{"kind": "hello"}, {"kind": "decode_detect"}, {"kind": "lpr"}, {"kind": "store"}]}"#,
+        r#"{"version": "0.3.0", "plugins": [{"kind": "hello"}, {"kind": "decode_detect"}, {"kind": "detect_onnx"}, {"kind": "lpr"}, {"kind": "store"}]}"#,
     )
     .unwrap();
+}
+
+/// Give an installed plugin's schema another setting.
+fn add_setting(rig: &Rig, kind: &str, key: &str, rules: Value) {
+    let file = format!("plugins/{kind}/{kind}.schema.json");
+    let file = rig.dir.path().join(file);
+    let mut schema: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    schema["properties"][key] = rules;
+    std::fs::write(file, schema.to_string()).unwrap();
+}
+
+/// The parts of a D-FINE file that tell what it is: its inputs and outputs.
+fn d_fine() -> Vec<u8> {
+    fn msg(number: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![number << 3 | 2];
+        // A length of one or two bytes.
+        match body.len() {
+            n @ 0..=127 => out.push(n as u8),
+            n => out.extend([(n % 128) as u8 | 128, (n / 128) as u8]),
+        }
+        out.extend(body);
+        out
+    }
+    let port = |field: u8, name: &str, kind: u8, dims: &[u16]| {
+        let dims = dims
+            .iter()
+            .flat_map(|n| msg(1, &[8, (n % 128) as u8 | 128, (n / 128) as u8]));
+        let shape = msg(2, &dims.collect::<Vec<u8>>());
+        let tensor = msg(1, &[vec![8, kind], shape].concat());
+        msg(field, &[msg(1, name.as_bytes()), msg(2, &tensor)].concat())
+    };
+    let graph = [
+        port(11, "images", 1, &[1, 3, 640, 640]),
+        port(11, "orig_target_sizes", 7, &[1, 2]),
+        port(12, "labels", 7, &[1, 300]),
+        port(12, "boxes", 1, &[1, 300, 4]),
+        port(12, "scores", 1, &[1, 300]),
+    ];
+    msg(7, &graph.concat())
 }
 
 async fn put_detection(rig: &Rig, settings: Value) -> (StatusCode, Value) {
@@ -1484,7 +1580,10 @@ async fn detection_settings_follow_the_shape_of_the_pipeline() {
 
     rig.add_zone("Privacy", "0,0 50,0 50,50 0,50").await;
     let masked = rig.pipeline(3).await;
-    let detect = &masked["plugins"][0]["children"][0]["children"][0]["children"][0];
+    let gate = &masked["plugins"][0]["children"][0]["children"][0]["children"][0];
+    assert_eq!(gate["kind"], "motion_gate", "{masked}");
+    assert_eq!(gate["cfg"]["gate"], true);
+    let detect = &gate["children"][0];
     assert_eq!(detect["kind"], "detect_onnx", "{masked}");
     assert_eq!(detect["cfg"]["conf_threshold"], 0.6);
     for key in ["roi_motion", "hw", "stream_filter"] {
@@ -1493,12 +1592,105 @@ async fn detection_settings_follow_the_shape_of_the_pipeline() {
     let body = rig
         .send(Method::GET, &format!("{monitor}/detection"), json!({}))
         .await;
-    assert!(body["effective"].get("roi_motion").is_none(), "{body}");
+    assert_eq!(body["effective"]["roi_motion"], true, "the gate: {body}");
     assert_eq!(
         body["applies"],
-        json!(["model_path", "input_size", "conf_threshold", "class_filter"])
+        json!([
+            "model_path",
+            "input_size",
+            "conf_threshold",
+            "class_filter",
+            "roi_motion"
+        ])
     );
+    let settings = json!({"roi_motion": false, "conf_threshold": 0.6});
+    let (status, body) = put_detection(&rig, settings).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let open = rig.pipeline(4).await;
+    let gate = &open["plugins"][0]["children"][0]["children"][0]["children"][0];
+    assert_eq!(gate["cfg"]["gate"], false, "looks at every picture");
+    for key in ["zones", "max_fps", "still_after", "low_priority"] {
+        assert!(gate["children"][0]["cfg"].get(key).is_none(), "{gate}");
+    }
+
+    // A zm-next that has them gets them.
+    for key in ["zones", "max_fps", "still_after", "low_priority"] {
+        add_setting(&rig, "detect_onnx", key, json!({}));
+    }
+    let limit = json!({ "analysis_fps_limit": 3.0 });
+    rig.send(Method::PATCH, &monitor, limit).await;
+    rig.add_zone("Active", "0,0 50,0 50,50 0,50").await;
+    let limited = rig.pipeline(6).await;
+    let gate = &limited["plugins"][0]["children"][0]["children"][0]["children"][0];
+    let cfg = &gate["children"][0]["cfg"];
+    assert_eq!(cfg["max_fps"], 3.0);
+    assert_eq!(cfg["still_after"], 30);
+    assert_eq!(cfg["low_priority"], true);
+    assert!(!cfg["zones"].as_array().unwrap().is_empty(), "{cfg}");
     forget_detection(&rig).await;
+    rig.finish().await;
+}
+
+/// zm-next gets the camera's own picture, whatever way the monitor turns it, so
+/// it needs the zones as they lie there. A privacy zone nobody can place keeps
+/// the recorder and the detector away.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn a_turned_monitors_zones_lie_on_the_cameras_picture() {
+    use zm_api::entity::{sea_orm_active_enums::Orientation, zones};
+    let rig = Rig::new("worker_turned", |_| {}).await;
+    let turned = monitors::ActiveModel {
+        id: Set(rig.monitor),
+        orientation: Set(Orientation::Rotate90),
+        ..Default::default()
+    };
+    turned.update(&rig.db).await.unwrap();
+    rig.add_zone("Active", "70.00,0.00 100.00,0.00 100.00,20.00 70.00,20.00")
+        .await;
+    rig.enable().await;
+    // Its top right corner is the camera's top left.
+    let plain = rig.pipeline(0).await;
+    let zones = detector(&plain)["cfg"]["zones"].as_array().unwrap();
+    let mine = zones.iter().find(|z| z["name"] == "Active").unwrap();
+    let on_camera = json!([[0, 30], [0, 0], [20, 0], [20, 30]]);
+    assert_eq!(mine["points"], on_camera);
+
+    let id = rig
+        .add_zone("Privacy", "70.00,0.00 100.00,0.00 100.00,20.00 70.00,20.00")
+        .await;
+    let masked = rig.pipeline(1).await;
+    let branches = masked["plugins"][0]["children"].as_array().unwrap();
+    assert_eq!(branches.len(), 2, "{masked}");
+    for branch in branches {
+        let mask = &branch["children"][0];
+        assert_eq!(mask["kind"], "privacy_mask");
+        assert_eq!(mask["cfg"]["regions"], json!([on_camera]));
+    }
+    let status = format!("/monitors/{}/zmnext", rig.monitor);
+    let ask = || rig.send(Method::GET, &status, json!({}));
+    assert_eq!(ask().await["problems"], json!([]));
+
+    // Pixels, from a ZoneMinder before 1.37, of a picture of unknown size.
+    let pixels = zones::ActiveModel {
+        id: Set(id as u32),
+        units: Set(zm_api::entity::sea_orm_active_enums::Units::Pixels),
+        coords: Set("350,0 499,0 499,200 350,200".into()),
+        ..Default::default()
+    };
+    pixels.update(&rig.db).await.unwrap();
+    let unsized_ = monitors::ActiveModel {
+        id: Set(rig.monitor),
+        width: Set(0),
+        height: Set(0),
+        ..Default::default()
+    };
+    unsized_.update(&rig.db).await.unwrap();
+    rig.manager.restart_monitor(rig.monitor).await.unwrap();
+    let blind = rig.pipeline(2).await;
+    assert_eq!(blind["plugins"][0]["children"], json!([]), "{blind}");
+    let problems = ask().await["problems"].clone();
+    let said = problems[0].as_str().unwrap();
+    assert!(said.contains("width and height"), "{said}");
     rig.finish().await;
 }
 
@@ -1541,8 +1733,11 @@ async fn the_installed_plugins_and_models_are_listed() {
     let find = |n: &str| list.iter().find(|m| m["name"] == n);
     assert_eq!(
         find(&name).unwrap(),
-        &json!({"name": name, "size": 5, "input_size": null, "class_names": null})
+        &json!({"name": name, "size": 5, "input_size": null, "class_names": null,
+                "license": null, "settings": {}})
     );
+    assert_eq!(body["default"], "default.onnx");
+    assert_eq!(body["no_model"], Value::Null);
     assert!(
         find("default.onnx").is_some() && find(&bad).is_none(),
         "{body}"
@@ -1571,5 +1766,123 @@ async fn the_installed_plugins_and_models_are_listed() {
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
     }
     forget_detection(&rig).await;
+    rig.finish().await;
+}
+
+/// A model's threshold, size and format follow from its file. A stored graph
+/// that names one gets them too, and keeps what a person chose.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn a_model_brings_its_settings_to_the_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let default = dir.path().canonicalize().unwrap().join("d_fine_s.onnx");
+    std::fs::write(&default, d_fine()).unwrap();
+    let rig = Rig::new("worker_presets", move |c| c.pipeline.model_path = default).await;
+    install_plugins(&rig);
+    add_setting(
+        &rig,
+        "decode_detect",
+        "model_format",
+        json!({"type": "string"}),
+    );
+
+    let body = rig.send(Method::GET, "/zmnext/models", json!({})).await;
+    let model = &body["models"].as_array().unwrap().last().unwrap();
+    assert_eq!(model["name"], "d_fine_s.onnx");
+    assert_eq!(model["license"], "Apache-2.0");
+    assert_eq!(model["class_names"][0], "person");
+    let brings = json!({"input_size": 640, "conf_threshold": 0.5, "model_format": "d_fine"});
+    assert_eq!(model["settings"], brings);
+
+    let threshold_and_format = |p: &Value| {
+        let cfg = &detector(p)["cfg"];
+        json!([cfg["conf_threshold"], cfg["model_format"]])
+    };
+    rig.enable().await;
+    let first = rig.pipeline(0).await;
+    assert_eq!(threshold_and_format(&first), json!([0.5, "d_fine"]));
+
+    let path = format!("/monitors/{}/pipeline", rig.monitor);
+    let graph = |cfg: Value| json!({"plugins": [{"kind": "decode_detect", "cfg": cfg}]});
+    // Read and saved again. The server's model may be another one later, so the
+    // graph has nothing of today's in it.
+    let given = rig.send(Method::GET, &path, json!({})).await["graph"].clone();
+    for key in brings.as_object().unwrap().keys() {
+        assert!(given["plugins"][0]["cfg"].get(key).is_none(), "{given}");
+    }
+    let saved = rig.send(Method::PUT, &path, given.clone()).await;
+    assert_eq!(saved["graph"], given, "stored as it was given");
+    let second = rig.pipeline(1).await;
+    assert_eq!(threshold_and_format(&second), json!([0.5, "d_fine"]));
+    rig.send(Method::PUT, &path, graph(json!({"conf_threshold": 0.25})))
+        .await;
+    let third = rig.pipeline(2).await;
+    assert_eq!(threshold_and_format(&third), json!([0.25, "d_fine"]));
+    rig.finish().await;
+}
+
+/// An older zm-next reads YOLO26 only, and has no `model_format` to be sent.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn an_older_zm_next_is_not_sent_what_it_lacks() {
+    let dir = tempfile::tempdir().unwrap();
+    let models = dir.path().canonicalize().unwrap();
+    std::fs::write(models.join("d_fine_s.onnx"), d_fine()).unwrap();
+    let default = models.join("yolo26n.onnx");
+    let rig = Rig::new("worker_older", move |c| c.pipeline.model_path = default).await;
+    install_plugins(&rig);
+    let name = common::fixtures::unique_name("dfine");
+    let _model = register_model(&rig, &name, "d_fine_s.onnx").await;
+
+    let (status, body) = put_detection(&rig, json!({ "model_path": name })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.to_string().contains("YOLO26"), "{body}");
+
+    let path = format!("/monitors/{}/pipeline", rig.monitor);
+    let graph = json!({"plugins": [
+        {"kind": "decode_detect", "cfg": {"model_path": {"$model": name}}}]});
+    let check = format!("{path}/validate");
+    let check = rig.send(Method::POST, &check, graph.clone()).await;
+    assert_eq!(check["errors"][0]["path"], "plugins[0].cfg.model_path");
+
+    // Saved while a newer one was installed.
+    let plugins = rig.dir.path().join("plugins");
+    let aside = rig.dir.path().join("aside");
+    std::fs::rename(&plugins, &aside).unwrap();
+    rig.send(Method::PUT, &path, graph).await;
+    std::fs::rename(&aside, &plugins).unwrap();
+    rig.enable().await;
+    let cfg = detector(&rig.pipeline(0).await)["cfg"].clone();
+    assert_eq!(cfg["conf_threshold"], 0.5);
+    assert!(cfg.get("model_format").is_none(), "{cfg}");
+    let now = rig.send(Method::GET, &path, json!({})).await;
+    assert_eq!(now["warnings"][0]["path"], "plugins[0].cfg.model_path");
+    rig.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn a_server_without_a_model_says_how_to_get_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("d_fine_s.onnx");
+    let rig = Rig::new("worker_no_model", move |c| c.pipeline.model_path = missing).await;
+    install_plugins(&rig);
+    add_setting(
+        &rig,
+        "decode_detect",
+        "model_format",
+        json!({"type": "string"}),
+    );
+    let list = rig.send(Method::GET, "/zmnext/models", json!({})).await;
+    let command = list["no_model"]["command"].as_str().unwrap();
+    assert!(command.ends_with(" d_fine_s"), "{command}");
+    assert!(!list.to_string().contains(dir.path().to_str().unwrap()));
+    // And to whoever switches a monitor over.
+    let enabled = rig.enable().await;
+    assert_eq!(enabled["no_model"], list["no_model"]);
+    std::fs::write(dir.path().join("d_fine_s.onnx"), d_fine()).unwrap();
+    let path = format!("/monitors/{}/pipeline", rig.monitor);
+    let now = rig.send(Method::GET, &path, json!({})).await;
+    assert!(now.get("no_model").is_none(), "{now}");
     rig.finish().await;
 }

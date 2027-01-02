@@ -80,6 +80,20 @@ pub fn schemas(worker: &Path) -> BTreeMap<String, Value> {
         .collect()
 }
 
+/// The hardware `worker` was built to detect with, as it says itself. `None` for
+/// one that can't be asked: before 0.2.0 it had to run for that.
+pub async fn backends(worker: &Path) -> Option<Vec<String>> {
+    let ask = tokio::process::Command::new(worker)
+        .arg("--catalog")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let said = tokio::time::timeout(std::time::Duration::from_secs(10), ask);
+    let output = said.await.ok()?.ok().filter(|o| o.status.success())?;
+    let catalog: Value = serde_json::from_slice(&output.stdout).ok()?;
+    serde_json::from_value(catalog.pointer("/hw/backends")?.clone()).ok()
+}
+
 /// Leave out of the `decode_detect` schema's hardware choices the ones this
 /// server can't use: zm-next's schema lists every one it knows, and a detector
 /// given another runs without detecting anything. `built_for` is what a worker
@@ -124,6 +138,29 @@ pub fn version(worker: &Path) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_worker_says_what_it_was_built_for() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let worker = dir.path().join("zm-core");
+        assert_eq!(backends(&worker).await, None, "not there");
+        for (script, said) in [
+            (
+                r#"[ "$1" = --catalog ] && echo '{"hw": {"backends": ["cuda"]}}'"#,
+                Some(vec!["cuda".to_string()]),
+            ),
+            (r#"echo '{"hw": {"backends": []}}'"#, Some(vec![])),
+            ("echo 'unknown argument' >&2; exit 64", None),
+        ] {
+            let other = dir.path().join("next");
+            std::fs::write(&other, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::rename(&other, &worker).unwrap();
+            assert_eq!(backends(&worker).await, said, "{script}");
+        }
+    }
 
     #[test]
     fn hardware_choices_are_the_ones_this_server_can_use() {

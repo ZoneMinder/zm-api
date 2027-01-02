@@ -19,7 +19,7 @@ mod zm_1_39_13;
 mod zm_1_39_14;
 mod zm_1_39_15;
 mod zm_1_39_16;
-mod zm_1_39_17;
+pub(crate) mod zm_1_39_17;
 mod zm_1_39_18;
 mod zm_1_39_19;
 mod zm_1_39_2;

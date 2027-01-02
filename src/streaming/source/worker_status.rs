@@ -107,6 +107,9 @@ pub struct WorkerStatus {
     pub streams: BTreeMap<u32, StreamHealth>,
     /// Component → effect, for each dependency the worker reports as down.
     pub degraded: BTreeMap<String, String>,
+    /// Component → reason, for those in `degraded` that gave one.
+    #[serde(skip)]
+    pub reasons: BTreeMap<String, String>,
     /// The last alarm state it reported on this connection. Read it with
     /// [`Self::alarm`].
     #[serde(skip)]
@@ -146,6 +149,7 @@ impl WorkerStatus {
     pub fn apply_hello(&mut self, monitor_id: u32, hello: &WorkerHello) -> StatusChange {
         self.streams.clear();
         self.degraded.clear();
+        self.reasons.clear();
         self.last_alarm = None;
         self.rates = WorkerRates::default();
         if !hello.state.is_empty() {
@@ -242,9 +246,14 @@ impl WorkerStatus {
             }
             EVENT_WORKER_DEGRADED => {
                 let component = str_field(&detail, "component").unwrap_or_else(|| "unknown".into());
+                // A component that recovered says `degraded: false`, or no effect.
+                let recovered = detail.get("degraded") == Some(&Value::Bool(false));
+                self.reasons.remove(&component);
                 match str_field(&detail, "effect") {
-                    // An empty effect means the component recovered.
-                    Some(effect) if !effect.is_empty() => {
+                    Some(effect) if !effect.is_empty() && !recovered => {
+                        if let Some(why) = str_field(&detail, "reason") {
+                            self.reasons.insert(component.clone(), why);
+                        }
                         self.degraded.insert(component, effect);
                     }
                     _ => {
@@ -480,6 +489,24 @@ mod tests {
         // From here on a failure is the new capture's.
         s.apply(1, &failed(0));
         assert!(!s.is_capturing());
+    }
+
+    /// zm-next's detectors name the same effect when they work again.
+    #[test]
+    fn a_component_that_works_again_is_no_longer_degraded() {
+        let says = |degraded: bool, reason: &str| {
+            detail_event(
+                EVENT_WORKER_DEGRADED,
+                json!({"component": "decode_detect", "effect": "detections_dropped",
+                       "degraded": degraded, "reason": reason}),
+            )
+        };
+        let mut s = WorkerStatus::default();
+        s.apply(1, &says(true, "the decoder did not start"));
+        assert_eq!(s.degraded["decode_detect"], "detections_dropped");
+        assert_eq!(s.reasons["decode_detect"], "the decoder did not start");
+        s.apply(1, &says(false, "working again"));
+        assert!(s.degraded.is_empty() && s.reasons.is_empty());
     }
 
     #[test]

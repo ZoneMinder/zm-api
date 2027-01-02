@@ -238,11 +238,23 @@ async fn ingest_review_assets_persists_and_reconciles() {
     .unwrap();
 
     // Second manifest for the SAME clip token now carries the assigned event id.
+    // The outlines of a minute with a few cars in it take 150 KB. The socket cuts
+    // them at 64 KB, and zm-next has the whole manifest beside the clip.
     let assigned = 990_802_u64;
+    let mut busy: serde_json::Value =
+        serde_json::from_str(&manifest_json(monitor_id, assigned, &clip_token)).unwrap();
+    busy["tubes"][0]["samples"][0]["mask"] =
+        serde_json::json!({"format": "alpha", "w": 8, "h": 8, "data": "A".repeat(150_000)});
+    let event_dir = tempfile::tempdir().unwrap();
+    let assets = event_dir.path().join("synopsis");
+    busy["clip_path"] = serde_json::json!(event_dir.path().join("video.mp4"));
+    let whole = busy.to_string();
+    std::fs::create_dir(&assets).unwrap();
+    std::fs::write(assets.join("manifest.json"), &whole).unwrap();
     let ev2 = MonitorEvent {
         code: EVENT_REVIEW_ASSETS,
         wall_clock_us: Some(1_782_129_186_000_000),
-        json_detail: Some(manifest_json(monitor_id, assigned, &clip_token)),
+        json_detail: Some(whole[..0xffff].to_string()),
         ..Default::default()
     };
     tx.send(MonitorEventEnvelope {
@@ -270,7 +282,8 @@ async fn ingest_review_assets_persists_and_reconciles() {
     assert_eq!(row.status, SynopsisStatus::Pending);
     assert_eq!(row.tube_count, 1);
     assert_eq!(row.source_w, 32);
-    assert_eq!(row.asset_dir, "/nonexistent/clip/synopsis");
+    assert_eq!(row.asset_dir, assets.to_string_lossy());
+    assert_eq!(row.manifest_json, whole);
 }
 
 // ---------------------------------------------------------------------------

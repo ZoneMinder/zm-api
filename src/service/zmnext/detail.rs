@@ -83,6 +83,10 @@ pub struct DetectionDetail {
     /// A `motion` event's regions, each `[x, y, w, h]`.
     #[serde(default)]
     pub regions: Vec<[f32; 4]>,
+    /// How much of the picture changed. Only `motion_gate` sends this, for each
+    /// picture it lets through to the detector.
+    #[serde(default)]
+    pub changed: Option<u64>,
 }
 
 impl DetectionDetail {
@@ -95,10 +99,20 @@ impl DetectionDetail {
         self.objects.iter().filter(|o| !o.still)
     }
 
-    /// Whether every object in it is still. zm-next raises no alarm and starts
-    /// no recording for such a detection.
+    /// Whether it says only that something moved, not what.
+    pub fn only_movement(&self) -> bool {
+        self.kind.as_deref() == Some("motion") && self.objects.is_empty()
+    }
+
+    /// Whether it is no reason for an event: every object in it is still, for
+    /// which zm-next raises no alarm and starts no recording, or it is
+    /// `motion_gate` saying that the detector gets a picture to look at. Where
+    /// that is told to start a recording, the recording opens the event.
     pub fn nothing_moved(&self) -> bool {
-        !self.objects.is_empty() && self.active_objects().next().is_none()
+        match self.objects.is_empty() {
+            true => self.changed.is_some(),
+            false => self.active_objects().next().is_none(),
+        }
     }
 
     /// A short, human-readable cause string ("person, car") for the Event row,
@@ -442,8 +456,8 @@ pub struct TubeSample {
     pub pts_us: i64,
     #[serde(default)]
     pub wallclock_ms: i64,
-    /// `[x, y, w, h]` in source coords.
-    #[serde(default)]
+    /// `[x, y, w, h]` in source coords. zm-next sends fractions of a pixel.
+    #[serde(default, deserialize_with = "whole_pixels")]
     pub bbox: [i32; 4],
     /// Premultiplied-RGB cutout JPEG (background → black), relative to
     /// `path_base`.
@@ -456,6 +470,10 @@ pub struct TubeSample {
     /// Optional alpha-edge mask. Absent → use the premultiplied cutout as-is.
     #[serde(default)]
     pub mask: Option<Mask>,
+}
+
+fn whole_pixels<'de, D: serde::Deserializer<'de>>(from: D) -> Result<[i32; 4], D::Error> {
+    Ok(<[f64; 4]>::deserialize(from)?.map(|side| side.round() as i32))
 }
 
 /// A per-sample alpha mask.
@@ -500,6 +518,18 @@ pub enum Mask {
 impl TubeManifest {
     pub fn parse(json: &str) -> Result<Self, serde_json::Error> {
         serde_json::from_str(json)
+    }
+
+    /// Where zm-next also writes the manifest, read from the start of one that
+    /// the socket cut off. `clip_path` comes before the long part.
+    pub fn file_of_cut(json: &str) -> Option<PathBuf> {
+        let (_, rest) = json.split_once("\"clip_path\":")?;
+        let clip = serde_json::Deserializer::from_str(rest)
+            .into_iter::<String>()
+            .next()?
+            .ok()?;
+        let dir = Path::new(&clip).parent().filter(|dir| dir.is_absolute())?;
+        Some(dir.join("synopsis/manifest.json"))
     }
 
     /// True iff this is the expected discriminator.
@@ -599,6 +629,9 @@ mod tests {
         assert!(parse(r#"{"detections":[{"label":"car","still":true}]}"#).nothing_moved());
         // A motion event names no objects, but something moved.
         assert!(!parse(r#"{"type":"motion","regions":[[1,2,3,4]]}"#).nothing_moved());
+        assert!(!parse(r#"{"type":"motion","pixels":900}"#).nothing_moved());
+        // motion_gate's only says why the detector had a look.
+        assert!(parse(r#"{"type":"motion","changed":812}"#).nothing_moved());
     }
 
     #[test]
@@ -675,6 +708,27 @@ mod tests {
              ]}
         ]
     }"#;
+
+    #[test]
+    fn a_manifest_that_was_cut_off_names_its_file() {
+        let file = |json: &str| TubeManifest::file_of_cut(json);
+        let root = if cfg!(windows) { "C:/" } else { "/" };
+        let cut = r#"{"cause":"x","clip_path":"ROOTevents/1/7/7-video.mp4","tubes":[{"cl"#;
+        assert_eq!(
+            file(&cut.replace("ROOT", root)),
+            Some(format!("{root}events/1/7/synopsis/manifest.json").into())
+        );
+        assert_eq!(file(r#"{"clip_path":"7-video.mp4","tubes":[{"cl"#), None);
+        assert_eq!(file(r#"{"clip_path":"/events/1/7/7-vi"#), None);
+        assert_eq!(file("{"), None);
+    }
+
+    #[test]
+    fn a_box_with_fractions_of_a_pixel_is_rounded() {
+        let sent = SAMPLE_MANIFEST.replace("[840,120,96,220]", "[840.4,119.6,96,219.5]");
+        let manifest = TubeManifest::parse(&sent).unwrap();
+        assert_eq!(manifest.tubes[0].samples[0].bbox, [840, 120, 96, 220]);
+    }
 
     #[test]
     fn manifest_parses_fully() {

@@ -20,6 +20,11 @@ pub async fn is_enabled<C: ConnectionTrait>(db: &C, monitor_id: u32) -> bool {
     }
 }
 
+/// Whether any monitor is, or was, switched to zm-next.
+pub async fn ever_used<C: ConnectionTrait>(db: &C) -> Result<bool, DbErr> {
+    Ok(zmnext_monitor::Entity::find().one(db).await?.is_some())
+}
+
 /// Every monitor switched to zm-next.
 pub async fn enabled_ids<C: ConnectionTrait>(db: &C) -> Result<Vec<u32>, DbErr> {
     zmnext_monitor::Entity::find()

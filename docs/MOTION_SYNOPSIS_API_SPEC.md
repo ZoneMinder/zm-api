@@ -222,9 +222,9 @@ Extend `ZmNextConfig` / pipeline generation (`src/configure/zmnext.rs:28-80`) wi
 Built in `src/service/zmnext/pipeline.rs` (`synopsis_nodes`, `outline_objects`). Steps 1 to 3 need a
 model that finds outlines the way YOLO-seg does (a boxes output and a prototypes output), as the
 configured model or in the model registry. zm-api takes the first by name, and `detect_seg` then runs
-in place of `decode_detect`. Without such a model the camera keeps its detector and the synopsis has no
-objects. The same goes for a camera whose zones leave out part of the picture, because `detect_seg`
-knows no zones.
+in place of the detector, also on a server without a GPU. Without such a model the camera keeps its
+detector and the synopsis has no objects, and the log says so. The same goes for a camera whose zones
+leave out part of the picture where the installed `detect_seg` has no `zones` (before its 1.1.0).
 Non-synopsis cameras pay none of this. This policy lives in zm-api (the only DB reader), consistent
 with the split. Add a `[synopsis]` section to `settings/base.toml` (`enabled`, `encoder_backend`,
 `render_timeout_seconds`, `max_concurrent_renders`, `retention_days`, `cache_dir`) +

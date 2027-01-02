@@ -134,13 +134,9 @@ impl Drop for Run<'_> {
 /// `zm-redact`, from beside the zm-next worker, whose plugins it loads.
 fn binary(state: &AppState) -> PathBuf {
     let config = &state.config;
-    let worker = config
+    config
         .daemon
-        .resolve_worker_binary(&config.zmnext.worker.binary);
-    // A link on PATH points into the folder that has the rest.
-    worker
-        .canonicalize()
-        .unwrap_or(worker)
+        .resolve_worker_binary(&config.zmnext.worker.binary)
         .with_file_name("zm-redact")
 }
 
@@ -734,12 +730,12 @@ fn task(state: &AppState, input: &Path, dir: &Path) -> Value {
     // The configured size is for the worker's model.
     let size = onnx_info::read(model)
         .input_size
-        .unwrap_or(worker.detect_input_size);
-    let mut objects = json!({
-        "model_path": model,
-        "input_size": size,
-        "ep": worker.detect_hw,
-    });
+        .or(worker.detect_input_size);
+    let mut objects = pipeline::detector_hardware(worker);
+    objects["model_path"] = json!(model);
+    if let Some(size) = size {
+        objects["input_size"] = json!(size);
+    }
     if let Some(tiles) = cfg.tiles {
         objects["tiles"] = json!(tiles);
     }

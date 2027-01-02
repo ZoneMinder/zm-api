@@ -39,8 +39,9 @@ recognisable path forward.
 - **Motion synopsis has objects in it** when a model that finds outlines, such as
   YOLO-seg, is in the model registry. zm-next's `detect_seg` then takes the place
   of the detector on the monitors in `[synopsis] enabled_monitors`, and a tracker
-  follows it. It runs on the processor, and monitors whose zones leave out part of
-  the picture keep their detector.
+  follows it. It runs on the processor, so a server without a GPU has synopsis
+  too. Where the installed `detect_seg` has no zones, before its version 1.1.0,
+  monitors whose zones leave out part of the picture keep their detector.
 - **Cameras with the newer ONVIF media service (Media2, Profile T)** are read
   through it when you inspect or onboard them, so H.265 streams come with their
   encoding and size. Where a camera's Media2 fails, zm-api asks the older service
@@ -67,6 +68,19 @@ recognisable path forward.
   zm-next with `zm-redact`. A person must watch each copy before it leaves the
   building. See [Redacted copies](https://zoneminder.github.io/zm-api/guide/redaction.html).
 - Media jobs have `progress`, `result` and `expires_at`. Only redactions set them.
+- **D-FINE, RF-DETR and YOLOX detectors on zm-next**, all Apache-2.0. zm-api
+  recognises them by their files and gives each the picture size and confidence
+  that suit it. `GET /api/v3/zmnext/models` shows the licence and settings of each
+  model. When none is installed, it gives the command that fetches one.
+- The vision plugins take a `provider`. Their API keys are stored encrypted, and a
+  stored key never goes to another provider.
+- Detectors fetched with zm-next's script can be used without registering them.
+- **Detection on zm-next works on a server without a GPU.** zm-api finds out
+  whether zm-next can use one and otherwise detects on the processor. A camera
+  takes about one core while something moves and a tenth of one while nothing does.
+  A camera whose GPU fails goes to the processor too.
+- `GET /api/v3/monitors/{id}/zmnext` has `problems`: what the monitor does without,
+  and what to do about it.
 
 ### Changed
 - zm-next: every description of an event is kept, where a new one used to replace
@@ -76,6 +90,15 @@ recognisable path forward.
   by, as in "how many red cars", `count` is null and `approximate_count` has the
   number and the words it leaves out. The same goes for a count of objects while
   events it would cover are not in the index.
+- **New installs no longer default to YOLO26.** zm-api takes D-FINE S on a GPU and
+  YOLOX S on a processor when they are installed. An install that already uses
+  zm-next keeps its model.
+- A CED sound model listens to 2 seconds of sound every second. In a pipeline with
+  a `sound` rule, only the rules start a recording, no longer each sound.
+- A saved pipeline that reviews events with a provider and no address gets the
+  address an older zm-next used, a server on the same machine. Nothing goes to
+  OpenAI unless you say so.
+- An older zm-next is not sent settings it doesn't have.
 
 ### Fixed
 - A slow model server for event search held up the recordings of every camera.
@@ -93,6 +116,15 @@ recognisable path forward.
 - A generated answer no longer cites events that were not in the results.
 - A finished media job keeps its `started_at` on servers without zm-api's
   `media_jobs` table.
+- With zm-next's packages, zm-api took the worker for an old one, found no
+  detector and didn't share inference. It looked beside the link in `/usr/bin`.
+- Motion synopsis had nothing in it for real recordings. zm-next sends boxes with
+  fractions of a pixel, which zm-api refused, and the outlines of a minute of
+  traffic didn't fit in the message or in the database.
+- Monitors with privacy zones detected nothing on zm-next, and recorded nothing.
+  Their recordings have sound when `record_audio` is on and zm-next can add it.
+- Zones of a monitor with an Orientation were in the wrong place on zm-next.
+- `degraded` in a zm-next worker's status kept a detector that worked again.
 - A zm-api that starts no longer puts media jobs back in the queue that another
   server is still running.
 
