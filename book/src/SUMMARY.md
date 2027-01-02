@@ -28,6 +28,7 @@
 - [Live events](guide/live-events.md)
 - [Event search](guide/search.md)
 - [Plates, speeds, faces and reviews](guide/analysis-results.md)
+- [Redacted copies](guide/redaction.md)
 - [API reference](reference/api.md)
 
 # Reference

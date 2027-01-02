@@ -33,6 +33,7 @@ pub mod montage_layouts;
 pub mod notifications;
 pub mod object_types;
 pub mod ptz;
+pub mod redactions;
 pub mod reports;
 #[allow(clippy::module_inception)]
 mod request;

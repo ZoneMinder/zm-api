@@ -25,7 +25,7 @@ and tidies events.
   includes commands that arrive on `zmdc.sock`, as from `zmdc.pl` and the
   classic web interface in takeover mode
 - PTZ moves and presets. The stop that ends a move is left out
-- Deleting, archiving and exporting events, and downloading their video
+- Deleting, archiving, exporting and redacting events, and downloading their video
 - Making a link that opens a camera or a recording without an account
 - Events that [recording retention](retention.md) deleted, as one entry for each
   storage and pass

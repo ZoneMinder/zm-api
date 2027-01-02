@@ -53,6 +53,13 @@ recognisable path forward.
   [Plates, speeds, faces and reviews](https://zoneminder.github.io/zm-api/guide/analysis-results.html).
 - zm-next: plates, faces and speeds are deleted after 30 days, or with their
   event if that goes first. Set `zmnext.results.retention_days` to change it.
+- **Redacted copies of recordings.** `POST /api/v3/events/{id}/redactions` makes a
+  new video of an event with people, faces, plates or vehicles covered, for handing
+  to someone who asked for a copy. `POST /api/v3/events/{id}/redactions/preview`
+  numbers who is in it, so you can leave the person who asked visible. It needs a
+  zm-next with `zm-redact`. A person must watch each copy before it leaves the
+  building. See [Redacted copies](https://zoneminder.github.io/zm-api/guide/redaction.html).
+- Media jobs have `progress`, `result` and `expires_at`. Only redactions set them.
 
 ### Changed
 - zm-next: every description of an event is kept, where a new one used to replace
@@ -77,6 +84,10 @@ recognisable path forward.
 - An event that zm-next detected something in, but did not describe, could not be
   found.
 - A generated answer no longer cites events that were not in the results.
+- A finished media job keeps its `started_at` on servers without zm-api's
+  `media_jobs` table.
+- A zm-api that starts no longer puts media jobs back in the queue that another
+  server is still running.
 
 ### Upgrading
 - The audit log adds one table, `audit_log`, at the first start. Behind a proxy

@@ -1188,6 +1188,15 @@ fn privacy_regions(zones: &[ZoneSpec]) -> PrivacyMask {
     PrivacyMask { regions, percent }
 }
 
+/// The privacy zones in percent of the picture, for a copy of a recording.
+/// `None` when one of them can't be placed: the copy would show what it hides.
+pub fn privacy_percent(zones: &[zones::Model], width: u32, height: u32) -> Option<Vec<Value>> {
+    let specs = zone_specs_from_models(zones, width, height);
+    let wanted = specs.iter().filter(|z| z.zm_type == "Privacy").count();
+    let mask = privacy_regions(&specs);
+    (wanted == 0 || (mask.percent && mask.regions.len() == wanted)).then_some(mask.regions)
+}
+
 /// Build a `privacy_mask` node (PROCESS plugin on decoded frames) that blacks out
 /// the given regions, with `children` hung beneath it.
 fn build_privacy_mask_node(privacy: PrivacyMask, children: Vec<Value>) -> Value {
@@ -1560,6 +1569,23 @@ mod tests {
             unsized_mask.regions,
             vec![json!([[0, 0], [960, 0], [960, 540], [0, 540]])]
         );
+    }
+
+    #[test]
+    fn a_privacy_zone_that_cannot_be_placed_is_not_left_out() {
+        let pixels = zone_model(Units::Pixels, ZoneType::Privacy, "0,0 960,0 960,540 0,540");
+        let percent = zone_model(Units::Percent, ZoneType::Privacy, "50,50 100,50 100,100");
+        let broken = zone_model(Units::Percent, ZoneType::Privacy, "");
+        let active = zone_model(Units::Pixels, ZoneType::Active, "0,0 9,0 9,9");
+        let all = [pixels, percent.clone(), active.clone()];
+        assert_eq!(privacy_percent(&all, 1920, 1080).unwrap().len(), 2);
+        assert_eq!(
+            privacy_percent(&all, 0, 0),
+            None,
+            "no size to place it with"
+        );
+        assert_eq!(privacy_percent(&[percent, broken], 1920, 1080), None);
+        assert_eq!(privacy_percent(&[active], 0, 0), Some(vec![]));
     }
 
     /// #321: `decode_detect` gets percent, which it scales to the frame it
