@@ -66,3 +66,18 @@ pub async fn set_enabled<C: ConnectionTrait>(
     }
     Ok(())
 }
+
+/// Delete what zm-api's own tables have about a monitor that goes for good. Its
+/// results go with its events, or with the hourly sweep.
+pub async fn forget(db: &DatabaseConnection, monitor_id: u32) -> Result<(), DbErr> {
+    use super::{monitor_pipeline, zmnext_detection, zmnext_secret, zmnext_vision};
+    let now = crate::util::time::utc_now();
+    zmnext_secret::delete_unreferenced(db, monitor_id, &[]).await?;
+    monitor_pipeline::delete_by_monitor(db, monitor_id).await?;
+    zmnext_detection::save(db, monitor_id, None, now).await?;
+    zmnext_vision::delete_monitor(db, monitor_id).await?;
+    zmnext_monitor::Entity::delete_by_id(monitor_id)
+        .exec(db)
+        .await?;
+    Ok(())
+}

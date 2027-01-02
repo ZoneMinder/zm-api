@@ -550,6 +550,7 @@ pub fn create_router_app(state: AppState) -> Router {
         monitors::add_zmnext_routes(Router::new()),
         Feature::Monitors,
     );
+    let vision_routes = protect(monitors::add_vision_routes(Router::new()), Feature::System);
     let monitor_preset_routes = protect(
         monitor_presets::add_monitor_preset_routes(Router::new()),
         Feature::Monitors,
@@ -869,6 +870,7 @@ pub fn create_router_app(state: AppState) -> Router {
         .merge(control_preset_routes)
         .merge(device_routes)
         .merge(zmnext_routes)
+        .merge(vision_routes)
         .merge(monitor_preset_routes)
         .merge(montage_layout_routes)
         .merge(tag_routes)

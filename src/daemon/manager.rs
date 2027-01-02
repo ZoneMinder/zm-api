@@ -29,7 +29,7 @@ use crate::entity::sea_orm_active_enums::{Capturing, Function, MonitorType, Stat
 use crate::entity::{filters, monitors, servers, storage, zones};
 use crate::error::AppResult;
 use crate::service::zmnext::detection::Detection;
-use crate::service::zmnext::pipeline;
+use crate::service::zmnext::{pipeline, vision};
 use crate::zm_shm::{MonitorShm, DEFAULT_SHM_PATH, DEFAULT_SHM_PREFIX};
 
 /// Runtime context the manager needs to drive zm-next workers: the validated
@@ -61,6 +61,33 @@ pub enum ManagerCommand {
 }
 
 type ResponseSender = mpsc::Sender<DaemonResponse>;
+
+/// What a monitor does without, in words for the operator.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, utoipa::ToSchema)]
+pub struct Problem {
+    /// The same text as in `problems`.
+    pub text: String,
+    /// Whether it keeps the camera from being recorded as it is set to be. False:
+    /// it goes on recording, without something else.
+    pub stops_recording: bool,
+}
+
+impl Problem {
+    fn minor(text: String) -> Self {
+        Self {
+            text,
+            stops_recording: false,
+        }
+    }
+}
+
+/// What [`DaemonManager::add_vision`] did.
+#[derive(Default)]
+struct AddedVision {
+    /// The key its stages refer to.
+    key: Option<String>,
+    problems: Vec<String>,
+}
 
 /// Daemon manager for controlling ZoneMinder daemons.
 #[derive(Clone)]
@@ -119,7 +146,7 @@ pub struct DaemonManager {
     /// their worker said is wrong with that. Until zm-api restarts.
     no_gpu: Arc<RwLock<HashMap<u32, String>>>,
     /// What each monitor's worker was told to do without, for its status.
-    zmnext_problems: Arc<RwLock<HashMap<u32, Vec<String>>>>,
+    zmnext_problems: Arc<RwLock<HashMap<u32, Vec<Problem>>>>,
 }
 
 impl DaemonManager {
@@ -2464,16 +2491,21 @@ impl DaemonManager {
         );
         let (width, height) = (u32::from(width), u32::from(height));
         let zone_specs = pipeline::zone_specs_from_models(&zones, width, height);
-        if let Err(zone) = pipeline::privacy_regions(&zone_specs) {
+        let privacy = pipeline::privacy_regions(&zone_specs);
+        let zones_lie = privacy.is_ok();
+        if let Err(zone) = privacy {
             let why = if width == 0 || height == 0 {
                 "the size of the camera's picture isn't known. Set the monitor's width and height"
             } else {
                 "its points can't be read. Draw it again"
             };
-            problems.push(format!(
-                "Nothing is recorded or detected, because the privacy zone {zone:?} can't be \
-                 placed: {why}."
-            ));
+            problems.push(Problem {
+                text: format!(
+                    "Nothing is recorded or detected, because the privacy zone {zone:?} can't be \
+                     placed: {why}."
+                ),
+                stops_recording: true,
+            });
         }
         let events_root = self.zmnext_events_root(monitor).await;
         let mode = pipeline::StoreMode::from_monitor(&monitor.recording, &monitor.analysing);
@@ -2558,7 +2590,7 @@ impl DaemonManager {
 
         if let Some(why) = self.no_gpu.read().await.get(&monitor_id) {
             let hw = &rt.config.pipeline.detect_hw;
-            problems.push(if own_graph {
+            let text = if own_graph {
                 format!(
                     "The detector of this monitor's own pipeline can't use the GPU ({why}), so it \
                      finds nothing. Choose other hardware for it."
@@ -2569,6 +2601,11 @@ impl DaemonManager {
                      the GPU should work, check its driver and [zmnext.pipeline].detect_hw \
                      ({hw:?}), then restart zm-api."
                 )
+            };
+            problems.push(Problem {
+                text,
+                // Nothing found is nothing recorded, unless it records all the time.
+                stops_recording: own_graph && mode == pipeline::StoreMode::Event,
             });
         }
 
@@ -2593,6 +2630,27 @@ impl DaemonManager {
                     );
                 }
             }
+        }
+
+        if let (Some(db), false) = (&self.db, own_graph) {
+            let added = self
+                .add_vision(db.as_ref(), rt, monitor_id, analysis, zones_lie, &mut value)
+                .await;
+            // The camera goes on without it.
+            let plan = added.unwrap_or_else(|e| {
+                error!("monitor {monitor_id}: its settings for event descriptions: {e}");
+                Default::default()
+            });
+            if let Some(key) = plan.key {
+                if configure_form {
+                    graph_secrets.insert(vision::KEY_NAME.to_string(), key);
+                } else {
+                    let secrets = [(vision::KEY_NAME.to_string(), key)].into();
+                    crate::service::zmnext::secrets::resolve_in_place(&mut value, &secrets)
+                        .map_err(crate::error::AppError::InternalServerError)?;
+                }
+            }
+            problems.extend(plan.problems.into_iter().map(Problem::minor));
         }
 
         if let Some(second) = pipeline::second_stream(monitor) {
@@ -2644,7 +2702,7 @@ impl DaemonManager {
         }
 
         for problem in &problems {
-            error!("monitor {monitor_id}: {problem}");
+            error!("monitor {monitor_id}: {}", problem.text);
         }
         self.zmnext_problems
             .write()
@@ -2656,6 +2714,57 @@ impl DaemonManager {
             graph_secrets.extend(camera);
         }
         Ok((value, graph_secrets))
+    }
+
+    /// Add what the monitor wants of the vision provider to a pipeline zm-api made
+    /// for it, with a reference to the key. `zones_lie`: its privacy zones can be
+    /// placed.
+    async fn add_vision(
+        &self,
+        db: &sea_orm::DatabaseConnection,
+        rt: &ZmNextRuntime,
+        monitor_id: u32,
+        analysis: pipeline::Analysis,
+        zones_lie: bool,
+        doc: &mut serde_json::Value,
+    ) -> AppResult<AddedVision> {
+        let wanted = crate::repo::zmnext_vision::of_monitor(db, monitor_id).await?;
+        let wanted = vision::Wanted::from(wanted);
+        if !wanted.any() {
+            return Ok(AddedVision::default());
+        }
+        let setting = vision::Setting::load(db, &rt.config.secrets.key_file).await?;
+        let key = setting.as_ref().and_then(|s| s.key.clone().ok().flatten());
+        let worker = self.zmcore_binary(rt);
+        let mut plan = vision::plan(
+            wanted,
+            setting.as_ref(),
+            key.as_ref()
+                .map(|_| serde_json::json!({ "$secret": vision::KEY_NAME })),
+            analysis != pipeline::Analysis::Off,
+            &|kind| crate::service::zmnext::installed::schema(&worker, kind),
+        );
+        let planned = plan.wanted();
+        let on_second = pipeline::detects_on_second_stream(doc);
+        let placed = planned.any() && pipeline::add_vision(doc, &plan);
+        if planned.any() && !placed {
+            plan.problems.push(planned.problem(if zones_lie {
+                "nothing is detected on this camera"
+            } else {
+                "a privacy zone can't be placed"
+            }));
+        }
+        if on_second && !pipeline::detects_on_second_stream(doc) {
+            plan.problems.push(
+                "The detector looks at the main stream and not at the second stream that was \
+                 set for it, because a review of events needs the main one."
+                    .into(),
+            );
+        }
+        Ok(AddedVision {
+            key: key.filter(|_| placed),
+            problems: plan.problems,
+        })
     }
 
     /// A stored graph checked again and given its models' paths and its
@@ -3031,7 +3140,7 @@ impl DaemonManager {
     /// State of the monitor's primary capture daemon, `None` if untracked.
     /// Status of a monitor's zm-next worker entry, whether or not the monitor is
     /// currently flagged for zm-next.
-    pub async fn zmnext_problems(&self, monitor_id: u32) -> Vec<String> {
+    pub async fn zmnext_problems(&self, monitor_id: u32) -> Vec<Problem> {
         let problems = self.zmnext_problems.read().await;
         problems.get(&monitor_id).cloned().unwrap_or_default()
     }

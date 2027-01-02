@@ -319,6 +319,19 @@ pub static KINDS: LazyLock<Vec<Kind>> = LazyLock::new(|| {
         ),
         kind::<e::zmnext_monitor::Entity>("monitor_zmnext", MONITOR, &["monitor_id", "enabled"]),
         kind::<e::zmnext_detection::Entity>("monitor_detection", MONITOR, &["monitor_id"]),
+        kind::<e::zmnext_vision_monitor::Entity>(
+            "monitor_vision",
+            MONITOR,
+            &["monitor_id", "describe_events", "review_events"],
+        ),
+        Kind {
+            address: &["server_url"],
+            ..kind::<e::zmnext_vision_provider::Entity>(
+                "vision_provider",
+                Label::Own("provider"),
+                &["id", "provider", "model", "allow_data_collection"],
+            )
+        },
         kind::<e::triggers_x10::Entity>(
             "x10_trigger",
             MONITOR,

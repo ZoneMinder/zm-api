@@ -195,6 +195,25 @@ async fn a_parked_car_adds_nothing_to_an_open_event() {
     assert_eq!(rows[0].max_score, Some(60), "the person's, not the car's");
 }
 
+/// zm-next starts no recording until it has seen something a few times. The event
+/// then begins with the look at which it is sure.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn something_seen_once_makes_no_event() {
+    let unsure = r#"{"type":"detection","look_again":true,"detections":[
+        {"label":"person","confidence":0.9,"bbox":[1,1,9,9],"tentative":true}]}"#;
+    let rig = Rig::new("ingest_tentative", Recording::OnMotion, 0).await;
+    rig.send(EVENT_DETECTION, at(9), unsure).await;
+    rig.send(EVENT_DETECTION, at(5), PERSON).await;
+    rig.send(EVENT_DETECTION, at(4), unsure).await;
+    let rows = rig.finish().await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].alarm_frames, Some(1), "the sure one only");
+    let rig = Rig::new("ingest_tentative_only", Recording::OnMotion, 0).await;
+    rig.send(EVENT_DETECTION, at(9), unsure).await;
+    assert_eq!(rig.finish().await.len(), 0);
+}
+
 /// `motion_gate` reports every picture it lets through to the detector. That
 /// is no event until the detector finds something, and no frame of one either.
 #[tokio::test]

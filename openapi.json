@@ -14513,6 +14513,182 @@
         ]
       }
     },
+    "/api/v3/monitors/{id}/vision": {
+      "get": {
+        "tags": [
+          "Monitors"
+        ],
+        "description": "Whether the monitor's events are described and reviewed. Answers for a monitor on zmc too, with `in_use` false.",
+        "operationId": "get_monitor_vision",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Monitor identifier",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The monitor's switches",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MonitorVisionResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Monitor not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "jwt": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "Monitors"
+        ],
+        "description": "Switch the descriptions and the review of the monitor's events on or off. A running worker gets the change at once.",
+        "operationId": "put_monitor_vision",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Monitor identifier",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MonitorVisionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Saved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MonitorVisionResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Caller's monitor access is restricted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Monitor not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "jwt": []
+          }
+        ]
+      }
+    },
     "/api/v3/monitors/{id}/zmnext": {
       "get": {
         "tags": [
@@ -25104,6 +25280,388 @@
         ]
       }
     },
+    "/api/v3/zmnext/vision": {
+      "get": {
+        "tags": [
+          "System"
+        ],
+        "description": "Who describes and reviews events, for the whole installation, and who can be chosen. The key is not in it.",
+        "operationId": "get_vision_settings",
+        "responses": {
+          "200": {
+            "description": "The setting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VisionSettingsResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "jwt": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "System"
+        ],
+        "description": "Replace who describes and reviews events. The key can be left out while the provider and the address stay the same. Running workers of every server get the change within seconds, and `problems` names a server that couldn't be told.",
+        "operationId": "put_vision_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VisionSettingsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Saved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VisionSettingsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Something can't be used, or a changed provider or address came without a key. `details` has a `[field, message]` pair for each",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "jwt": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "System"
+        ],
+        "description": "Remove who describes and reviews events, and the key. The monitors keep their switches, which do nothing until somebody is set again. Running workers of every server stop using it within seconds, and `problems` names a server that couldn't be told.",
+        "operationId": "delete_vision_settings",
+        "responses": {
+          "200": {
+            "description": "Removed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VisionSettingsResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "jwt": []
+          }
+        ]
+      }
+    },
+    "/api/v3/zmnext/vision/reload": {
+      "post": {
+        "tags": [
+          "System"
+        ],
+        "description": "Give the workers of this server the saved setting. The server that saved it asks the others for this by itself.",
+        "operationId": "reload_vision_settings",
+        "responses": {
+          "200": {
+            "description": "They get it within seconds",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VisionReloadResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "jwt": []
+          }
+        ]
+      }
+    },
+    "/api/v3/zmnext/vision/test": {
+      "post": {
+        "tags": [
+          "System"
+        ],
+        "description": "Send a provider one picture that zm-api draws, never a camera's, and return what it says about it. Without a body, or with an empty object, it tests the saved setting. With the body of the PUT it tests that without saving it. It takes up to 30 seconds, and a company charges for it as for any picture.",
+        "operationId": "test_vision_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/VisionSettingsRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "How it went, also when the provider gave no answer",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VisionTestResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Nothing is set, or something can't be used. `details` has a `[field, message]` pair for each",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Another test is running",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppResponseError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "jwt": []
+          }
+        ]
+      }
+    },
     "/api/v3/zone-presets": {
       "get": {
         "tags": [
@@ -32000,6 +32558,15 @@
             "format": "double",
             "description": "0 to 1. A model brings the one that suits it."
           },
+          "confirm_looks": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "In how many pictures something must be found before it raises an alarm or\nstarts a recording. 1: at once.",
+            "minimum": 0
+          },
           "hw": {
             "type": [
               "string",
@@ -36385,6 +36952,72 @@
           "VNC"
         ]
       },
+      "MonitorVisionRequest": {
+        "type": "object",
+        "description": "What to do for a monitor.",
+        "required": [
+          "describe_events",
+          "review_events"
+        ],
+        "properties": {
+          "describe_events": {
+            "type": "boolean",
+            "description": "Write a sentence about what is in the picture when something is found."
+          },
+          "review_events": {
+            "type": "boolean",
+            "description": "Have each object that is followed looked at again, and rated."
+          }
+        }
+      },
+      "MonitorVisionResponse": {
+        "type": "object",
+        "description": "What is done with a monitor's events.",
+        "required": [
+          "monitor_id",
+          "describe_events",
+          "review_events",
+          "in_use",
+          "problems"
+        ],
+        "properties": {
+          "describe_events": {
+            "type": "boolean"
+          },
+          "in_use": {
+            "type": "boolean",
+            "description": "False for a monitor that isn't on zm-next, and for one with a stored\npipeline, which has stages of its own. The switches do nothing there."
+          },
+          "monitor_id": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "pictures_leave_network": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "problems": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Why something that is switched on doesn't work, in words for the operator."
+          },
+          "provider": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Who looks at the pictures. Null when nobody is set."
+          },
+          "review_events": {
+            "type": "boolean"
+          }
+        }
+      },
       "MontageLayoutResponse": {
         "type": "object",
         "required": [
@@ -38749,6 +39382,24 @@
             "format": "int64",
             "description": "How long, in milliseconds, to wait for `ProbeMatch` responses before\nreturning the collected candidates. Bounded to keep the request from\nholding a connection open indefinitely.",
             "minimum": 0
+          }
+        }
+      },
+      "Problem": {
+        "type": "object",
+        "description": "What a monitor does without, in words for the operator.",
+        "required": [
+          "text",
+          "stops_recording"
+        ],
+        "properties": {
+          "stops_recording": {
+            "type": "boolean",
+            "description": "Whether it keeps the camera from being recorded as it is set to be. False:\nit goes on recording, without something else."
+          },
+          "text": {
+            "type": "string",
+            "description": "The same text as in `problems`."
           }
         }
       },
@@ -45541,6 +46192,239 @@
           "greyscale"
         ]
       },
+      "VisionProvider": {
+        "type": "object",
+        "description": "A provider that can be chosen.",
+        "required": [
+          "name",
+          "label",
+          "needs_key",
+          "needs_address"
+        ],
+        "properties": {
+          "default_address": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where it is when no address is given."
+          },
+          "label": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "needs_address": {
+            "type": "boolean"
+          },
+          "needs_key": {
+            "type": "boolean",
+            "description": "False: a key is optional."
+          },
+          "pictures_leave_network": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Null: the address decides."
+          }
+        }
+      },
+      "VisionReloadResponse": {
+        "type": "object",
+        "description": "What a server did with a setting that was changed on another.",
+        "required": [
+          "workers"
+        ],
+        "properties": {
+          "workers": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Monitors of this server that are given the setting.",
+            "minimum": 0
+          }
+        }
+      },
+      "VisionSettingsRequest": {
+        "type": "object",
+        "description": "Who looks at the pictures of the whole installation.",
+        "required": [
+          "provider",
+          "model"
+        ],
+        "properties": {
+          "allow_data_collection": {
+            "type": "boolean",
+            "description": "Only for `openrouter`: also use companies that keep the pictures or learn\nfrom them. Off when left out."
+          },
+          "api_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Left out: the stored key stays, which takes the same provider and address.\nNull or empty: the stored key is removed. No answer ever has the key.",
+            "writeOnly": true
+          },
+          "model": {
+            "type": "string",
+            "description": "The name of a model of theirs that takes pictures.",
+            "example": "qwen3-vl"
+          },
+          "provider": {
+            "type": "string",
+            "description": "One of `providers` in `GET /zmnext/vision`.",
+            "example": "local"
+          },
+          "server_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Left out, null or empty: the provider's own address. A base address that\nends in `/v1` will do.",
+            "example": "http://192.168.1.20:8080/v1"
+          }
+        }
+      },
+      "VisionSettingsResponse": {
+        "type": "object",
+        "description": "Who looks at the pictures, for the whole installation.",
+        "required": [
+          "configured",
+          "allow_data_collection",
+          "has_key",
+          "cameras_on",
+          "cameras_on_hidden",
+          "problems",
+          "providers"
+        ],
+        "properties": {
+          "allow_data_collection": {
+            "type": "boolean"
+          },
+          "cameras_on": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Cameras on zm-next that have either switched on and take it from here.\nThey send their pictures to another provider as soon as it is saved.",
+            "minimum": 0
+          },
+          "cameras_on_hidden": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The same for cameras the caller may not see, which aren't in `cameras_on`.",
+            "minimum": 0
+          },
+          "configured": {
+            "type": "boolean"
+          },
+          "has_key": {
+            "type": "boolean",
+            "description": "Whether a key is stored. The key itself is in no answer."
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pictures_leave_network": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the pictures leave this network: always for a company, and\notherwise by the address. A name that can't be looked up counts as leaving.\nNull when nothing is set."
+          },
+          "problems": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Why it doesn't work as it is, in words for the operator."
+          },
+          "provider": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "providers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VisionProvider"
+            }
+          },
+          "server_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Null: the provider's own address."
+          },
+          "servers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ServerResult"
+            },
+            "description": "Only after a change, and with several servers: how each of the others took it.\n`problems` names those whose cameras still use the old setting."
+          }
+        }
+      },
+      "VisionTestError": {
+        "type": "object",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "`wrong_key`, `unknown_model`, `no_credit`, `too_many_requests`,\n`no_answer`, `address_refused`, `refused`, `server_error` or `unreadable`."
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
+      "VisionTestResponse": {
+        "type": "object",
+        "description": "How a test went.",
+        "required": [
+          "ok",
+          "picture",
+          "took_ms"
+        ],
+        "properties": {
+          "answer": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What the model said about the picture."
+          },
+          "error": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/VisionTestError"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "picture": {
+            "type": "string",
+            "description": "What the picture shows."
+          },
+          "took_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "WebRtcSignalingMessage": {
         "oneOf": [
           {
@@ -45983,7 +46867,8 @@
           "use_zmnext",
           "available",
           "supervised",
-          "problems"
+          "problems",
+          "problem_details"
         ],
         "properties": {
           "available": {
@@ -46005,6 +46890,13 @@
             "type": "integer",
             "format": "int32",
             "minimum": 0
+          },
+          "problem_details": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Problem"
+            },
+            "description": "`problems` again, in the same order, each with whether it stops the\nrecording."
           },
           "problems": {
             "type": "array",

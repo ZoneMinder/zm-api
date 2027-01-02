@@ -145,6 +145,14 @@ what it would have without. `GET /api/v3/zmnext/models` lists the models that ca
 named there. A monitor with a stored pipeline doesn't use these settings: its
 pipeline has its own.
 
+One wrong find opens no event. The detector must find something in 3 pictures, and it
+must move, before it raises an alarm or starts a recording. A person who only stands
+there counts after 3 seconds. Recordings begin 5 seconds before the alarm, and live
+view shows a box at once. Set `confirm_looks` to ask for more pictures, or to 1 to let
+everything count at once. It needs a zm-next whose detectors
+have it: `applies` in the answer of the `GET` lists it then. The default of 3 is also
+used for the cameras you had before the upgrade.
+
 #### Detection models
 
 zm-next comes without models. Its source has a script that downloads the first
@@ -256,7 +264,74 @@ sound, and a zm-next that has it. To record on every sound all the same, set
 not each detection, set it to `["analytics"]`. Detections then still make events,
 but with no video.
 
-#### Vision providers
+#### Event descriptions and review
+
+zm-next can have a vision model write a sentence about what is in the picture when
+something is found, and look again at each object it follows and rate it. Both are
+off until you switch them on for a monitor. Neither needs a pipeline of your own.
+
+First say who looks at the pictures. That is one setting for the whole
+installation and needs the System permission:
+
+```sh
+curl -X PUT "$API/api/v3/zmnext/vision" -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"provider": "local", "model": "qwen3-vl", "server_url": "http://192.168.1.20:8080/v1"}'
+```
+
+`GET /api/v3/zmnext/vision` lists the providers and says for each whether it needs
+a key or an address. `local` and `custom` are servers of your own that speak the
+OpenAI chat format, such as llama.cpp, vLLM and Ollama. The others are companies,
+which get your cameras' pictures and charge for them. `pictures_leave_network` says
+whether the pictures go outside: always to a company, and otherwise by the address.
+This machine and private addresses stay inside. A name that can't be looked up
+counts as outside.
+
+A change or a removal reaches every camera that uses the setting within seconds, on
+every server that shares the database, so look at `cameras_on` before you choose a
+company. It says how many there are.
+`cameras_on_hidden` counts the ones you may not see.
+
+`POST /api/v3/zmnext/vision/test` sends a picture that zm-api draws, never one from
+a camera, and returns what the model says about it or what went wrong. It doesn't
+use a proxy.
+
+Then switch it on for a monitor:
+
+```sh
+curl -X PUT "$API/api/v3/monitors/3/vision" -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"describe_events": true, "review_events": false}'
+```
+
+- The key is stored encrypted and never returned. It stays while the provider and
+  the address stay the same. Give it again when you change either, or send
+  `"api_key": null` to remove it.
+- Servers that share a database share this setting. They need the same
+  `[zmnext.secrets].key_file`, or only the server that saved the key can read it.
+- The server that takes a change tells the others, which needs `[cluster]` as in
+  [Multi-server installs](multi-server.md). `servers` in the answer says how each
+  took it. `problems` names a server whose cameras go on with the old setting
+  because it couldn't be told. Its zm-api looks for a new setting every minute, and
+  a camera's worker also takes it when it next starts. To be sure that no picture
+  goes to the old address meanwhile, stop that server's cameras or take the key back
+  at the company.
+- Both start on what the detector finds, so the monitor's `Analysing` has to be on.
+  A monitor gets a description when something appears, and then at most every 30
+  seconds while the detector reports something.
+- The model gets the picture the detector gets, below the privacy zones. A monitor
+  whose privacy zones can't be placed sends nothing.
+- Where the graphics card detects, the pictures are decoded once more on the
+  processor. A description takes them from the monitor's second stream if there is
+  one. A review needs the main stream, and then the detector uses that too.
+- A monitor with a stored pipeline runs that, with the stages it has. Its switches
+  do nothing, and `in_use` is false.
+- When something is missing, the camera is recorded all the same. `problems` in
+  `GET /api/v3/monitors/{id}/vision` and in `GET /api/v3/monitors/{id}/zmnext` says
+  what. `problem_details` in the second says of each problem whether it stops the
+  recording.
+
+#### Vision providers in a stored pipeline
 
 `describe_vlm` and `llm_event_review` can send pictures to a company, by
 `provider`. The `api_key` is stored encrypted and never returned. A stored key is

@@ -36,6 +36,7 @@ pub const SETTINGS: &[&str] = &[
     "motion",
     "max_fps",
     "still_after",
+    "confirm_looks",
     "hw",
     "stream_filter",
 ];
@@ -66,6 +67,7 @@ pub fn applies(kind: &str, key: &str) -> bool {
                 | "roi_motion"
                 | "max_fps"
                 | "still_after"
+                | "confirm_looks"
         ),
         _ => false,
     }
@@ -117,6 +119,11 @@ pub fn problems(settings: &Settings, schema: &Value) -> Vec<PathError> {
 /// How long `detect_onnx` goes on reporting something that stays where it is, such
 /// as a parked car, in seconds. The same as `decode_detect` when nobody says.
 const STILL_AFTER: u32 = 30;
+
+/// In how many pictures something must be found before it raises an alarm. One
+/// wrong find then opens no event. zm-next's own default is 1. Its recordings
+/// begin 5 seconds before the alarm, so they still have the first sight.
+const CONFIRM_LOOKS: u32 = 3;
 
 /// Whether the installed detector has the setting `key`. After going back to an
 /// older zm-next it may not, and a worker refuses a setting it doesn't know.
@@ -332,6 +339,7 @@ impl Detection {
         if kind == "detect_onnx" {
             defaults.insert("still_after".into(), json!(STILL_AFTER));
         }
+        defaults.insert("confirm_looks".into(), json!(CONFIRM_LOOKS));
         let applies: Vec<&'static str> = SETTINGS
             .iter()
             .copied()
@@ -530,6 +538,33 @@ mod tests {
         let d = Detection::layer(&software, &models, Some(&newer), limited, Settings::new());
         assert_eq!(d.effective["max_fps"], 3.0);
         assert_eq!(d.effective["still_after"], 30);
+    }
+
+    /// A person's own value wins, and an older detector isn't sent it.
+    #[test]
+    fn how_often_something_must_be_seen_is_a_setting() {
+        let models = Models::new(&PipelineConfig::default(), Vec::new());
+        let mut newer = schema();
+        newer["properties"]["confirm_looks"] =
+            json!({"type": "integer", "minimum": 1, "maximum": 10});
+        let own = map(json!({"confirm_looks": 1}));
+        assert_eq!(problems(&own, &newer), []);
+        assert_eq!(problems(&own, &schema())[0].path, "confirm_looks");
+        let wrong = map(json!({"confirm_looks": 11}));
+        assert_eq!(problems(&wrong, &newer)[0].path, "confirm_looks");
+        for software_detect in [false, true] {
+            let cfg = PipelineConfig {
+                software_detect,
+                ..Default::default()
+            };
+            let layer = |schema: &Value, own: &Settings| {
+                Detection::layer(&cfg, &models, Some(schema), PLAIN, own.clone()).effective
+            };
+            assert_eq!(layer(&newer, &own)["confirm_looks"], 1);
+            assert_eq!(layer(&newer, &Settings::new())["confirm_looks"], 3);
+            assert!(!layer(&schema(), &own).contains_key("confirm_looks"));
+            assert!(!layer(&schema(), &Settings::new()).contains_key("confirm_looks"));
+        }
     }
 
     #[test]

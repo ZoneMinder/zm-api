@@ -35,6 +35,8 @@ pub enum Op {
 type Key = &'static [(&'static str, &'static str)];
 
 const ID: Key = &[("id", "id")];
+/// The only row of a table that has one.
+pub const ONLY_ROW: Key = &[("id", "@only")];
 /// The caller's own account.
 pub const CALLER: Key = &[("id", "@caller")];
 
@@ -57,6 +59,7 @@ pub const EXEMPT: &[(&str, &str, &str)] = &[
     ("POST", "/filters/preview", "a search; changes nothing"),
     ("POST", "/events/{id}/redactions/preview", "finds who is in an event; the copy made from it is recorded"),
     ("POST", "/monitors/{id}/pipeline/validate", "a check; changes nothing"),
+    ("POST", "/zmnext/vision/reload", "a server passes a change on; the change is recorded where it was made"),
     ("POST", "/discovery/probe", "looks for cameras; changes nothing"),
     ("POST", "/discovery/inspect", "asks a camera what it is; changes nothing"),
     ("DELETE", "/live/{monitor_id}/stop", "the end of a viewing"),
@@ -134,6 +137,7 @@ const OTHERS: &[(&str, &str, &str, &str, Op, Key)] = &[
     ("POST", "/monitors/{monitor_id}/describe", "monitor.describe", "monitor", Op::Act, MONITOR),
     ("PUT", "/monitors/{id}/detection", "monitor_detection.update", "monitor_detection", Op::Update, MONITOR_ROW),
     ("DELETE", "/monitors/{id}/detection", "monitor_detection.delete", "monitor_detection", Op::Delete, MONITOR_ROW),
+    ("PUT", "/monitors/{id}/vision", "monitor_vision.update", "monitor_vision", Op::Update, MONITOR_ROW),
     ("PUT", "/monitors/{id}/pipeline", "monitor_pipeline.update", "monitor_pipeline", Op::Update, MONITOR_ROW),
     ("DELETE", "/monitors/{id}/pipeline", "monitor_pipeline.delete", "monitor_pipeline", Op::Delete, MONITOR_ROW),
     ("POST", "/monitors/{id}/zmnext", "monitor_zmnext.update", "monitor_zmnext", Op::Update, MONITOR_ROW),
@@ -177,6 +181,9 @@ const OTHERS: &[(&str, &str, &str, &str, Op, Key)] = &[
     ("DELETE", "/snapshots-events/{id}", "snapshot_event.delete", "snapshot_event", Op::Delete, ID),
 
     // The system.
+    ("PUT", "/zmnext/vision", "vision_provider.update", "vision_provider", Op::Update, ONLY_ROW),
+    ("DELETE", "/zmnext/vision", "vision_provider.delete", "vision_provider", Op::Delete, ONLY_ROW),
+    ("POST", "/zmnext/vision/test", "vision_provider.test", "vision_provider", Op::Act, NONE),
     ("PUT", "/configs/{name}", "setting.update", "setting", Op::Update, &[("name", "name")]),
     ("POST", "/cron-jobs/crontab", "cron_job.write_crontab", "system", Op::Act, NONE),
     ("POST", "/menu-items/reset", "menu_item.reset", "system", Op::Act, NONE),
@@ -347,7 +354,7 @@ mod tests {
             for (field, from) in rule.key {
                 assert!(kind.column(field).is_some(), "{rule:?}");
                 // A created object's key comes from the response.
-                if rule.op != Op::Create && rule.key != CALLER {
+                if rule.op != Op::Create && ![CALLER, ONLY_ROW].contains(&rule.key) {
                     assert!(rule.path.contains(&format!("{{{from}}}")), "{rule:?}");
                 }
             }

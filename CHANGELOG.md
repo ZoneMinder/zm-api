@@ -9,6 +9,25 @@ recognisable path forward.
 ## [Unreleased]
 
 ### Added
+- **Event descriptions and event review without a pipeline of your own.** Set who
+  looks at the pictures once, with `PUT /api/v3/zmnext/vision`: a model on your own
+  network or a company you have a key for. Then switch either on for a monitor with
+  `PUT /api/v3/monitors/{id}/vision`. Both are off by default. The answer says
+  whether the pictures leave your network, and `POST /api/v3/zmnext/vision/test`
+  tries a setting with a picture zm-api draws. A change reaches the cameras of every
+  server that shares the database, and the answer names a server that couldn't be
+  told. Monitors with a stored pipeline stay as they are. See
+  [Configuration](https://zoneminder.github.io/zm-api/guide/configuration.html#event-descriptions-and-review).
+- **`confirm_looks` in a monitor's detection settings** says in how many pictures
+  something must be found before it raises an alarm or starts a recording. The
+  default is 3, so one wrong find opens no event. A person who only stands there
+  counts after 3 seconds. This also applies to the cameras you have already, so a
+  visit so short that the detector sees it in fewer than 3 pictures makes no event.
+  In our test, D-FINE S missed none of 55 visits and YOLOX S missed 4 of 56. Set `confirm_looks` to 1 for a camera to get the old behaviour back. It
+  needs a zm-next that has the setting. zm-api opens no event for an object that
+  zm-next marks `tentative`.
+- `GET /api/v3/monitors/{id}/zmnext` has `problem_details`, which says of each of its
+  `problems` whether it stops the recording.
 - **An audit log of who did what.** zm-api now records sign-ins, failed
   sign-ins, sign-outs, every change made through the API with the old and new
   values, daemon control, PTZ, exports and downloads. Administrators read it at
@@ -101,6 +120,10 @@ recognisable path forward.
 - An older zm-next is not sent settings it doesn't have.
 
 ### Fixed
+- Purging a monitor also deletes its zm-next settings, its stored pipeline and the
+  secrets in it. They stayed in the database.
+- A zone edit reaches a zm-next worker that refuses the change while it runs. zm-api
+  now restarts such a worker. Before, it went on with the old zones.
 - A slow model server for event search held up the recordings of every camera.
 - Dropping deleted events from the search index held up ZoneMinder's updates of
   events once an hour.

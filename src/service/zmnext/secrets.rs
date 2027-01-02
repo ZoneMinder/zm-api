@@ -176,9 +176,17 @@ const PROVIDER_ADDRESSES: &[(&str, &str)] = &[
     ),
 ];
 
+/// Where zm-next sends pictures for `provider` when no address is given.
+pub fn own_address(provider: &str) -> Option<&'static str> {
+    let found = PROVIDER_ADDRESSES
+        .iter()
+        .find(|(name, _)| *name == provider);
+    found.map(|(_, address)| *address)
+}
+
 /// Whether `address` is the one `provider` has anyway. zm-next takes it with and
 /// without the end of the path.
-fn is_own_address(provider: &str, address: &str) -> bool {
+pub fn is_own_address(provider: &str, address: &str) -> bool {
     fn base(url: &str) -> &str {
         let url = url.trim_end_matches('/');
         url.strip_suffix("/chat/completions").unwrap_or(url)
@@ -330,6 +338,11 @@ pub fn resolve_in_place(graph: &mut Value, secrets: &SecretMap) -> Result<(), St
 pub struct SecretKey(Key);
 
 impl SecretKey {
+    /// [`Self::load_or_create`], with an error an API answer can have.
+    pub fn load(path: &Path) -> AppResult<Self> {
+        Self::load_or_create(path).map_err(|e| key_error(path, e))
+    }
+
     /// Load the key from `path`, creating it (32 random bytes, mode 0600) if the
     /// file doesn't exist.
     pub fn load_or_create(path: &Path) -> std::io::Result<Self> {
@@ -433,7 +446,7 @@ impl SecretKey {
 /// unguessable without the key file.
 pub fn secrets_salt(key_file: &Path, monitor_id: u32) -> AppResult<String> {
     use sha2::{Digest, Sha256};
-    let key = SecretKey::load_or_create(key_file).map_err(|e| key_error(key_file, e))?;
+    let key = SecretKey::load(key_file)?;
     let mut hasher = Sha256::new();
     hasher.update(key.0.as_slice());
     hasher.update(format!("zmnext-secrets-salt:{monitor_id}").as_bytes());
@@ -476,7 +489,7 @@ pub async fn stash_secrets<C: ConnectionTrait>(
     }
 
     if !literals.is_empty() {
-        let key = SecretKey::load_or_create(key_file).map_err(|e| key_error(key_file, e))?;
+        let key = SecretKey::load(key_file)?;
         let now = crate::util::time::utc_now();
         for (name, value) in &literals {
             let sealed = key.seal(monitor_id, name, value);
@@ -563,7 +576,7 @@ pub async fn load_secrets<C: ConnectionTrait>(
     if wanted.is_empty() {
         return Ok(SecretMap::new());
     }
-    let key = SecretKey::load_or_create(key_file).map_err(|e| key_error(key_file, e))?;
+    let key = SecretKey::load(key_file)?;
     let rows = crate::repo::zmnext_secret::find_by_monitor(db, monitor_id).await?;
     let mut out = SecretMap::new();
     for row in rows.into_iter().filter(|r| wanted.contains(&r.name)) {

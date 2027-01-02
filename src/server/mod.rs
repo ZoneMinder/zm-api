@@ -170,6 +170,9 @@ impl AppServer {
         let daemon_manager = self.state.daemon_manager.clone();
         if self.state.schema_behind.is_none() {
             tokio::spawn(crate::service::media_jobs::worker(self.state.clone()));
+            if self.state.config.zmnext.enabled {
+                tokio::spawn(crate::service::vision::watch(self.state.clone()));
+            }
         }
         let rtsp_state = self.state.clone();
         let audit_log = self.state.audit_log.clone();

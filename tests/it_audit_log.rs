@@ -909,3 +909,41 @@ async fn a_relayed_request_is_recorded_by_the_server_that_did_it() {
         }
     }
 }
+
+/// Who sees the pictures is in the log. The key never is, only that it changed.
+#[tokio::test]
+#[ignore = "requires the test database (APP_PROFILE=test-db)"]
+async fn a_new_vision_provider_is_recorded_without_its_key() {
+    let f = Fixture::new().await;
+    let path = "/api/v3/zmnext/vision";
+    let set = |url: &str, key: &str| json!({"provider": "custom", "model": "eye", "server_url": url, "api_key": key});
+    f.put(path, set("http://192.168.1.20:8080/v1", "sk-first"))
+        .await;
+    f.put(path, set("http://192.168.1.21:8080/v1", "sk-second"))
+        .await;
+    let mut entries = f.audit("action=vision_provider.update").await;
+    assert_eq!(entries.len(), 2);
+    let changed = entries.remove(0);
+    let address = change(&changed, "server_url");
+    assert!(address.to_string().contains("192.168.1.21"), "{address}");
+    change(&changed, "api_key");
+    let test = format!("{path}/test");
+    let incomplete = json!({"api_key": "sk-third"});
+    let r = f
+        .app
+        .post_json(&test, &superuser_token(), &incomplete)
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    f.one("action=vision_provider.test").await;
+    f.delete(path).await;
+    let gone = f.one("action=vision_provider.delete").await;
+    assert_eq!(change(&gone, "provider")["old"], "custom");
+    let monitor = insert_monitor(&f.db, "audit_vision").await.unwrap().id;
+    let on = json!({"describe_events": true, "review_events": false});
+    f.put(&format!("/api/v3/monitors/{monitor}/vision"), on)
+        .await;
+    let on = f.one("action=monitor_vision.update").await;
+    assert!(on.to_string().contains("describe_events"), "{on}");
+    let stored = f.stored().await;
+    assert!(!stored.contains("sk-"), "{stored}");
+}
