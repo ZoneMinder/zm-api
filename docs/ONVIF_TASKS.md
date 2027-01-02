@@ -2,7 +2,8 @@
 
 > **Status (2026-06-28):** Done — follow-ups. Phases 1-4 shipped (foundation,
 > service clients, integration with PTZ/discovery/event listener, adversarial
-> verification + fixes). Open: conformance vectors (11 sample-response
+> verification + fixes). Media2 with a per-call fallback and HTTP Digest login
+> followed in December 2026. Open: conformance vectors (11 sample-response
 > fixtures), CI feature-matrix per profile, deferred LOW parser items
 > (CDATA-spanning text, `xml:lang` Reason), Phase 5 live event push to API
 > clients (SSE/webhook).
@@ -27,7 +28,7 @@ consuming subsystem holds a thin adapter:
 |---|---|
 | WS-Discovery (UDP 239.255.255.250:3702) | `src/service/discovery.rs` + handler/route |
 | Device (GetCapabilities, GetDeviceInformation) | discovery + monitor create |
-| Media (GetProfiles, GetStreamUri → RTSP) | feeds existing Retina `MonitorSource` |
+| Media2, else Media (GetProfiles, GetStreamUri → RTSP) | discovery inspect + onboard |
 | PTZ (ContinuousMove, …) | `src/ptz/protocols/onvif.rs` impl `PtzControl` |
 | Events (PullPoint subscription) | `src/daemon/onvif_event_listener.rs` → `Events` |
 
@@ -53,9 +54,12 @@ src/onvif/
   types.rs        shared types (Credentials, service endpoints)
   transport.rs    SOAP-over-HTTP via reqwest + quick-xml envelope build/parse
   security.rs     WS-Security UsernameToken digest (base64(sha1(nonce+created+pass)))
+                  (HTTP Digest is in transport.rs, through the http-auth crate)
   discovery.rs    WS-Discovery Probe → ProbeMatch over UDP multicast
   device.rs       GetDeviceInformation, GetCapabilities
-  media.rs        GetProfiles, GetStreamUri
+  media.rs        Media (ver10): profiles, stream and snapshot URIs
+  media2.rs       Media2 (ver20): profiles, stream URIs, whether analytics metadata is set up
+  camera_media.rs Media2 first, Media where that fails, per call
   ptz.rs          PTZ ops (ContinuousMove, AbsoluteMove, Stop, GetStatus)
   events.rs       CreatePullPointSubscription, PullMessages, Renew, Unsubscribe
 
@@ -72,6 +76,37 @@ Shared-file edits: `src/lib.rs` (`pub mod onvif;`), `src/routes/mod.rs`
 (register discovery routes), `src/server/state.rs` (register `OnvifControl`
 factory; spawn event listeners), `Cargo.toml` (`quick-xml`, `sha1`).
 
+## Media2 and login
+
+ONVIF closes Profile S to new claims on 31 March 2027. Its successor for video,
+Profile T, uses the Media2 service (`ver20/media/wsdl`), which can also name
+H.265. The older Media service can't.
+
+- `CameraMedia` asks Media2 first when `GetServices` lists it, and the older
+  service when a call fails or comes back empty. It decides per call, because
+  many cameras implement Media2 in part.
+- After a call that gets no answer at all, it leaves Media2 alone for the rest
+  of the inspection. Otherwise each profile would cost a timeout.
+- If none of the profiles Media2 listed has an address, it takes the older
+  service's profiles. The two can use different tokens.
+- `media_service` in the inspect answer is still the older service's address
+  when a camera has both.
+- `analytics_metadata` in the inspect answer says whether a metadata
+  configuration has analytics on, which Profile M is about. zm-api doesn't read
+  the metadata itself.
+- The first request carries a WS-Security token. A camera that answers 401 with
+  an HTTP Digest challenge (MD5 or SHA-256) gets it once more with that login
+  and no token. A Basic challenge goes unanswered.
+- zm-api remembers by address, until it restarts, which cameras asked for
+  Digest. Their later calls start without a login and answer the challenge. So a
+  wrong password costs two failed logins on the first call and one on each call
+  after that. Cameras that lock an account count these.
+
+This is tested against a fake camera, `tests/common/fake_onvif_camera.rs`, with
+Media only, Media2 only, both, and Media2 that faults, answers without content
+or hangs. `examples/fake_onvif_camera.rs` serves it to a running zm-api. It has
+not been tested against a real camera.
+
 ## Correctness anchors (defend against "tests agree with the bug")
 
 - **WS-Security digest** is verified against the OASIS published known-answer
@@ -83,9 +118,8 @@ factory; spawn event listeners), `Cargo.toml` (`quick-xml`, `sha1`).
 - **SSRF**: `inspect` targets pass `is_safe_onvif_url()` and are restricted to
   addresses surfaced by a probe / RFC1918 ranges.
 
-> Field caveat: fixture-green ≠ ONVIF-compliant. Real-camera interop testing is
-> required before claiming compliance; this plan delivers a complete, unit-tested
-> client ready for that testing.
+> Field caveat: the fixtures only show what the client was tested against. Real
+> cameras still have to be tried.
 
 ## Phases
 
@@ -140,8 +174,12 @@ factory; spawn event listeners), `Cargo.toml` (`quick-xml`, `sha1`).
   `already_monitor` projection (removed as a duplicate `dto/response/discovery`).
   Folding `already_monitor` (cross-reference existing monitors) into
   `service::discovery::CameraCandidate` is a worthwhile enhancement.
-- **media2/imaging/recording/replay/analytics** features are declared in the
-  profile umbrellas' intent but not yet implemented (Profile T/G/M are partial).
+- **imaging/recording/replay/analytics** features are declared in the profile
+  umbrellas' intent but not yet implemented (Profile T/G/M are partial).
+- **Real cameras with Media2:** none tried yet. Start with one that has H.265 on
+  the main stream and one that takes only HTTP Digest.
+- **PTZ profile token:** the PTZ adapter always moves `Profile_1`. It could take
+  the token from `CameraMedia`.
 
 ## Feature gating (ONVIF capabilities → Cargo features)
 
@@ -159,7 +197,7 @@ onvif            = ["onvif-discovery", "onvif-device"]      # base client
 onvif-discovery  = []   # WS-Discovery (Device Feature Discovery)
 onvif-device     = []   # Base Device Operations / Device Mgmt
 onvif-media      = ["onvif-device"]   # Media Configuration + Real-Time Streaming (Profile S)
-onvif-media2     = ["onvif-device"]   # Media2 Configuration (Profile T)
+onvif-media2     = ["onvif-media"]    # Media2 Configuration (Profile T)
 onvif-ptz        = ["onvif-device"]   # PTZ Device Test
 onvif-events     = ["onvif-device"]   # Event Handling (PullPoint)
 onvif-imaging    = ["onvif-device"]   # Imaging
@@ -198,7 +236,7 @@ Device Test, Event Handling, Imaging, Recording/Replay. Approach:
 
 > The official ONVIF Test Tool (a Windows GUI driving a live device) and formal
 > certification are out of scope here — the written test specs are our oracle,
-> and real-device interop remains a manual follow-up before claiming compliance.
+> and trying real devices remains a manual follow-up.
 
 ## Build approach
 
