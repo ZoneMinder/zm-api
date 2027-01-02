@@ -332,6 +332,8 @@ pub(crate) async fn relay(
         }
     }
     response
+        // The owner recorded it, under its own server id.
+        .extension(crate::service::audit_log::layer::Relayed)
         .body(Body::from_stream(answer.bytes_stream()))
         .map_err(|e| AppError::InternalServerError(e.to_string()))
 }

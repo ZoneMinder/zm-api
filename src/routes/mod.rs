@@ -19,6 +19,7 @@ use utoipa::OpenApi;
 use utoipa_swagger_ui::SwaggerUi;
 
 pub mod ai; // AI object-detection registry
+pub mod audit_log; // Who did what
 pub mod auth;
 pub mod configs; // Config management
 pub mod control_presets; // Control Presets
@@ -691,6 +692,13 @@ pub fn create_router_app(state: AppState) -> Router {
         Feature::System,
     );
     let log_routes = protect(logs::add_log_routes(Router::new()), Feature::System);
+    // Who did what. For administrators, so System Edit even to read it.
+    let audit_log_routes = authz::protect_at(
+        audit_log::add_audit_log_routes(Router::new()),
+        Feature::System,
+        authz::Level::Edit,
+        state.clone(),
+    );
     // AI object-detection registry: admin-tier, matching ZoneMinder's own
     // System-gated Options UI for these tables.
     let ai_routes = protect(ai::add_ai_routes(Router::new()), Feature::System);
@@ -767,6 +775,11 @@ pub fn create_router_app(state: AppState) -> Router {
             crate::util::authz::Level::View,
             state.clone(),
         ))
+        // Inside the grant check, which knows whose link a request carries.
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::service::audit_log::layer::audit_layer,
+        ))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::service::media_grant::media_grant_layer,
@@ -816,6 +829,7 @@ pub fn create_router_app(state: AppState) -> Router {
         .merge(group_routes)
         .merge(server_info_routes)
         .merge(log_routes)
+        .merge(audit_log_routes)
         .merge(ai_routes)
         .merge(storage_routes)
         .merge(manufacturer_routes)
@@ -865,6 +879,13 @@ pub fn create_router_app(state: AppState) -> Router {
     let api = api.merge(protect(
         discovery::add_discovery_routes(Router::new()),
         Feature::Monitors,
+    ));
+
+    // The audit log. Around every route's own guards, so it sees a refusal
+    // too, and under the compression, so it can read a new object's id.
+    let api = api.route_layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        crate::service::audit_log::layer::audit_layer,
     ));
 
     // The JSON API's answers are per-user and often sensitive (accounts,

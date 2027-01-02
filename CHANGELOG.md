@@ -9,6 +9,18 @@ recognisable path forward.
 ## [Unreleased]
 
 ### Added
+- **An audit log of who did what.** zm-api now records sign-ins, failed
+  sign-ins, sign-outs, every change made through the API with the old and new
+  values, daemon control, PTZ, exports and downloads. Administrators read it at
+  `GET /api/v3/audit` and download it as CSV from `GET /api/v3/audit/export`.
+  Passwords, tokens and the login in a camera's address are never stored. It is
+  on by default and keeps a year. Recording who watched video is off by default.
+  See [Audit log](https://zoneminder.github.io/zm-api/guide/audit-log.html).
+
+### Upgrading
+- The audit log adds one table, `audit_log`, at the first start. Behind a proxy
+  on another host, check that `trusted_proxies` lists it, or every entry shows
+  the proxy's address.
 - **Event search indexes the events you already have**, newest first and in the
   background. `GET /api/v3/search/index` shows how far it is. Set
   `backfill = false` under `[search]` to leave them out.

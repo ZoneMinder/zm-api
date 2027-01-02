@@ -124,6 +124,7 @@ async fn startup_leaves_zoneminders_tables_alone() {
     assert_eq!(
         own,
         [
+            "audit_log",
             "event_synopsis",
             "media_jobs",
             "monitor_pipeline",

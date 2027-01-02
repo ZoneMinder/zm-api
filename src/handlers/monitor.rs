@@ -347,6 +347,7 @@ pub async fn alarm_control(
     // here turns an over-long value into a 400 naming the field rather than an
     // error raised deep in the shm write.
     req.validate().map_err(AppError::InvalidInputError)?;
+    crate::service::audit_log::note("command", req.action.clone());
     match service::monitor::control_alarm(&state, id, req, &scope).await {
         Ok(monitor) => Ok(Json(monitor)),
         Err(e) => {

@@ -9,6 +9,7 @@
 
 mod common;
 
+mod audit_log_coverage;
 mod auth_failure;
 mod auth_rate_limit;
 mod dto_length_caps;
@@ -25,6 +26,7 @@ mod handlers_users_groups_permissions_integration;
 mod harness_smoke;
 mod it_ai_registry;
 mod it_apply_state;
+mod it_audit_log;
 mod it_auth_hardening;
 mod it_cluster;
 mod it_cluster_streams;

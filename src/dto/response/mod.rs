@@ -1,4 +1,5 @@
 pub mod ai;
+pub mod audit_log;
 mod auth;
 pub mod config;
 pub mod control_presets;

@@ -258,6 +258,8 @@ use crate::util::claim::UserClaims;
         crate::handlers::live::webrtc_websocket_handler,
 
         // logs
+        crate::handlers::audit_log::list_audit_entries,
+        crate::handlers::audit_log::export_audit_entries,
         crate::handlers::logs::get_log,
         crate::handlers::logs::list_logs,
         crate::handlers::logs::clear_logs,
@@ -625,6 +627,9 @@ use crate::util::claim::UserClaims;
             crate::dto::request::logs::LogQueryParams,
             crate::dto::response::logs::LogResponse,
             crate::dto::response::logs::PaginatedLogsResponse,
+            crate::dto::response::audit_log::AuditEntryResponse,
+            crate::dto::response::audit_log::PaginatedAuditResponse,
+            crate::service::audit_log::Change,
 
             // manufacturers
             crate::dto::request::manufacturers::CreateManufacturerRequest,
@@ -850,6 +855,7 @@ use crate::util::claim::UserClaims;
         (name = "Groups Permissions", description = "Group permission management"),
         (name = "Live Streaming", description = "Live video streaming (HLS, WebRTC)"),
         (name = "Logs", description = "Log endpoints"),
+        (name = "Audit log", description = "Who did what, for administrators"),
         (name = "Manufacturers", description = "Camera manufacturers"),
         (name = "Models", description = "Camera models"),
         (name = "Monitor Presets", description = "Monitor configuration presets"),
